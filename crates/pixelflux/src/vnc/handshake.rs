@@ -14,12 +14,16 @@
 //! and its password, or VNC authentication. VeNCrypt without a certificate encrypts for whoever
 //! answers, so it is not taken; such a server is asked for its other types, on the same connection
 //! where VeNCrypt's list has them too, and otherwise on one of their own ([`Failure::Anonymous`]).
-//! Those are no authentication, or VNC authentication with the password of the settings, which
+//! So is TurboVNC, which lists the types with a certificate even where it has none, and refuses the
+//! one that is picked.
+//!
+//! The other types are no authentication, or VNC authentication with the password of the settings. It
 //! encrypts a challenge with DES under the password's first eight bytes and protects neither the
 //! password from a patient listener nor anything sent after it: it is what servers have, and a
 //! connection that leaves the machine belongs in a tunnel. Each time the password is answered so
 //! the operator is told ([`Stream::exposes`]). Tight's security type is a list of these two under
-//! other numbers, taken from a server that has them nowhere else.
+//! other numbers. It is taken before them, since a server names the messages it has within that type
+//! alone, and TightVNC's clipboard in UTF-8 is among them.
 //!
 //! What a server offers is said in the clear, so whoever sits between can leave VeNCrypt out of it.
 //! Where the settings or an earlier session show that the server encrypts, only an encrypted
@@ -62,6 +66,13 @@ const MS_LOGON: u8 = 113;
 const NO_TUNNEL: Capability = *b"\0\0\0\0TGHTNOTUNNEL";
 const TIGHT_NONE: Capability = *b"\0\0\0\x01STDVNOAUTH__";
 const TIGHT_VNC: Capability = *b"\0\0\0\x02STDVVNCAUTH_";
+/// TightVNC's messages for a clipboard in UTF-8 (`clipboard`): the text it sends, the text it takes, and
+/// the word that has it send its own so.
+const UTF8_CLIPBOARD: [Capability; 3] = [
+    *b"\xfc\0\x02\0TGHTUTF8CUTS",
+    *b"\xfc\0\x02\0TGHTUTF8CUTC",
+    *b"\xfc\0\x02\x01TGHTUTF8CUTE",
+];
 /// The most capabilities of a kind a server may list in the handshake.
 const MAX_CAPABILITIES: u32 = 64;
 
@@ -182,7 +193,7 @@ pub enum Failure {
     Login(String),
     /// So it will, by a certificate that is not taken, or by having none where one is asked for.
     Certificate(String),
-    /// The server's VeNCrypt encrypts without a certificate alone.
+    /// The server's VeNCrypt has no certificate: it lists no type with one, or refuses that.
     Anonymous,
 }
 
@@ -201,7 +212,7 @@ impl Failure {
             | Self::Refused(why)
             | Self::Login(why)
             | Self::Certificate(why) => why,
-            Self::Anonymous => "the server encrypts without showing a certificate alone",
+            Self::Anonymous => "the server has no certificate to encrypt with",
         }
     }
 }
@@ -213,6 +224,8 @@ pub struct Init {
     pub height: u16,
     /// The desktop's name, as one printable line.
     pub name: String,
+    /// The server has TightVNC's messages for a clipboard in UTF-8.
+    pub utf8_clipboard: bool,
 }
 
 /// The protocol versions with a handshake of their own.
@@ -252,7 +265,9 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
             send(stream, &[&lengths.concat()[..], name, password].concat())?;
         }
     }
-    if proof != Proof::None || picked == VENCRYPT || version == Version::V3_8 {
+    // Before 3.8 no authentication has no result, unless it is one of VeNCrypt's encrypted types.
+    let within_tls = picked == VENCRYPT && stream.encrypted();
+    if proof != Proof::None || within_tls || version == Version::V3_8 {
         result(stream, version, proof)?;
     }
     send(stream, &[1])?;
@@ -260,18 +275,23 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
     let _format: [u8; 16] = wire::array(stream)?;
     let length = wire::u32(stream)?;
     let name = wire::line(stream, length, MAX_LINE, MAX_LINE_READ)?;
+    let mut unnamed = UTF8_CLIPBOARD.to_vec();
     if picked == TIGHT {
         // The messages and encodings the server has, all of them optional.
         let [a, b, c, _] = wire::array::<8>(stream).map(|counts| {
             let counts = counts.as_chunks().0;
-            [0, 1, 2, 3].map(|i| u64::from(u16::from_be_bytes(counts[i])))
+            [0, 1, 2, 3].map(|i| u32::from(u16::from_be_bytes(counts[i])))
         })?;
-        wire::skip(stream, (a + b + c) * size_of::<Capability>() as u64)?;
+        for _ in 0..a + b + c {
+            let named: Capability = wire::array(stream)?;
+            unnamed.retain(|one| *one != named);
+        }
     }
     Ok(Init {
         width,
         height,
         name,
+        utf8_clipboard: unnamed.is_empty(),
     })
 }
 
@@ -336,6 +356,8 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
             Some(kind) => kind,
             None => return Err(demand.unmet(false)),
         }
+    } else if offered.contains(&TIGHT) {
+        TIGHT
     } else if offered.contains(&NONE) {
         NONE
     } else if let Some(kind) = login
@@ -345,8 +367,6 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
         kind
     } else if offered.contains(&VNC_AUTHENTICATION) && !with.password.is_empty() {
         VNC_AUTHENTICATION
-    } else if offered.contains(&TIGHT) {
-        TIGHT
     } else if offered.contains(&VNC_AUTHENTICATION) {
         return Err(no_password());
     } else if login.is_some() {
@@ -403,9 +423,7 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     };
     send(stream, &kind.to_be_bytes())?;
     if wire::u8(stream)? != 1 {
-        return Err(Failure::TurnedAway(
-            "the server refused the kind of VeNCrypt it offered".to_string(),
-        ));
+        return Err(Failure::Anonymous);
     }
     stream.encrypt()?;
     Ok(proof)
@@ -683,6 +701,10 @@ mod tests {
         let (opened, heard, clear) = shake_encrypted(&[256, 257, 258, 259], &[], &me);
         assert_eq!((opened, clear), (Err(Failure::Anonymous), None));
         assert_eq!(heard, [VENCRYPT, 0, 2]);
+        // One that lists a type with a certificate all the same refuses it.
+        let (opened, heard, clear) = shake_encrypted(&[258, 261, 2], &[&[0]], &with("", "pw"));
+        assert_eq!((opened, clear), (Err(Failure::Anonymous), None));
+        assert_eq!(heard, [VENCRYPT, 0, 2, 0, 0, 1, 5]);
         // Its other types are for a connection of their own, and with a certificate pinned not
         // even for that.
         let mut other = Credentials {
@@ -719,6 +741,15 @@ mod tests {
         let (opened, heard, _) = shake_encrypted(&[257, 1], &[OK, &init], &password);
         assert!(opened.is_ok(), "{opened:?}");
         assert_eq!(heard, [picked(1), vec![1]].concat());
+
+        // One that speaks 3.7 has no result for it.
+        let says = [b"RFB 003.007\n\x01\x13\0\x02\0\x01\0\0\0\x01", &init[..]].concat();
+        let mut script = Script {
+            says: &says,
+            tls: true,
+            ..Script::default()
+        };
+        assert_eq!(open(&mut script, &password).unwrap().name, "ab");
 
         // Not where the connection has to be encrypted, and not without a password for it.
         let demanding = Credentials {
@@ -1020,9 +1051,25 @@ mod tests {
             Err(no_password()),
             "none is made up"
         );
-        // A server that has the challenge under its own number is asked for that.
-        let parts: [&[u8]; 4] = [&[2, TIGHT, 2], &CHALLENGE, OK, &init];
-        assert_eq!(shake_as(&parts, &with("", "pw")).1[0], VNC_AUTHENTICATION);
+        // So is a server that has the challenge under its own number as well.
+        let parts: [&[u8]; 5] = [&[2, 2, TIGHT], &lists, &CHALLENGE, OK, &init];
+        assert_eq!(shake_as(&parts, &with("", "pw")).1, heard);
+    }
+
+    #[test]
+    fn a_clipboard_in_utf_8_is_known_by_its_three_messages() {
+        let [sends, takes, told] = UTF8_CLIPBOARD;
+        let bell = *b"\0\0\0\x02STDVBELL____";
+        for (named, has) in [
+            (&[bell, sends, takes, told][..], true),
+            (&[bell, sends, takes], false),
+            (&[], false),
+        ] {
+            let counts = [0, named.len() as u8, 0, 0, 0, 0, 0, 0];
+            let init = [&init()[..], &counts, named.as_flattened()].concat();
+            let opened = shake_as(&[&[1, TIGHT], &[0; 8], OK, &init], &with("", "")).0;
+            assert_eq!(opened.unwrap().utf8_clipboard, has);
+        }
     }
 
     #[test]

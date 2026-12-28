@@ -25,9 +25,9 @@ use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::clipboard::Told;
+use super::clipboard::{self, Told};
 use super::framebuffer::Framebuffer;
-use super::handshake::{self, Credentials, Demand, Failure};
+use super::handshake::{self, Credentials, Demand, Failure, Init};
 use super::message::{self, After, Event, Reader};
 use super::transport::{Both, Incoming, Outgoing, Target};
 use super::writer::{self, Outbound, Peer};
@@ -55,7 +55,7 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
     while !controls.stopped() {
         let since = Instant::now();
         let failure = match connect(controls, target, demand) {
-            Ok((from, to, name, fb)) => {
+            Ok((from, to, init, fb)) => {
                 // A weak login is for a server that has nothing better, as this one has.
                 let weak = controls.weak_login && demand == Some(Demand::Username);
                 if from.encrypted() && (demand.is_none() || weak) {
@@ -63,7 +63,8 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 }
                 cursor::arrow(controls);
                 println!(
-                    "[VNC] Capturing {target} ({name:?}), {}x{}",
+                    "[VNC] Capturing {target} ({:?}), {}x{}",
+                    init.name,
                     fb.width(),
                     fb.height()
                 );
@@ -78,7 +79,7 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 controls.ask_size(None);
                 let _ = started.send(Ok(()));
                 established = true;
-                Failure::Lost(serve(controls, from, to, &name, fb))
+                Failure::Lost(serve(controls, from, to, &init, fb))
             }
             Err(failure) => failure,
         };
@@ -115,8 +116,8 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
     cursor::forget(controls);
 }
 
-/// A connection whose handshake is done, with the desktop's name.
-type Opened = (Incoming, Outgoing, String, Framebuffer);
+/// A connection whose handshake is done, with what the server said in it.
+type Opened = (Incoming, Outgoing, Init, Framebuffer);
 
 /// Connect and shake hands, up to the server's first word on its framebuffer. A server whose
 /// VeNCrypt this client cannot use is connected to again for what else it offers, since a security
@@ -175,7 +176,7 @@ fn open(
     )?;
     from.established();
     let fb = Framebuffer::new(init.width, init.height)?;
-    Ok((from, to, init.name, fb))
+    Ok((from, to, init, fb))
 }
 
 /// Read the server's messages until the connection ends, and why it did, writing what the outbox
@@ -184,15 +185,19 @@ fn serve(
     controls: &Arc<Controls>,
     mut from: Incoming,
     mut to: Outgoing,
-    name: &str,
+    init: &Init,
     fb: Framebuffer,
 ) -> String {
-    let peer = Arc::new(Peer::named(name));
+    let peer = Arc::new(Peer::named(&init.name));
     peer.set_size(fb.width(), fb.height());
     peer.changed_ns
         .store(crate::clock::now_ns(), Ordering::Relaxed);
-    let format = std::io::Write::write_all(&mut to, &message::set_pixel_format());
-    if let Err(e) = format {
+    let mut first = message::set_pixel_format();
+    if init.utf8_clipboard {
+        peer.clipboard().utf8 = true;
+        first.extend(clipboard::TAKES_UTF8);
+    }
+    if let Err(e) = std::io::Write::write_all(&mut to, &first) {
         return format!("write: {e}");
     }
     let writer = {

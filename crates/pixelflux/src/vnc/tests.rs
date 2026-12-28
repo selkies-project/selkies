@@ -38,6 +38,9 @@ enum Heard {
     Key(Vec<u8>),
     Pointer(Vec<u8>),
     Text(Vec<u8>),
+    /// The word that a text is taken in TightVNC's message for UTF-8, and such a text.
+    TakesUtf8,
+    Utf8(Vec<u8>),
     Size(u16, u16),
     /// Updates are wanted as they come, for a framebuffer of this size.
     Continuous(u16, u16),
@@ -164,6 +167,14 @@ impl<S: Read + Write> Peer<S> {
                 self.take_vec(usize::from(head[5]) * 16);
                 Heard::Size(pair(&head, 1), pair(&head, 3))
             }
+            [252] => match self.take() {
+                [0, 2, 0] => {
+                    let length = u32::from_be_bytes(self.take());
+                    Heard::Utf8(self.take_vec(length as usize))
+                }
+                [0, 2, 1] => Heard::TakesUtf8,
+                other => panic!("a client message of type 252, {other:?}"),
+            },
             [255] => Heard::Key([vec![255], self.take_vec(11)].concat()),
             [other] => panic!("a client message of type {other}"),
         }
@@ -214,6 +225,17 @@ fn start(
         capture.start_capture(Arc::new(sink), settings)
     });
     (starting, frames)
+}
+
+/// What the server's clipboard gives a capture from here on.
+fn copied(capture: &ScreenCapture) -> Receiver<Vec<(String, Vec<u8>)>> {
+    let (tx, copied) = channel();
+    let tx = Mutex::new(tx);
+    let sink = move |entries: Vec<(String, Vec<u8>)>| {
+        let _ = tx.lock().unwrap().send(entries);
+    };
+    capture.set_clipboard_sink(Arc::new(sink)).unwrap();
+    copied
 }
 
 /// Wait for a frame whose first stripe shows `rgb` in its middle at a width of `width`.
@@ -821,12 +843,7 @@ fn a_text_beyond_latin_1_crosses_both_ways() {
     let (starting, _frames) = start(&capture, settings);
     let mut peer = Peer::accept(&listener, (64, 64));
     starting.join().unwrap().unwrap();
-    let (copied_tx, copied) = channel();
-    let copied_tx = Mutex::new(copied_tx);
-    let sink = move |entries: Vec<(String, Vec<u8>)>| {
-        let _ = copied_tx.lock().unwrap().send(entries);
-    };
-    capture.set_clipboard_sink(Arc::new(sink)).unwrap();
+    let copied = copied(&capture);
     let text = "\u{d55c}\u{ae00}\n";
     let paste = vec![("text/plain".to_string(), text.as_bytes().to_vec())];
     let next_text = |peer: &mut Peer| match peer.hear_until(|m| matches!(m, Heard::Text(_))).1 {
@@ -843,6 +860,36 @@ fn a_text_beyond_latin_1_crosses_both_ways() {
     // It copies the same bytes, which reach the page as they left it.
     let length = -(given.len() as i32);
     peer.send(&[b"\x03\0\0\0", &length.to_be_bytes()[..], &given].concat());
+    let back = copied.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(back[0].1, text.as_bytes());
+    capture.stop_capture().unwrap();
+}
+
+#[test]
+fn a_text_of_any_script_crosses_in_tightvncs_own_messages() {
+    let (listener, settings) = listen("tcp");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, _frames) = start(&capture, settings);
+    let mut peer = Peer::connected(&listener);
+    peer.send(b"RFB 003.008\n");
+    peer.take::<12>();
+    peer.send(&[2, 1, 16]);
+    assert_eq!(peer.take(), [16], "a server names its messages there alone");
+    // No tunnel, nothing to prove, and let in.
+    peer.send(&[0; 12]);
+    peer.init((64, 64));
+    peer.send(b"\0\x01\0\x02\0\0\0\0\xfc\0\x02\0TGHTUTF8CUTS");
+    peer.send(b"\xfc\0\x02\0TGHTUTF8CUTC\xfc\0\x02\x01TGHTUTF8CUTE");
+    starting.join().unwrap().unwrap();
+    let copied = copied(&capture);
+    peer.hear_until(|m| *m == Heard::TakesUtf8);
+
+    let text = "\u{d55c}\u{ae00} \u{20ac}\n";
+    let paste = vec![("text/plain".to_string(), text.as_bytes().to_vec())];
+    capture.set_clipboard(paste).unwrap();
+    let (_, given) = peer.hear_until(|m| matches!(m, Heard::Text(_) | Heard::Utf8(_)));
+    assert_eq!(given, Heard::Utf8(text.as_bytes().to_vec()));
+    peer.send(&[b"\xfc\0\x02\0\0\0\0\x0b", text.as_bytes()].concat());
     let back = copied.recv_timeout(PATIENCE).unwrap();
     assert_eq!(back[0].1, text.as_bytes());
     capture.stop_capture().unwrap();

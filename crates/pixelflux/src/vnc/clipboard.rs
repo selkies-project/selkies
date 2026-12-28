@@ -10,12 +10,15 @@
 //!
 //! The protocol's messages carry Latin-1 alone, so a server that has only those gets every other
 //! character as a question mark. Some that have no extension send UTF-8 all the same, which is
-//! told from Latin-1 by being valid ([`plain_text`]). An extended message carries UTF-8 in a zlib stream, and its
-//! sender may ask before it sends: each side says which formats and how large a text it takes
-//! unasked (*caps*), a text within that goes at once (*provide*), and a larger one is announced
-//! (*notify*) for the other side to ask for (*request*) when somebody pastes. This client takes
-//! text up to [`MAX_TEXT`] bytes and nothing else, keeps the last text it gave ([`Clipboard`])
-//! until the server copies something itself, and answers a request with it.
+//! told from Latin-1 by being valid ([`plain_text`]). TightVNC has messages of its own for UTF-8,
+//! shaped as the protocol's under another type ([`UTF8_TEXT`]), and names them in the handshake.
+//!
+//! An extended message carries UTF-8 in a zlib stream, and its sender may ask before it sends:
+//! each side says which formats and how large a text it takes unasked (*caps*), a text within that
+//! goes at once (*provide*), and a larger one is announced (*notify*) for the other side to ask for
+//! (*request*) when somebody pastes. This client takes text up to [`MAX_TEXT`] bytes and nothing
+//! else, keeps the last text it gave ([`Clipboard`]) until the server copies something itself, and
+//! answers a request with it.
 //!
 //! An extended message states its length, so one this client has no use for, or whose stream is
 //! broken, is read past. Only the text's stated size is inflated, and never more than the bound,
@@ -33,6 +36,11 @@ use super::wire;
 pub const MAX_TEXT: u32 = 1 << 20;
 /// The longest message read past; a longer one ends the connection.
 const MAX_SKIPPED: u32 = 1 << 26;
+
+/// TightVNC's types have four bytes: the one of a text in UTF-8 either way, and the one of a client that
+/// takes it.
+pub const UTF8_TEXT: [u8; 4] = [0xfc, 0, 2, 0];
+pub const TAKES_UTF8: [u8; 4] = [0xfc, 0, 2, 1];
 
 /// The bits of an extended message: the one format used here, and the actions.
 const TEXT: u32 = 1 << 0;
@@ -163,6 +171,8 @@ fn inflated(packed: &mut impl Read) -> Option<String> {
 pub struct Clipboard {
     /// What the server takes in extended messages, once it said so.
     server: Option<Caps>,
+    /// The server takes [`UTF8_TEXT`].
+    pub utf8: bool,
     /// The last text given, for as long as the server has not copied anything since.
     held: Option<String>,
 }
@@ -222,7 +232,7 @@ impl Clipboard {
         if takes(TEXT | NOTIFY).is_some() {
             return notify(true);
         }
-        latin(text)
+        if self.utf8 { utf8(text) } else { latin(text) }
     }
 }
 
@@ -247,6 +257,25 @@ fn latin(text: &str) -> Vec<u8> {
     let mut message = vec![6, 0, 0, 0];
     message.extend((latin.len() as u32).to_be_bytes());
     message.extend(latin);
+    message
+}
+
+/// [`UTF8_TEXT`] with bare newlines, since the server makes a pair of each, and cut at the last
+/// character that fits [`MAX_TEXT`].
+fn utf8(text: &str) -> Vec<u8> {
+    let mut size = 0;
+    let utf8: String = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .take_while(|c| {
+            size += c.len_utf8();
+            size <= MAX_TEXT as usize
+        })
+        .collect();
+    let mut message = UTF8_TEXT.to_vec();
+    message.extend((utf8.len() as u32).to_be_bytes());
+    message.extend(utf8.into_bytes());
     message
 }
 
@@ -490,6 +519,18 @@ mod tests {
             }
             assert_eq!(clipboard.answer(caps).unwrap().len(), 16, "said again");
         }
+    }
+
+    #[test]
+    fn tightvnc_gets_utf_8_with_bare_newlines_cut_between_characters() {
+        let mut clipboard = Clipboard {
+            utf8: true,
+            ..Clipboard::default()
+        };
+        let given = clipboard.give("a\r\nb\rc\u{d55c}".into());
+        assert_eq!(given, *b"\xfc\0\x02\0\0\0\0\x08a\nb\nc\xed\x95\x9c");
+        let most = MAX_TEXT as usize / 3;
+        assert_eq!(utf8(&"\u{d55c}".repeat(most + 1)).len(), 8 + 3 * most);
     }
 
     #[test]

@@ -157,11 +157,12 @@ and the other settings of a local screen are not read, the encoder's are.
 
 `ScreenCapture.vnc_key(keysym, down, number)`, `vnc_pointer(x, y, buttons)`, and
 `vnc_resize(width, height)` drive the machine, the cursor callback gets its pointer, and the
-clipboard calls exchange text with it: in UTF-8 where the server has the Extended Clipboard, else in
-Latin-1, as the protocol has no other, with a question mark for the rest. A server with continuous
-updates and fences sends each change as it comes, and any other is asked for the next update once one
-is read. A server that cannot be reached is tried again for as long as the capture runs, at its start
-as after a connection that was lost, while the last picture stays; `capture_state` says why meanwhile.
+clipboard calls exchange text with it: in UTF-8 where the server has the Extended Clipboard or is
+TightVNC for Windows, else in Latin-1, as the protocol has no other, with a question mark for the
+rest. A server with continuous updates and fences sends each change as it comes, and any other is
+asked for the next update once one is read. A server that cannot be reached is tried again for as
+long as the capture runs, at its start as after a connection that was lost, while the last picture
+stays; `capture_state` says why meanwhile.
 Only a refusal, of the password or the certificate for one, fails the start. RFB 3.3, 3.7, and 3.8 are spoken, without
 authentication or with VNC authentication, under Tight's security type too; neither encrypts, so such a connection that leaves the
 machine belongs in a tunnel. A build with the `tls` feature, which the wheels leave off, also speaks
