@@ -296,7 +296,7 @@ pub async fn setup_agent_screen() {
     if let Some(s) = crate::settings::try_settings()
         && !s.agent_screen().trim().is_empty()
     {
-        tracing::warn!(
+        log::warn!(
             target: "display",
             "agent_screen has no effect here: currently supported only on local X11 sessions."
         );
