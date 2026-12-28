@@ -1693,6 +1693,49 @@ pub unsafe extern "C" fn selkies_ui_upload_icon(
     })
 }
 
+/// Shows a decoded straight-alpha RGBA8 picture for the track that plays, or none where `width` or
+/// `height` is 0.
+///
+/// Returns `1`, or `0` if the runtime is uninitialized or the pixel buffer is not of that size.
+///
+/// # Safety
+///
+/// When `rgba_len > 0`, `rgba_ptr` must be non-null and valid for reads of `rgba_len` contiguous
+/// bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn selkies_ui_set_cover(
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> u32 {
+    let expected = u64::from(width) * u64::from(height) * 4;
+    if u64::try_from(rgba_len) != Ok(expected) || (rgba_len > 0 && rgba_ptr.is_null()) {
+        return 0;
+    }
+    let pixels = if rgba_len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: Caller guarantees `rgba_ptr` is valid for reading `rgba_len` bytes.
+        unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) }.to_vec()
+    };
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return 0;
+        };
+        if pixels.is_empty() {
+            wasm_ui.ui.state.cover = None;
+        } else {
+            wasm_ui.ui.state.set_cover(width, height, pixels);
+        }
+        wasm_ui.ui.mark_dirty();
+        1
+    })
+}
+
 /// Invalidates GPU-resident texture uploads (the dynamic `Alpha8` glyph atlas and cached RGBA8
 /// application icons) after a WebGL context loss and marks the UI dirty so the next
 /// [`selkies_ui_draw_gpu`] re-uploads all required textures.
@@ -2597,6 +2640,24 @@ mod tests {
         };
 
         assert!(has_icon_upload(selkies_ui_draw_gpu()));
+
+        // The picture of the track that plays is one more, and goes with a size of nothing.
+        let cover = || {
+            STATE.with(|cell| {
+                let guard = cell.borrow();
+                guard.as_ref().and_then(|wasm_ui| wasm_ui.ui.state.cover)
+            })
+        };
+        // SAFETY: Each buffer is as long as is said.
+        unsafe {
+            assert_eq!(selkies_ui_set_cover(2, 2, rgba.as_ptr(), 4), 0);
+            assert_eq!(selkies_ui_set_cover(2, 2, ptr::null(), 16), 0);
+            assert_eq!(cover(), None);
+            assert_eq!(selkies_ui_set_cover(2, 2, rgba.as_ptr(), rgba.len()), 1);
+            assert_eq!(cover().map(|(_, size)| size), Some([2, 2]));
+            assert_eq!(selkies_ui_set_cover(0, 0, ptr::null(), 0), 1);
+        }
+        assert_eq!(cover(), None);
 
         // After WebGL context loss, selkies_ui_invalidate_gpu re-queues every cached icon.
         selkies_ui_invalidate_gpu();

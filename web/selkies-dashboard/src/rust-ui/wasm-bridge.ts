@@ -465,10 +465,11 @@ type WasmFn0Void = () => void;
 type WasmFn1 = (a: number) => number;
 type WasmFn2 = (a: number, b: number) => number;
 type WasmFn2Void = (a: number, b: number) => void;
+type WasmFn4 = (a: number, b: number, c: number, d: number) => number;
 type WasmFn4Void = (a: number, b: number, c: number, d: number) => void;
 type WasmFn5Void = (a: number, b: number, c: number, d: number, e: number) => void;
 type WasmFn6 = (a: number, b: number, c: number, d: number, e: number, f: number) => number;
-type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn4Void | WasmFn5Void | WasmFn6;
+type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn4 | WasmFn4Void | WasmFn5Void | WasmFn6;
 
 interface WasmUiExports {
   memory: WebAssembly.Memory;
@@ -492,6 +493,7 @@ interface WasmUiExports {
   selkies_ui_take_commands: WasmFn0;
   selkies_ui_draw_gpu: WasmFn0;
   selkies_ui_upload_icon: WasmFn6;
+  selkies_ui_set_cover: WasmFn4;
   selkies_ui_invalidate_gpu: WasmFn0Void;
   selkies_ui_draw_cpu: WasmFn0;
   selkies_ui_cpu_ptr: WasmFn0;
@@ -556,6 +558,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_take_commands: requireExport<WasmFn0>(exports, 'selkies_ui_take_commands', 0),
     selkies_ui_draw_gpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_gpu', 0),
     selkies_ui_upload_icon: requireExport<WasmFn6>(exports, 'selkies_ui_upload_icon', 6),
+    selkies_ui_set_cover: requireExport<WasmFn4>(exports, 'selkies_ui_set_cover', 4),
     selkies_ui_invalidate_gpu: requireExport<WasmFn0Void>(exports, 'selkies_ui_invalidate_gpu', 0),
     selkies_ui_draw_cpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_cpu', 0),
     selkies_ui_cpu_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_cpu_ptr', 0),
@@ -831,6 +834,28 @@ export class WasmUiBridge {
         this.api.selkies_ui_dealloc(rgbaPtr, rgbaLen);
       }
       this.api.selkies_ui_dealloc(namePtr, nameLen);
+    }
+  }
+
+  /**
+   * Shows the picture of the track that plays, or none where it has no size.
+   * @param width Its width in pixels.
+   * @param height Its height in pixels.
+   * @param rgba Tightly packed straight-alpha RGBA8 pixel bytes (`width * height * 4`).
+   */
+  setCover(width: number, height: number, rgba: Uint8Array): void {
+    const length = rgba.byteLength;
+    if (length === 0) {
+      this.api.selkies_ui_set_cover(0, 0, 0, 0);
+      return;
+    }
+    const at = this.api.selkies_ui_alloc(length) >>> 0;
+    if (at === 0) throw new Error(`WASM allocation failed for ${length} bytes`);
+    try {
+      new Uint8Array(this.api.memory.buffer).set(rgba, at);
+      this.api.selkies_ui_set_cover(width, height, at, length);
+    } finally {
+      this.api.selkies_ui_dealloc(at, length);
     }
   }
 

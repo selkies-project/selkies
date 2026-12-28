@@ -219,6 +219,23 @@ const fn is_beside(node: &Node) -> bool {
     matches!(node.width, Width::Own(_))
 }
 
+/// How much of a card's width its cover takes at most.
+const COVER_MOST: f32 = 0.4;
+
+/// What is in a card under its title, without its cover.
+fn without_cover(children: &[Node]) -> &[Node] {
+    match children {
+        [cover, rest @ ..] if matches!(cover.what, What::Cover(..)) => rest,
+        all => all,
+    }
+}
+
+/// How many of the nodes are words before the first that is not.
+fn words_first(nodes: &[Node]) -> usize {
+    let words = |node: &&Node| matches!(node.what, What::Text(_));
+    nodes.iter().take_while(words).count()
+}
+
 /// The nodes from one to another that stand in one row, and how wide each is.
 struct Row {
     from: usize,
@@ -586,10 +603,11 @@ impl<'a> Flow<'a> {
                 } else {
                     look.px(26.0)
                 };
-                look.pad() * 2.0
-                    + title
-                    + self.stack_height(&node.children, width - look.pad() * 2.0)
+                let rows = without_cover(&node.children);
+                look.pad() * 2.0 + title + self.stack_height(rows, width - look.pad() * 2.0)
             }
+            // Its card places it beside what is there without it.
+            What::Cover(..) => 0.0,
             What::Group => self.stack_height(&node.children, width),
             What::Bar => {
                 let widths = self.on_a_line(&node.children, width);
@@ -737,6 +755,18 @@ impl<'a> Flow<'a> {
         })
     }
 
+    /// How large the cover of a card is whose title takes `title` and whose rows are `width` wide:
+    /// as high as the title and the words under it are without it, so that it makes no card taller.
+    fn cover_size(&self, children: &[Node], title: f32, width: f32) -> Option<[f32; 2]> {
+        let What::Cover(_, [w, h]) = children.first()?.what else {
+            return None;
+        };
+        let words = words_first(&children[1..]);
+        let high = title + self.stack_height(&children[1..=words], width);
+        let wide = high * w as f32 / h.max(1) as f32;
+        Some([wide.min(width * COVER_MOST), high])
+    }
+
     /// Places a node, and what is in it, in `rect`.
     pub fn place(&mut self, mut node: Node, rect: Rect) {
         let look = self.look;
@@ -763,6 +793,15 @@ impl<'a> Flow<'a> {
             _ => 0.0,
         };
         let what = node.what.clone();
+        let cover = if matches!(what, What::Card { .. }) {
+            self.cover_size(&children, title, w - look.pad() * 2.0)
+        } else {
+            None
+        };
+        if let Some([wide, _]) = cover {
+            // Nor how much of a card's title its cover takes.
+            node.width = Width::Own(wide + look.gap());
+        }
         self.out.push(Placed {
             node,
             rect,
@@ -772,12 +811,23 @@ impl<'a> Flow<'a> {
         self.depth += 1;
         match what {
             What::Card { .. } => {
-                self.stack(
-                    children,
-                    x + look.pad(),
-                    y + look.pad() + title,
-                    w - look.pad() * 2.0,
-                );
+                let (left, room) = (x + look.pad(), w - look.pad() * 2.0);
+                let mut top = y + look.pad() + title;
+                let mut children = children;
+                if let Some([wide, high]) = cover {
+                    let mut rest = children.split_off(1);
+                    let below = rest.split_off(words_first(&rest));
+                    let at = [left + room - wide, y + look.pad(), wide, high];
+                    children.into_iter().for_each(|node| self.place(node, at));
+                    for words in rest {
+                        // They keep the height they have without it.
+                        let height = self.height(&words, room);
+                        self.place(words, [left, top, room - wide - look.gap(), height]);
+                        top += height + look.gap();
+                    }
+                    children = below;
+                }
+                self.stack(children, left, top, room);
             }
             What::Bar => {
                 let widths = self.on_a_line(&children, w);

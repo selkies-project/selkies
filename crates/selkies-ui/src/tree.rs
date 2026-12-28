@@ -200,6 +200,10 @@ pub enum What {
     },
     /// Words.
     Text(Prose),
+    /// The picture of what a card is about, a texture the host uploaded with its size. As the first
+    /// thing in a card it stands at the end of the card's title and the words under it, as high as
+    /// they are.
+    Cover(u32, [u32; 2]),
     /// A figure under its name.
     Figure {
         /// The figure.

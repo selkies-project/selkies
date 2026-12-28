@@ -20,8 +20,10 @@
 //
 // websockets: the sidebar, on X11. webrtc: the same, in Firefox. wayland: the
 // toolbar, whose panel floats, on the server's compositor over websockets.
+// rust: the Rust interface, for the artwork alone, which must make its card no
+// taller.
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -326,6 +328,61 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, layo
     }
 }
 
+/** The assembled web bundle, the only one with the Rust interface in it (`scripts/ci/build-web.sh`). */
+const WEB = join(REPO, 'dist/web');
+
+/** Where the parts of the Rust interface's card are, by their ids. */
+const PLACES_JS = `(() => {
+  const told = JSON.parse(window.__selkiesUiAgent?.('{"cmd":"layout"}') ?? '{}');
+  return Object.fromEntries((told.tree?.elements ?? []).map((e) => [e.id, e.rect]));
+})()`;
+
+async function rust(host: Host, res: Checks): Promise<void> {
+    const bus = await privateBus();
+    let music: Player | null = null;
+    try {
+        const { url } = await host.start({
+            label: 'rust', mode: 'websockets',
+            env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'tactile', DBUS_SESSION_BUS_ADDRESS: bus.address },
+        });
+        music = await Player.start(bus.address, 'music', 'Music', 'Playing', pathToFileURL(join(REPO, 'docs/assets/logo/mark-512x512.png')).href);
+        music.sound(true);
+        const client = await launchClient(url, { mode: 'websockets', engine: 'chromium' });
+        try {
+            const { page } = client;
+            const places = (): Promise<Record<string, number[] | undefined>> => within(page.evaluate(PLACES_JS));
+            const press = async (id: string): Promise<void> => {
+                const { ok, value } = await until(places, (at) => at[id] !== undefined);
+                if (!ok) throw new Error(`no ${id}`);
+                const [x, y, w, h] = value[id] ?? [0, 0, 0, 0];
+                await page.mouse.click(x + w / 2, y + h * 0.6);
+            };
+            res.check('[rust] video flows', Boolean(await waitWsVideo(page, 60)), '');
+            await press('activator');
+            await press('tab:4');
+            let seen = await until(places, (at) => at['media:cover'] !== undefined, 10);
+            const { 'set:media_artwork': below, 'media:cover': cover, 'media:by': by } = seen.value;
+            res.check('[rust] the artwork is shown', cover !== undefined, seen.value);
+            res.check('[rust] at the right, down to the last of the words', cover !== undefined && by !== undefined
+                && cover[0] > by[0] + by[2] && Math.abs(cover[1] + cover[3] - by[1] - by[3]) < 1, { cover, by });
+            await press('set:media_artwork');
+            seen = await until(places, (at) => at['media:cover'] === undefined && at['media:title'] !== undefined);
+            res.check('[rust] with Fetch artwork off it goes, and nothing below it moves',
+                seen.ok && below !== undefined && Math.abs((seen.value['set:media_artwork']?.[1] ?? 0) - below[1]) < 1,
+                { below, now: seen.value['set:media_artwork'] });
+            await press('set:media_artwork');
+            seen = await until(places, (at) => at['media:cover'] !== undefined);
+            res.check('[rust] and with it on it is back', seen.ok, seen.value);
+        } finally {
+            await client.browser.close();
+        }
+    } finally {
+        music?.quit();
+        await host.stop();
+        bus.stop();
+    }
+}
+
 const ROUNDS: Record<string, Round> = {
     websockets: { mode: 'websockets', wayland: false, layout: 'default', engine: 'chromium' },
     webrtc: { mode: 'webrtc', wayland: false, layout: 'default', engine: 'firefox' },
@@ -344,3 +401,15 @@ for (const [which, round_] of Object.entries(ROUNDS)) {
         res.finish();
     });
 }
+
+test('rust', async () => {
+    if (!existsSync(join(WEB, 'selkies_ui_wasm.wasm'))) throw new Error(`${WEB} has no interface module: run scripts/ci/build-web.sh`);
+    const res = new Checks('media-player-rust');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await rust(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});

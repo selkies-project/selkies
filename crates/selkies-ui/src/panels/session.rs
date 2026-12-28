@@ -14,7 +14,7 @@ use crate::field::CLIPBOARD_BOX;
 use crate::icons::ui as icon;
 use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Told};
 use crate::theme::Translucency;
-use crate::tree::{Act, Node, Picture, Prose, Tone, What, clean};
+use crate::tree::{Act, Node, Prose, Tone, What, clean};
 
 /// The chord that opens and closes the interface.
 pub const OPENS: &str = "Ctrl + Shift + M";
@@ -350,23 +350,13 @@ fn playing(make: &Make<'_>, player: &MediaPlayerInfo) -> Vec<Node> {
         .map(|s| clean(s))
         .collect();
     let by = by.join(" \u{b7} ");
-    let mut out = match make.s.cover {
-        Some((texture, size)) => vec![Node::new(
-            "media:track",
-            title,
-            What::Item {
-                sub: by,
-                badges: Vec::new(),
-                picture: Picture::Texture(texture, size),
-                tile: false,
-            },
-        )],
-        None => {
-            let by = (!by.is_empty()).then(|| Node::text("media:by", by, Prose::Body));
-            let title = Node::text("media:title", title, Prose::Heading);
-            std::iter::once(title).chain(by).collect()
-        }
-    };
+    let cover = make.s.cover;
+    let mut out: Vec<Node> = cover
+        .map(|(texture, size)| Node::new("media:cover", "", What::Cover(texture, size)))
+        .into_iter()
+        .collect();
+    out.push(Node::text("media:title", title, Prose::Heading));
+    out.extend((!by.is_empty()).then(|| Node::text("media:by", by, Prose::Body)));
     if player.length_secs > 0.0 {
         let at = player.position_secs / player.length_secs;
         let words = format!(
