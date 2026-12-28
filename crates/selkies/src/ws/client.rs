@@ -2147,6 +2147,10 @@ pub(crate) mod testing {
         pub client: Arc<Client>,
         pub unsent: Arc<AtomicI64>,
         /// Whether the link's messages go apart (`SocketLink::sends_apart`).
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "the relay's tests set it on Linux alone")
+        )]
         pub apart: Arc<AtomicBool>,
         pub sent: Arc<Mutex<Vec<Frame>>>,
         task: tokio::task::JoinHandle<()>,
