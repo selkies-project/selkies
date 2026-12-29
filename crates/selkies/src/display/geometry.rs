@@ -60,9 +60,8 @@ pub fn parse_resize_dims(res_str: &str) -> Option<(i32, i32)> {
     Some((w as i32, h as i32))
 }
 
-/// Diagonal dead-zone gap in pixels between the user displays' bounding box and the reserved
-/// headless agent output, preventing a user pointer confined to user CRTCs from crossing even a
-/// corner pixel onto the agent monitor.
+/// Dead-zone gap in pixels between the user displays' bounding box and the reserved headless agent
+/// output, preventing a user pointer confined to user CRTCs from crossing onto the agent monitor.
 pub const AGENT_SCREEN_DEAD_ZONE: i32 = 8;
 
 /// Horizontal anchor past the 8K (`7680`) single-display ceiling plus the dead zone (`7688`),
@@ -1189,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_screen_diagonal_placement_and_cap() {
+    fn agent_screen_anchored_placement_and_cap() {
         assert_eq!(
             compute_agent_screen_placement(1920, 1080, 1920, 1080),
             Some(((7688, 0, 1920, 1080), (9608, 1080)))

@@ -128,7 +128,7 @@ pub use monitors::{WindowSnapshot, follow_display_moves, window_snapshot};
 pub use resize::{
     ResolutionInfo, apply_extended_layout, apply_output_layout, get_new_res, grow_framebuffer,
     has_pluggable_outputs, primary_crtc_size, read_realized_root, refresh_output_mode,
-    resize_display, retire_displays, setup_agent_screen,
+    resize_display, retire_displays, setup_agent_screen, user_extent_size,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
 

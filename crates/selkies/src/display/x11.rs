@@ -995,7 +995,7 @@ impl X11 {
     }
 
     /// The root's size and the user's displays' on it ([`user_extent`]).
-    fn user_extent(&mut self) -> Result<UserExtent> {
+    pub(super) fn user_extent(&mut self) -> Result<UserExtent> {
         let state = self.connected_output_state()?;
         let mut shown = output_of().clone();
         shown.insert(PRIMARY_DISPLAY.into(), state.out_id);

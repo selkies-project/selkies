@@ -506,8 +506,7 @@ impl X11Backend {
                             i32::from(m.width),
                             i32::from(m.height),
                         );
-                        let is_agent =
-                            agent_rect.is_some_and(|ar| !m.primary && ar == rect && ar.x > 0 && ar.y > 0);
+                        let is_agent = is_agent_monitor(m.primary, rect, agent_rect);
                         (!is_agent).then_some((m.primary, rect))
                     })
                     .collect()
@@ -2836,6 +2835,12 @@ fn parse_wm_class(value: &[u8]) -> (String, String) {
     }
 }
 
+/// Whether a RandR monitor `rect` matches the validated `_SELKIES_AGENT_SCREEN` rectangle and
+/// should be excluded from desktop surfaces (never excluding the primary monitor or `(0, 0)`).
+fn is_agent_monitor(primary: bool, rect: Rect, agent_rect: Option<Rect>) -> bool {
+    !primary && agent_rect.is_some_and(|ar| ar == rect && (ar.x > 0 || ar.y > 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3214,5 +3219,20 @@ mod tests {
         backend.conn.sync().expect("sync");
         let _ = backend.dispatch(true).expect("dispatch");
         assert_eq!(backend.read_agent_screen(), None);
+    }
+
+    #[test]
+    fn excludes_anchored_agent_monitor_at_zero_y() {
+        let anchored = Rect::new(7688, 0, 1920, 1080);
+        assert!(is_agent_monitor(false, anchored, Some(anchored)));
+        assert!(!is_agent_monitor(true, anchored, Some(anchored)));
+
+        let vertical = Rect::new(0, 1088, 1920, 1080);
+        assert!(is_agent_monitor(false, vertical, Some(vertical)));
+
+        let origin = Rect::new(0, 0, 1920, 1080);
+        assert!(!is_agent_monitor(false, origin, Some(origin)));
+        assert!(!is_agent_monitor(false, origin, Some(anchored)));
+        assert!(!is_agent_monitor(false, anchored, None));
     }
 }

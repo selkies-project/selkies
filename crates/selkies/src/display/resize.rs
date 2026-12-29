@@ -305,6 +305,17 @@ pub async fn primary_crtc_size() -> Option<(i32, i32)> {
     on_x11(|x| x.primary_crtc_size()).await.ok().flatten()
 }
 
+/// Bounding size `(w, h)` of the user's realized X11 outputs when running in an initialized X11
+/// server session, or `None` otherwise (including stand-in unit tests).
+pub async fn user_extent_size() -> Option<(i32, i32)> {
+    if !x11::is_server_agent_screen_authoritative()
+        || std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
+    {
+        return None;
+    }
+    on_x11(|x| x.user_extent().map(|e| e.user)).await.ok()
+}
+
 /// Drop the retained X connection, for a caller that changed `DISPLAY`.
 pub fn drop_connection() {
     x11::drop_connection();

@@ -2965,8 +2965,8 @@ impl WsService {
         )
     }
 
-    /// Primary display's own `(w, h)` on X11, cropped of any diagonal `--agent-screen` extension
-    /// so single-display captures never adopt the union root framebuffer.
+    /// Primary display's own `(w, h)` on X11, cropped of any `--agent-screen` extension so
+    /// single-display captures never adopt the union root framebuffer.
     async fn x11_primary_bounds(&self) -> Option<(i32, i32)> {
         let agent = self.agent_screen_rect();
         if agent.is_some()
@@ -5821,7 +5821,15 @@ impl WsService {
             .read_realized_root((*total_w, *total_h))
             .await;
         let agent = self.agent_screen_rect();
-        let (clamp_w, clamp_h) = crate::display::crop_root_for_agent_screen((rw, rh), agent);
+        let (clamp_w, clamp_h) = if agent.is_some()
+            && let Some((uw, uh)) = crate::display::user_extent_size()
+                .await
+                .filter(|&(w, h)| w > 0 && h > 0)
+        {
+            (uw, uh)
+        } else {
+            crate::display::crop_root_for_agent_screen((rw, rh), agent)
+        };
         if (clamp_w, clamp_h) == (*total_w, *total_h)
             || (agent.is_some() && clamp_w >= *total_w && clamp_h >= *total_h)
         {

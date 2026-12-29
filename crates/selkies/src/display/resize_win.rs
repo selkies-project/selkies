@@ -308,5 +308,10 @@ pub async fn primary_crtc_size() -> Option<(i32, i32)> {
     None
 }
 
+/// No X11 user extent on Windows.
+pub async fn user_extent_size() -> Option<(i32, i32)> {
+    None
+}
+
 /// No retained connection on Windows.
 pub fn drop_connection() {}
