@@ -775,13 +775,18 @@ impl SelkiesUi {
         frame
     }
 
-    /// The next frame, drawn without a GPU.
+    /// The next frame, drawn without a GPU, a pixel to a point.
     pub fn draw_cpu(&mut self) -> CpuSurface {
-        let canvas = self.paint(Canvas::new_cpu(self.metrics));
+        self.draw_cpu_sized((self.metrics.width, self.metrics.height))
+    }
+
+    /// The next frame, drawn without a GPU on `size` pixels, which are the window's.
+    pub fn draw_cpu_sized(&mut self, size: (u32, u32)) -> CpuSurface {
+        let canvas = self.paint(Canvas::new_cpu_sized(self.metrics, size));
         let (_, surface, tree) = canvas.finish();
         self.tree = tree;
         self.dirty = self.clock.is_active();
-        surface.unwrap_or_else(|| CpuSurface::new(self.metrics.width, self.metrics.height))
+        surface.unwrap_or_else(|| CpuSurface::new(size.0, size.1))
     }
 
     /// The box of text an input method has not finished, for a window of `size` pixels beside the

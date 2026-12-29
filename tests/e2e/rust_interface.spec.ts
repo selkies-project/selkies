@@ -385,6 +385,13 @@ async function phone(host: Host): Promise<Checks> {
         const keyboard = page.locator('.virtual-keyboard-button');
         res.check('nothing of the page lies over it', !(await keyboard.isVisible()));
         res.check('the soft keys are there', await shows(page, 'tool:hold:ControlLeft'));
+        // On a graphics card the drawer slides in, and a tap goes where the key was.
+        const height = async (): Promise<number | undefined> => (await find(page, 'tool:hold:ControlLeft'))?.rect[1];
+        await until(async () => {
+            const at = await height();
+            await sleep(100);
+            return at === await height();
+        });
         await tap('tool:hold:ControlLeft');
         res.check('one is held', await sent(page, 'kd,65507'));
         await tap('tool:key:Tab');
@@ -861,6 +868,49 @@ async function displays(host: Host, most: number): Promise<Checks> {
     return res;
 }
 
+/** What the interface is drawn on at a screen's scale: a pixel for each of the screen's, and with a graphics card again after its context was lost. */
+async function crisp(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-crisp');
+    const { url } = await host.start({ label: 'crisp', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        // At 1.5 a window as wide as this ends within a pixel.
+        const ctx = await browser.newContext({ viewport: { width: 1001, height: 701 }, deviceScaleFactor: 1.5, locale: 'en-US' });
+        await ctx.addInitScript({ content: `(() => {
+          window.__clears = 0;
+          const clear = WebGL2RenderingContext.prototype.clear;
+          WebGL2RenderingContext.prototype.clear = function (...a) { window.__clears += 1; return clear.apply(this, a); };
+        })()` });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await waitWsVideo(page, 45)));
+        res.check('it opens', await open(page));
+        const [width, height, across, down] = await ev<[number, number, number, number]>(page, `(() => {
+          const canvas = document.getElementById('selkies-rust-ui-canvas');
+          const box = canvas.getBoundingClientRect();
+          return [canvas.width, canvas.height, box.width * devicePixelRatio, box.height * devicePixelRatio];
+        })()`);
+        res.check('it has a pixel for each of the screen\'s', width > 1500 && height > 1050
+            && Math.abs(width - across) < 0.05 && Math.abs(height - down) < 0.05, [width, height, across, down]);
+        const lost = await ev<boolean>(page, `(() => {
+          const gl = document.getElementById('selkies-rust-ui-canvas').getContext('webgl2');
+          window.__loss = gl?.getExtension('WEBGL_lose_context');
+          window.__loss?.loseContext();
+          return Boolean(gl);
+        })()`);
+        if (lost) {
+            await sleep(500);
+            await ev(page, 'void (window.__clears = 0, window.__loss.restoreContext())');
+            res.check('it is drawn again after a loss', await until(() => ev<boolean>(page, 'window.__clears > 0')));
+            res.check('and a press still opens a panel', await press(page, 'close_dashboard') && await shows(page, 'close_dashboard', true));
+        }
+        await ctx.close();
+    } finally {
+        await browser.close();
+    }
+    return res;
+}
+
 for (const engine of ENGINES) {
     for (const mode of engine === 'chromium' ? ['websockets', 'webrtc'] : ['websockets']) {
         test(`${engine}-${mode}`, async () => {
@@ -887,6 +937,15 @@ test('truth', async () => {
     const host = new Host(suiteOf(import.meta.filename));
     try {
         (await truth(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('crisp', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await crisp(host)).finish();
     } finally {
         await host.close();
     }

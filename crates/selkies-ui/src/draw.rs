@@ -341,8 +341,16 @@ impl CpuSurface {
         }
     }
 
-    /// Rasterizes a crisp regular 1px dot grid across `rect` at `spacing` pixel intervals.
-    pub fn dot_grid(&mut self, rect: [f32; 4], spacing: f32, color: Color, clip: Option<[f32; 4]>) {
+    /// Rasterizes a crisp regular grid of dots, each `dot` pixels wide, across `rect` at `spacing`
+    /// pixel intervals.
+    pub fn dot_grid(
+        &mut self,
+        rect: [f32; 4],
+        spacing: f32,
+        dot: u32,
+        color: Color,
+        clip: Option<[f32; 4]>,
+    ) {
         if color.a == 0 || rect[2] <= 0.0 || rect[3] <= 0.0 {
             return;
         }
@@ -354,7 +362,11 @@ impl CpuSurface {
             let iy = y.floor() as i32;
             let mut x = rect[0] + step * 0.5;
             while x < x_end {
-                self.set_pixel_blended(x.floor() as i32, iy, color, clip);
+                let ix = x.floor() as i32;
+                for at in 0..dot * dot {
+                    let (across, down) = ((at % dot) as i32, (at / dot) as i32);
+                    self.set_pixel_blended(ix + across, iy + down, color, clip);
+                }
                 x += step;
             }
             y += step;
@@ -725,13 +737,14 @@ impl CpuSurface {
         }
     }
 
-    /// Rasterizes a smooth telemetry sparkline with translucent vertical gradient area fill.
+    /// Rasterizes a smooth telemetry sparkline with translucent vertical gradient area fill, its line
+    /// `stroke.0` pixels thick.
     pub fn draw_area_sparkline(
         &mut self,
         rect: [f32; 4],
         values: &[f32],
         max_val: f32,
-        stroke: Color,
+        (thickness, stroke): (f32, Color),
         fill_top: Color,
         clip: Option<[f32; 4]>,
     ) {
@@ -749,7 +762,13 @@ impl CpuSurface {
                 fill_top.with_alpha(0),
                 clip,
             );
-            self.draw_line([rect[0], y], [rect[0] + rect[2], y], 2.0, stroke, clip);
+            self.draw_line(
+                [rect[0], y],
+                [rect[0] + rect[2], y],
+                thickness,
+                stroke,
+                clip,
+            );
             return;
         }
 
@@ -791,7 +810,7 @@ impl CpuSurface {
                 rect[0] + (idx as f32) * step_x,
                 rect[1] + rect[3] * (1.0 - (v / max_val).clamp(0.0, 1.0)),
             ];
-            self.draw_line(prev, cur, 2.0, stroke, clip);
+            self.draw_line(prev, cur, thickness, stroke, clip);
             prev = cur;
         }
     }
@@ -893,6 +912,8 @@ pub enum CanvasTarget {
 pub struct Canvas {
     target: CanvasTarget,
     metrics: DisplayMetrics,
+    /// Pixels of a software surface to a point.
+    dense: f32,
     clip_stack: Vec<[f32; 4]>,
     inspect: InspectCollector,
 }
@@ -905,16 +926,23 @@ impl Canvas {
         Self {
             target: CanvasTarget::Gpu(frame),
             metrics,
+            dense: 1.0,
             clip_stack: Vec::new(),
             inspect: InspectCollector::new(metrics),
         }
     }
 
-    /// Creates a CPU software rasterizer canvas sized to `metrics`.
+    /// Creates a CPU software rasterizer canvas with a pixel to each point of `metrics`.
     pub fn new_cpu(metrics: DisplayMetrics) -> Self {
+        Self::new_cpu_sized(metrics, (metrics.width, metrics.height))
+    }
+
+    /// Creates a CPU software rasterizer canvas that draws all of `metrics` on `size` pixels.
+    pub fn new_cpu_sized(metrics: DisplayMetrics, size: (u32, u32)) -> Self {
         Self {
-            target: CanvasTarget::Cpu(CpuSurface::new(metrics.width, metrics.height)),
+            target: CanvasTarget::Cpu(CpuSurface::new(size.0, size.1)),
             metrics,
+            dense: size.0 as f32 / metrics.width.max(1) as f32,
             clip_stack: Vec::new(),
             inspect: InspectCollector::new(metrics),
         }
@@ -925,6 +953,7 @@ impl Canvas {
         Self {
             target: CanvasTarget::Inspect,
             metrics,
+            dense: 1.0,
             clip_stack: Vec::new(),
             inspect: InspectCollector::new(metrics),
         }
@@ -982,12 +1011,15 @@ impl Canvas {
     pub fn fill_rect(&mut self, rect: [f32; 4], color: Color) {
         self.note_fill(rect, color);
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, 0.0, 0.0, 0.0, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.fill_rect(rect, color, clip),
+            CanvasTarget::Cpu(surface) => {
+                surface.fill_rect(by(rect, k), color, clip.map(|clip| by(clip, k)))
+            }
             CanvasTarget::Inspect => {}
         }
     }
@@ -996,12 +1028,15 @@ impl Canvas {
     pub fn rounded_rect(&mut self, rect: [f32; 4], radius: f32, color: Color) {
         self.note_fill(rect, color);
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, radius, 0.0, 0.0, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.rounded_rect(rect, radius, color, clip),
+            CanvasTarget::Cpu(surface) => {
+                surface.rounded_rect(by(rect, k), radius * k, color, clip.map(|clip| by(clip, k)))
+            }
             CanvasTarget::Inspect => {}
         }
     }
@@ -1010,12 +1045,18 @@ impl Canvas {
     pub fn chamfer_rect(&mut self, rect: [f32; 4], chamfer: f32, color: Color) {
         self.note_fill(rect, color);
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, 0.0, 0.0, chamfer, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.chamfer_rect(rect, chamfer, color, clip),
+            CanvasTarget::Cpu(surface) => surface.chamfer_rect(
+                by(rect, k),
+                chamfer * k,
+                color,
+                clip.map(|clip| by(clip, k)),
+            ),
             CanvasTarget::Inspect => {}
         }
     }
@@ -1028,13 +1069,20 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, 0.0, width, chamfer, UiGrad::Solid, c, c);
             }
             CanvasTarget::Cpu(surface) => {
-                surface.chamfer_outline(rect, chamfer, width, color, clip);
+                surface.chamfer_outline(
+                    by(rect, k),
+                    chamfer * k,
+                    width * k,
+                    color,
+                    clip.map(|clip| by(clip, k)),
+                );
             }
             CanvasTarget::Inspect => {}
         }
@@ -1044,6 +1092,7 @@ impl Canvas {
     pub fn grad_v(&mut self, rect: [f32; 4], radius: f32, top: Color, bottom: Color) {
         self.note_fill(rect, top.lerp(bottom, 0.5));
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 frame.push_rect(
@@ -1056,7 +1105,13 @@ impl Canvas {
                     rgba_bytes(bottom),
                 );
             }
-            CanvasTarget::Cpu(surface) => surface.grad_v(rect, radius, top, bottom, clip),
+            CanvasTarget::Cpu(surface) => surface.grad_v(
+                by(rect, k),
+                radius * k,
+                top,
+                bottom,
+                clip.map(|clip| by(clip, k)),
+            ),
             CanvasTarget::Inspect => {}
         }
     }
@@ -1073,6 +1128,7 @@ impl Canvas {
     pub fn grad_h(&mut self, rect: [f32; 4], radius: f32, left: Color, right: Color) {
         self.note_fill(rect, left.lerp(right, 0.5));
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 frame.push_rect(
@@ -1085,7 +1141,13 @@ impl Canvas {
                     rgba_bytes(right),
                 );
             }
-            CanvasTarget::Cpu(surface) => surface.grad_h(rect, radius, left, right, clip),
+            CanvasTarget::Cpu(surface) => surface.grad_h(
+                by(rect, k),
+                radius * k,
+                left,
+                right,
+                clip.map(|clip| by(clip, k)),
+            ),
             CanvasTarget::Inspect => {}
         }
     }
@@ -1099,12 +1161,19 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, radius, width, 0.0, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.outline(rect, radius, width, color, clip),
+            CanvasTarget::Cpu(surface) => surface.outline(
+                by(rect, k),
+                radius * k,
+                width * k,
+                color,
+                clip.map(|clip| by(clip, k)),
+            ),
             CanvasTarget::Inspect => {}
         }
     }
@@ -1157,11 +1226,18 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 frame.push_dot_grid(rect, spacing, rgba_bytes(color));
             }
-            CanvasTarget::Cpu(surface) => surface.dot_grid(rect, spacing, color, clip),
+            CanvasTarget::Cpu(surface) => surface.dot_grid(
+                by(rect, k),
+                spacing * k,
+                k.round().max(1.0) as u32,
+                color,
+                clip.map(|clip| by(clip, k)),
+            ),
             CanvasTarget::Inspect => {}
         }
     }
@@ -1174,12 +1250,15 @@ impl Canvas {
         }
         let rect = [x, y, w, 1.0];
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, 0.0, 0.0, 0.0, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.fill_rect(rect, color, clip),
+            CanvasTarget::Cpu(surface) => {
+                surface.fill_rect(by(rect, k), color, clip.map(|clip| by(clip, k)))
+            }
             CanvasTarget::Inspect => {}
         }
     }
@@ -1191,12 +1270,15 @@ impl Canvas {
         }
         let rect = [x, y, 1.0, h];
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, 0.0, 0.0, 0.0, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.fill_rect(rect, color, clip),
+            CanvasTarget::Cpu(surface) => {
+                surface.fill_rect(by(rect, k), color, clip.map(|clip| by(clip, k)))
+            }
             CanvasTarget::Inspect => {}
         }
     }
@@ -1214,12 +1296,18 @@ impl Canvas {
         ];
         self.note_fill(rect, color);
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let c = rgba_bytes(color);
                 frame.push_rect(rect, radius, 0.0, 0.0, UiGrad::Solid, c, c);
             }
-            CanvasTarget::Cpu(surface) => surface.circle(center, radius, color, clip),
+            CanvasTarget::Cpu(surface) => surface.circle(
+                by(center, k),
+                radius * k,
+                color,
+                clip.map(|clip| by(clip, k)),
+            ),
             CanvasTarget::Inspect => {}
         }
     }
@@ -1347,6 +1435,7 @@ impl Canvas {
             _ => [0.0, 0.0, 1.0, 1.0],
         };
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let effective_r = if chamfer > 0.0 { chamfer } else { radius };
@@ -1363,14 +1452,14 @@ impl Canvas {
             CanvasTarget::Cpu(surface) => {
                 if let Some((sw, sh, pixels)) = cpu_rgba {
                     surface.blit_rgba_rounded(
-                        rect,
+                        by(rect, k),
                         uv,
                         [sw, sh],
                         pixels,
-                        radius,
-                        chamfer,
+                        radius * k,
+                        chamfer * k,
                         tint,
-                        clip,
+                        clip.map(|clip| by(clip, k)),
                     );
                 }
             }
@@ -1389,17 +1478,14 @@ impl Canvas {
         self.draw_centered_glyph_raw(rect, size, Face::Prompts, glyph, color);
     }
 
-    /// Returns the quantized GPU glyph rasterization density (`1.0..=3.0` in `0.25` steps) so
-    /// TrueType text and vector icons rasterize at physical device pixels on HiDPI phones and
-    /// Retina displays without blurring or pixelation.
-    #[inline]
+    /// The pixels to a point that letters and icons are drawn with, so that each pixel of theirs is
+    /// one of the screen's, whichever the screen's scale and the page's zoom.
     fn gpu_glyph_scale(&self) -> f32 {
-        let s = if self.metrics.scale.is_finite() {
-            self.metrics.scale.clamp(1.0, 3.0)
+        if self.metrics.scale.is_finite() {
+            self.metrics.scale.clamp(0.25, 4.0)
         } else {
             1.0
-        };
-        (s * 4.0).round() * 0.25
+        }
     }
 
     /// Emits a single optically centered glyph to the active GPU or CPU backend without mutating
@@ -1416,6 +1502,7 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         let dpr = self.gpu_glyph_scale();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1437,7 +1524,14 @@ impl Canvas {
                 );
             }
             CanvasTarget::Cpu(surface) => {
-                surface.draw_centered_glyph(rect, size, face, glyph_str, color, clip);
+                surface.draw_centered_glyph(
+                    by(rect, k),
+                    size * k,
+                    face,
+                    glyph_str,
+                    color,
+                    clip.map(|clip| by(clip, k)),
+                );
             }
             CanvasTarget::Inspect => {}
         }
@@ -1450,6 +1544,7 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         let dpr = self.gpu_glyph_scale();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1483,7 +1578,14 @@ impl Canvas {
                 }
             }
             CanvasTarget::Cpu(surface) => {
-                surface.draw_text_face(pos, size, face, color, text, clip);
+                surface.draw_text_face(
+                    by(pos, k),
+                    size * k,
+                    face,
+                    color,
+                    text,
+                    clip.map(|clip| by(clip, k)),
+                );
             }
             CanvasTarget::Inspect => {}
         }
@@ -1502,6 +1604,7 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let dx = to[0] - from[0];
@@ -1526,7 +1629,13 @@ impl Canvas {
                 }
             }
             CanvasTarget::Cpu(surface) => {
-                surface.draw_line(from, to, width, color, clip);
+                surface.draw_line(
+                    by(from, k),
+                    by(to, k),
+                    width * k,
+                    color,
+                    clip.map(|clip| by(clip, k)),
+                );
             }
             CanvasTarget::Inspect => {}
         }
@@ -1551,6 +1660,7 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         let count = values.len();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1589,7 +1699,14 @@ impl Canvas {
                 }
             }
             CanvasTarget::Cpu(surface) => {
-                surface.draw_area_sparkline(rect, values, max_val, stroke, fill_top, clip);
+                surface.draw_area_sparkline(
+                    by(rect, k),
+                    values,
+                    max_val,
+                    (2.0 * k, stroke),
+                    fill_top,
+                    clip.map(|clip| by(clip, k)),
+                );
             }
             CanvasTarget::Inspect => {}
         }
@@ -1628,6 +1745,7 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let k = self.dense;
         let clamped_frac = frac.clamp(0.0, 1.0);
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1685,14 +1803,14 @@ impl Canvas {
             }
             CanvasTarget::Cpu(surface) => {
                 surface.arc_ring(
-                    center,
-                    radius,
-                    thickness,
+                    by(center, k),
+                    radius * k,
+                    thickness * k,
                     clamped_frac,
                     track,
                     fill_start,
                     fill_end,
-                    clip,
+                    clip.map(|clip| by(clip, k)),
                 );
             }
             CanvasTarget::Inspect => {}
@@ -1778,6 +1896,11 @@ impl Canvas {
             CanvasTarget::Inspect => (None, None, tree),
         }
     }
+}
+
+/// A place in points, in pixels.
+fn by<const N: usize>(place: [f32; N], dense: f32) -> [f32; N] {
+    place.map(|part| part * dense)
 }
 
 /// Computes aspect-preserving center-crop UV bounds `[u0, v0, u1, v1]` fitting a source image of

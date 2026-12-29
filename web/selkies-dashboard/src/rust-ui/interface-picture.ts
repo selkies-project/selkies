@@ -121,6 +121,7 @@ vec4 eval_grad(float grad_mode, vec2 local, vec4 c0, vec4 c1) {
 
 void main() {
   float kind = v_params.w;
+  float pixel = fwidth(v_pos.x);
 
   // KIND_GLYPH = 5.0: single-channel Alpha8 glyph or mask quad tinted by color0.
   if (kind > 4.5) {
@@ -139,7 +140,7 @@ void main() {
     float fill_cov = 1.0;
     if (radius > 0.5) {
       float d = sdf_rounded_box(p, half_size, radius);
-      float aa = max(fwidth(d), 0.75);
+      float aa = max(fwidth(d), 0.75 * pixel);
       fill_cov = clamp(0.5 - d / aa, 0.0, 1.0);
     }
     vec4 fade = v_color1;
@@ -161,7 +162,7 @@ void main() {
     vec2 local_px = v_local * v_size;
     vec2 cell = mod(local_px + spacing * 0.5, spacing) - spacing * 0.5;
     float dist = length(cell) - 0.85;
-    float aa = max(fwidth(dist), 0.75);
+    float aa = max(fwidth(dist), 0.75 * pixel);
     float cov = clamp(0.5 - dist / aa, 0.0, 1.0);
     float alpha = v_color0.a * cov;
     if (alpha <= 0.001) discard;
@@ -208,7 +209,7 @@ void main() {
   float d = chamfer > 0.5
     ? sdf_chamfer_box(p, half_size, chamfer)
     : sdf_rounded_box(p, half_size, radius);
-  float aa = max(fwidth(d), 0.75);
+  float aa = max(fwidth(d), 0.75 * pixel);
   vec4 col = eval_grad(v_uv_raw.x, v_local, v_color0, v_color1);
 
   float cov = stroke > 0.0
@@ -312,6 +313,40 @@ function linkProgram(gl: WebGL2RenderingContext): WebGLProgram {
   return program;
 }
 
+/** Most pixels the interface is drawn on without a graphics card: a 4K screen's. */
+const MOST_CPU_PIXELS = 3840 * 2160;
+
+/**
+ * Gives `canvas` a pixel for each pixel of the screen it covers. A window of 1001 points at a scale of
+ * 1.5 is 1501.5 pixels wide, and a canvas stretched over the half would blur every letter, so its box
+ * is as wide as its pixels are.
+ * @param canvas The interface's canvas.
+ * @param size Width and height of the window in CSS pixels.
+ * @param scale Screen pixels to a CSS pixel.
+ * @param most Greatest width and height in pixels.
+ * @returns Width and height in pixels.
+ */
+function fitCanvas(
+  canvas: HTMLCanvasElement,
+  size: readonly [number, number],
+  scale: number,
+  most: readonly [number, number],
+): [number, number] {
+  const fit = (points: number, limit: number): [pixels: number, points: number] => {
+    const pixels = Math.max(1, Math.round(points * scale));
+    return pixels > limit ? [limit, points] : [pixels, pixels / scale];
+  };
+  const [width, across] = fit(size[0], most[0]);
+  const [height, down] = fit(size[1], most[1]);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  canvas.style.width = `${across}px`;
+  canvas.style.height = `${down}px`;
+  return [width, height];
+}
+
 /**
  * WebGL 2 instanced overlay renderer driven directly from WASM linear memory.
  */
@@ -384,19 +419,11 @@ export class InterfacePicture {
    * @param scale Device pixel ratio.
    */
   resize(logicalWidth: number, logicalHeight: number, scale: number): void {
-    const safeW = Number.isFinite(logicalWidth) ? logicalWidth : 1;
-    const safeH = Number.isFinite(logicalHeight) ? logicalHeight : 1;
-    const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
-    this.logicalWidth = Math.max(1, Math.round(safeW));
-    this.logicalHeight = Math.max(1, Math.round(safeH));
-    const fbWidth = Math.max(1, Math.min(Math.round(this.logicalWidth * safeScale), this.maxFbWidth));
-    const fbHeight = Math.max(1, Math.min(Math.round(this.logicalHeight * safeScale), this.maxFbHeight));
+    const [fbWidth, fbHeight] = fitCanvas(this.canvas, [logicalWidth, logicalHeight], scale, [this.maxFbWidth, this.maxFbHeight]);
+    this.logicalWidth = fbWidth < this.maxFbWidth ? fbWidth / scale : logicalWidth;
+    this.logicalHeight = fbHeight < this.maxFbHeight ? fbHeight / scale : logicalHeight;
     this.scaleX = fbWidth / this.logicalWidth;
     this.scaleY = fbHeight / this.logicalHeight;
-    if (this.canvas.width !== fbWidth || this.canvas.height !== fbHeight) {
-      this.canvas.width = fbWidth;
-      this.canvas.height = fbHeight;
-    }
   }
 
   /**
@@ -732,6 +759,8 @@ export class CpuPicture {
   private readonly ctx: CanvasRenderingContext2D;
   private imageData: ImageData | null = null;
   private hadContent = false;
+  /** Width and height in pixels. */
+  size: readonly [number, number] = [1, 1];
 
   /**
    * Creates a 2D canvas presenter bound to `canvas`.
@@ -746,18 +775,15 @@ export class CpuPicture {
   }
 
   /**
-   * Updates the 2D backing store size in logical pixels to match `CpuSurface`.
+   * Updates the viewport size and the pixels it is drawn on.
    * @param logicalWidth Viewport width in CSS pixels.
    * @param logicalHeight Viewport height in CSS pixels.
+   * @param scale Device pixel ratio.
    */
-  resize(logicalWidth: number, logicalHeight: number): void {
-    const w = Math.max(1, Math.round(logicalWidth));
-    const h = Math.max(1, Math.round(logicalHeight));
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
-      this.imageData = null;
-    }
+  resize(logicalWidth: number, logicalHeight: number, scale: number): void {
+    const dense = Math.min(scale, Math.max(1, Math.sqrt(MOST_CPU_PIXELS / (logicalWidth * logicalHeight))));
+    const limit = Number.MAX_SAFE_INTEGER;
+    this.size = fitCanvas(this.canvas, [logicalWidth, logicalHeight], dense, [limit, limit]);
   }
 
   /**
@@ -775,12 +801,6 @@ export class CpuPicture {
         this.hadContent = false;
       }
       return;
-    }
-
-    if (this.canvas.width !== width || this.canvas.height !== height) {
-      this.canvas.width = width;
-      this.canvas.height = height;
-      this.imageData = null;
     }
 
     if (!this.imageData || this.imageData.width !== width || this.imageData.height !== height) {

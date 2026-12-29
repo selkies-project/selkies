@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use selkies_ui::batch::UiCmd;
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, StreamKind, UiCommand,
     UiShellId,
@@ -3002,5 +3003,48 @@ fn the_host_is_asked_for_a_player_and_figures_where_they_are_on_the_screen() {
     assert!(!ui.media_panel_open() && ui.stats_active());
     for look in LOOKS {
         assert!(open_at(look, ViewportPreset::Desktop1080p.metrics(), 4).media_panel_open());
+    }
+}
+
+#[test]
+fn letters_have_a_pixel_of_theirs_for_each_of_the_screens() {
+    // A browser's zoom gives a page scales between those of screens.
+    for scale in [0.9, 1.0, 1.1, 1.5, 2.625, 3.5] {
+        let mut ui = open_at(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics(), 0);
+        ui.metrics.scale = scale;
+        ui.mark_dirty();
+        let frame = ui.draw_gpu();
+        let letters = frame.commands.iter().filter_map(|command| match command {
+            UiCmd::Glyph { rect, .. } => Some(*rect),
+            _ => None,
+        });
+        let letters: Vec<_> = letters.collect();
+        assert!(letters.len() > 50);
+        let whole = |part: f32| (part * scale - (part * scale).round()).abs() < 0.01;
+        let off = letters.iter().find(|rect| !rect.iter().all(|part| whole(*part)));
+        assert!(off.is_none(), "at {scale}: {off:?}");
+    }
+}
+
+#[test]
+fn without_a_graphics_card_the_window_is_drawn_on_all_its_pixels() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop720p.metrics(), 0);
+        let (one, two) = (ui.draw_cpu(), ui.draw_cpu_sized((2560, 1440)));
+        assert_eq!((one.width, two.width, two.height), (1280, 2560, 1440));
+        // It is the same picture, and finer than the other enlarged.
+        let (mut far, mut finer) = (0, 0);
+        for y in 0..720 {
+            for x in 0..1280 {
+                let own = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .map(|(dx, dy)| two.pixel(x * 2 + dx, y * 2 + dy).expect("in it"));
+                finer += u32::from(own.iter().any(|part| *part != own[0]));
+                let mean = own.iter().map(|part| i32::from(part.g)).sum::<i32>() / 4;
+                let was = i32::from(one.pixel(x, y).expect("in it").g);
+                far += u32::from((mean - was).abs() > 100);
+            }
+        }
+        assert!(finer > 2000, "{look}: {finer}");
+        assert!(far < 1280 * 720 / 100, "{look}: {far}");
     }
 }

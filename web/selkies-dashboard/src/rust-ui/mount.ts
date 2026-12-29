@@ -339,19 +339,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   const initialVp = readVisualViewportBox();
   const initialWidth = initialVp.width;
   const initialHeight = initialVp.height;
-  const initialScale = Math.max(1, window.devicePixelRatio || 1);
+  const initialScale = window.devicePixelRatio || 1;
   const initialInsets = readSafeInsets();
 
   canvas.style.left = `${initialVp.left}px`;
   canvas.style.top = `${initialVp.top}px`;
-  canvas.style.width = `${initialWidth}px`;
-  canvas.style.height = `${initialHeight}px`;
-
-  if (gpuPicture) {
-    gpuPicture.resize(initialWidth, initialHeight, initialScale);
-  } else if (cpuPicture) {
-    cpuPicture.resize(initialWidth, initialHeight);
-  }
+  (gpuPicture ?? cpuPicture)?.resize(initialWidth, initialHeight, initialScale);
 
   bridge.init({
     shell: initialShell,
@@ -619,17 +612,11 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       const box = readVisualViewportBox();
       const w = box.width;
       const h = box.height;
-      const scale = Math.max(1, window.devicePixelRatio || 1);
+      const scale = window.devicePixelRatio || 1;
       const insets = readSafeInsets();
       canvas.style.left = `${box.left}px`;
       canvas.style.top = `${box.top}px`;
-      canvas.style.width = `${w}px`;
-      canvas.style.height = `${h}px`;
-      if (gpuPicture) {
-        gpuPicture.resize(w, h, scale);
-      } else if (cpuPicture) {
-        cpuPicture.resize(w, h);
-      }
+      (gpuPicture ?? cpuPicture)?.resize(w, h, scale);
       bridge.setInsets(insets[0], insets[1], insets[2], insets[3]);
       bridge.resize(w, h, scale, fingerSized());
       coreBridge?.scheduleFrame();

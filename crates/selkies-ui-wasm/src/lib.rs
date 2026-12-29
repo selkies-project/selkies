@@ -50,6 +50,8 @@ pub const ABI_VERSION: u32 = UI_ABI_VERSION;
 
 /// Default display lifetime in milliseconds for host-pushed toast notifications.
 const DEFAULT_TOAST_TTL_MS: u32 = 3500;
+/// Most pixels across or down that a picture of the interface has.
+const MOST_ACROSS: u32 = 16_384;
 
 /// Configuration payload parsed by [`selkies_ui_init`] when mounting the WebAssembly UI engine.
 #[derive(Clone, Debug, Deserialize)]
@@ -1835,10 +1837,10 @@ pub extern "C" fn selkies_ui_letters_changed() {
     });
 }
 
-/// Renders the current frame to an RGBA8 software framebuffer and returns its byte length
+/// Renders the current frame to an RGBA8 software framebuffer of `width` by `height` pixels and returns its byte length
 /// (readable from [`selkies_ui_cpu_ptr`]).
 #[unsafe(no_mangle)]
-pub extern "C" fn selkies_ui_draw_cpu() -> usize {
+pub extern "C" fn selkies_ui_draw_cpu(width: u32, height: u32) -> usize {
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return 0;
@@ -1846,7 +1848,9 @@ pub extern "C" fn selkies_ui_draw_cpu() -> usize {
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
-        let surface = wasm_ui.ui.draw_cpu();
+        // The size is the page's, and is given back in memory as such.
+        let size = (width.clamp(1, MOST_ACROSS), height.clamp(1, MOST_ACROSS));
+        let surface = wasm_ui.ui.draw_cpu_sized(size);
         wasm_ui.cpu_buf = surface.pixels;
         wasm_ui.cpu_buf.len()
     })
@@ -2294,9 +2298,9 @@ mod tests {
             "expected glyph atlas re-upload after GPU invalidation"
         );
 
-        // CPU render produces a tightly packed RGBA8 framebuffer of 640 * 360 * 4 bytes.
-        let cpu_len = selkies_ui_draw_cpu();
-        assert_eq!(cpu_len, 640 * 360 * 4);
+        // CPU render produces a tightly packed RGBA8 framebuffer of the pixels asked for.
+        let cpu_len = selkies_ui_draw_cpu(960, 540);
+        assert_eq!(cpu_len, 960 * 540 * 4);
         let cpu_ptr = selkies_ui_cpu_ptr();
         assert!(!cpu_ptr.is_null());
         // SAFETY: `cpu_ptr` points to `cpu_len` valid RGBA8 bytes in `STATE`'s `cpu_buf`.

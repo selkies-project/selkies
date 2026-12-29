@@ -57,7 +57,7 @@ impl PrimaryWindow {
         let interface =
             (*is_gpu && (changed || !canvas.has_interface())).then(|| front.ui.draw_gpu());
         if !*is_gpu && (changed || self.ui_surface.is_none()) {
-            self.ui_surface = Some(Arc::new(front.ui.draw_cpu()));
+            self.ui_surface = Some(Arc::new(front.ui.draw_cpu_sized(size.into())));
         }
         let streaming = front.mode == FrontMode::Streaming;
         let pictures = front.pictures().filter(|_| streaming || zoom.is_some());

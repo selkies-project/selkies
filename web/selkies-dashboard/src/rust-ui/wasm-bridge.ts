@@ -506,7 +506,7 @@ interface WasmUiExports {
   selkies_ui_upload_icon: WasmFn6;
   selkies_ui_set_cover: WasmFn4;
   selkies_ui_invalidate_gpu: WasmFn0Void;
-  selkies_ui_draw_cpu: WasmFn0;
+  selkies_ui_draw_cpu: WasmFn2;
   selkies_ui_cpu_ptr: WasmFn0;
   selkies_ui_out_ptr: WasmFn0;
   selkies_ui_agent_dispatch: WasmFn2;
@@ -574,7 +574,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_upload_icon: requireExport<WasmFn6>(exports, 'selkies_ui_upload_icon', 6),
     selkies_ui_set_cover: requireExport<WasmFn4>(exports, 'selkies_ui_set_cover', 4),
     selkies_ui_invalidate_gpu: requireExport<WasmFn0Void>(exports, 'selkies_ui_invalidate_gpu', 0),
-    selkies_ui_draw_cpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_cpu', 0),
+    selkies_ui_draw_cpu: requireExport<WasmFn2>(exports, 'selkies_ui_draw_cpu', 2),
     selkies_ui_cpu_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_cpu_ptr', 0),
     selkies_ui_out_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_out_ptr', 0),
     selkies_ui_agent_dispatch: requireExport<WasmFn2>(exports, 'selkies_ui_agent_dispatch', 2),
@@ -592,8 +592,6 @@ export class WasmUiBridge {
   private readonly api: WasmUiExports;
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder();
-  private logicalWidth = 1;
-  private logicalHeight = 1;
 
   private constructor(api: WasmUiExports) {
     this.api = api;
@@ -646,8 +644,6 @@ export class WasmUiBridge {
    * @returns Non-zero on success, `0` on failure.
    */
   init(cfg: WasmInitConfig): number {
-    this.logicalWidth = Math.max(1, Math.round(cfg.width));
-    this.logicalHeight = Math.max(1, Math.round(cfg.height));
     return this.callWithUtf8(JSON.stringify(cfg), this.api.selkies_ui_init);
   }
 
@@ -670,9 +666,7 @@ export class WasmUiBridge {
    * @param touch Whether primary pointer input is coarse touch.
    */
   resize(w: number, h: number, scale: number, touch: boolean): void {
-    this.logicalWidth = Math.max(1, Math.round(w));
-    this.logicalHeight = Math.max(1, Math.round(h));
-    this.api.selkies_ui_resize(this.logicalWidth, this.logicalHeight, scale, touch ? 1 : 0);
+    this.api.selkies_ui_resize(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)), scale, touch ? 1 : 0);
   }
 
   /**
@@ -911,7 +905,8 @@ export class WasmUiBridge {
    * @param picture Active 2D canvas fallback renderer.
    */
   drawCpu(picture: CpuPicture): void {
-    const len = this.api.selkies_ui_draw_cpu();
+    const [width, height] = picture.size;
+    const len = this.api.selkies_ui_draw_cpu(width, height);
     if (len <= 0) {
       picture.present(new Uint8Array(0), 0, 0);
       return;
@@ -922,7 +917,7 @@ export class WasmUiBridge {
       picture.present(new Uint8Array(0), 0, 0);
       return;
     }
-    picture.present(new Uint8Array(buffer, ptr, len), this.logicalWidth, this.logicalHeight);
+    picture.present(new Uint8Array(buffer, ptr, len), width, height);
   }
 
   /**
