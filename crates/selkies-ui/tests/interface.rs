@@ -1250,6 +1250,81 @@ fn the_keyboard_goes_to_the_session_with_the_pointer() {
 }
 
 #[test]
+fn the_drawer_of_classic_opens_beside_a_user_who_types_on() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let shut = || {
+        let mut ui = open(UiShellId::Classic, metrics);
+        let _ = ui.fold();
+        assert!(!ui.state.dashboard_open && !ui.is_open());
+        ui
+    };
+    // By the pointer or a finger on the handle, which stays over it.
+    for finger in [false, true] {
+        let mut ui = shut();
+        if finger {
+            let (x, y) = center(ui.scene().find("activator").expect("the handle"));
+            let _ = ui.handle_input(&UiInput::TouchTap { x, y });
+        } else {
+            let _ = press(&mut ui, "activator");
+        }
+        assert!(ui.is_open(), "finger {finger}");
+        assert!(!ui.wants_keyboard_capture(), "finger {finger}");
+        // A control in it takes the keyboard, and shutting it gives it back.
+        let _ = press(&mut ui, "section:video:head");
+        assert!(ui.wants_keyboard_capture(), "finger {finger}");
+        let _ = press(&mut ui, "activator");
+        assert!(!ui.is_open() && !ui.wants_keyboard_capture());
+    }
+    // By the chord, and led in and back by the other one.
+    let mut ui = shut();
+    let _ = ui.toggle_beside();
+    assert!(ui.is_open() && !ui.wants_keyboard_capture());
+    let _ = ui.lead_keyboard();
+    assert!(ui.is_open() && ui.wants_keyboard_capture());
+    let _ = ui.lead_keyboard();
+    assert!(ui.is_open() && !ui.wants_keyboard_capture());
+    let mut ui = shut();
+    let _ = ui.lead_keyboard();
+    assert!(ui.is_open() && ui.wants_keyboard_capture());
+
+    // The other looks are walked by key from the first.
+    for look in [UiShellId::Vector01, UiShellId::Pulse, UiShellId::Tactile] {
+        let mut ui = open(look, metrics);
+        let _ = ui.fold();
+        let _ = ui.toggle_beside();
+        assert!(ui.wants_keyboard_capture(), "{look}");
+    }
+}
+
+#[test]
+fn a_key_of_the_sessions_leaves_the_keyboard_to_the_session() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    ui.state.device.touch = true;
+    ui.state.page_tools = vec![PageTool {
+        card: "keys".to_owned(),
+        id: "hold:ControlLeft".to_owned(),
+        name: "CTRL".to_owned(),
+        on: Some(false),
+        ..PageTool::default()
+    }];
+    ui.rebuild();
+    let _ = ui.lead_keyboard();
+    let _ = ui.lead_keyboard();
+    for captured in [false, true] {
+        if ui.wants_keyboard_capture() != captured {
+            let _ = ui.lead_keyboard();
+        }
+        let out = press(&mut ui, "tool:hold:ControlLeft");
+        assert_eq!(
+            out,
+            [UiCommand::PageTool("hold:ControlLeft".to_owned())],
+            "captured {captured}"
+        );
+        assert!(!ui.wants_keyboard_capture(), "captured {captured}");
+    }
+}
+
+#[test]
 fn a_field_keeps_the_keyboard_as_the_pointer_leaves_it() {
     let metrics = ViewportPreset::Desktop1080p.metrics();
     let input = View::ALL.iter().position(|view| *view == View::Input);

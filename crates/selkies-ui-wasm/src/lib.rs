@@ -245,8 +245,12 @@ pub enum CoreEvent {
         /// Serialized [`PresetCatalog`] JSON string.
         json: String,
     },
-    /// Toggles the main dashboard overlay open or closed.
-    ToggleDashboard,
+    /// The chord that opens the dashboard and closes it.
+    ToggleDashboard {
+        /// Whether it leads the keyboard there and back, rather than leave it where it is.
+        #[serde(default)]
+        keyboard: bool,
+    },
     /// What the device can do.
     Device {
         /// The device.
@@ -866,6 +870,9 @@ impl WasmUi {
                     true,
                 );
                 if active {
+                    // From whatever it came, the user is in the game.
+                    let commands = self.ui.fold();
+                    self.pending_commands.extend(commands);
                     if !self.ui.state.dashboard_open && self.ui.state.modal == ModalKind::None {
                         self.ui.state.snapshot.input_ownership = InputOwnership::GamingLock;
                     }
@@ -903,8 +910,12 @@ impl WasmUi {
                 self.ui.mark_dirty();
                 true
             }
-            CoreEvent::ToggleDashboard => {
-                let commands = self.ui.toggle();
+            CoreEvent::ToggleDashboard { keyboard } => {
+                let commands = if keyboard {
+                    self.ui.lead_keyboard()
+                } else {
+                    self.ui.toggle_beside()
+                };
                 self.pending_commands.extend(commands);
                 self.ui.rebuild();
                 true
@@ -1003,7 +1014,15 @@ impl WasmUi {
                     .capabilities
                     .allows_display_mode(parsed)
                 {
+                    let before = self.ui.state.snapshot.display_mode;
                     self.ui.state.snapshot.display_mode = parsed;
+                    if parsed == DisplayMode::Fullscreen
+                        && before != parsed
+                        && self.ui.state.active_shell == UiShellId::Classic
+                    {
+                        let commands = self.ui.fold();
+                        self.pending_commands.extend(commands);
+                    }
                     self.ui.mark_dirty();
                 }
                 true
@@ -1505,6 +1524,17 @@ pub extern "C" fn selkies_ui_input_captured() -> u32 {
             return 0;
         };
         u32::from(wasm_ui.ui.wants_keyboard_capture())
+    })
+}
+
+/// Returns `1` while the interface is open, whoever has the keyboard, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_is_open() -> u32 {
+    STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
+        u32::from(guard.as_ref().is_some_and(|wasm_ui| wasm_ui.ui.is_open()))
     })
 }
 
@@ -2455,6 +2485,30 @@ mod tests {
             assert_eq!(wasm_ui.ui.state.live_gamepads.len(), 1);
             assert_eq!(wasm_ui.ui.state.live_gamepads[0].index, 2);
         });
+    }
+
+    #[test]
+    fn the_drawer_shuts_as_the_page_goes_to_a_mode_of_the_sessions() {
+        let classic = default_init_json().replace(r#""shell": "tactile""#, r#""shell": "classic""#);
+        assert!(classic.contains(r#""shell": "classic""#));
+        assert_eq!(init_with_json(&classic), 1);
+        for mode in [
+            r#"{"type":"display_mode","mode":"fullscreen"}"#,
+            r#"{"type":"gaming_mode","active":true}"#,
+        ] {
+            let _ = push_event_json(r#"{"type":"toggle_dashboard","keyboard":true}"#);
+            assert_eq!((selkies_ui_is_open(), selkies_ui_input_captured()), (1, 1));
+            assert_eq!(push_event_json(mode), 1);
+            assert_eq!(
+                (selkies_ui_is_open(), selkies_ui_input_captured()),
+                (0, 0),
+                "{mode}"
+            );
+        }
+        // Told again of a fullscreen that lasts, it stays as the user opened it since.
+        let _ = push_event_json(r#"{"type":"toggle_dashboard"}"#);
+        let _ = push_event_json(r#"{"type":"display_mode","mode":"fullscreen"}"#);
+        assert_eq!((selkies_ui_is_open(), selkies_ui_input_captured()), (1, 0));
     }
 
     #[test]

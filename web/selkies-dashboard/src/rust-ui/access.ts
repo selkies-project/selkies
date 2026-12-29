@@ -14,6 +14,7 @@
  * interface's own while it is moved by key.
  * @module
  */
+import { focusStream } from './core-bridge';
 import type { WasmSaid, WasmUiBridge, WasmUiInput } from './wasm-bridge';
 
 /** The element each role is, with the ARIA role it is given where the element has not got it. */
@@ -169,7 +170,7 @@ export class SpokenInterface {
     const active = document.activeElement;
     const here = this.root.contains(active);
     if (!this.bridge.inputCaptured()) {
-      if (here && active instanceof HTMLElement) active.blur();
+      if (here) focusStream();
       return;
     }
     const element = this.focus === null ? undefined : this.elements.get(this.focus);

@@ -404,7 +404,7 @@ export type WasmEvent =
       file_name?: string;
     }
   | { type: 'presets'; json: string }
-  | { type: 'toggle_dashboard' }
+  | { type: 'toggle_dashboard'; keyboard: boolean }
   | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; message: string }
   | { type: 'theme'; dark: boolean }
   | { type: 'display_mode'; mode: WasmDisplayMode }
@@ -488,6 +488,7 @@ interface WasmUiExports {
   selkies_ui_hit_test: WasmFn2;
   selkies_ui_input_captured: WasmFn0;
   selkies_ui_pressed_beside: WasmFn0;
+  selkies_ui_is_open: WasmFn0;
   selkies_ui_finger_down: WasmFn2;
   selkies_ui_finger_up: WasmFn0Void;
   selkies_ui_cursor: WasmFn0;
@@ -555,6 +556,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_hit_test: requireExport<WasmFn2>(exports, 'selkies_ui_hit_test', 2),
     selkies_ui_input_captured: requireExport<WasmFn0>(exports, 'selkies_ui_input_captured', 0),
     selkies_ui_pressed_beside: requireExport<WasmFn0>(exports, 'selkies_ui_pressed_beside', 0),
+    selkies_ui_is_open: requireExport<WasmFn0>(exports, 'selkies_ui_is_open', 0),
     selkies_ui_finger_down: requireExport<WasmFn2>(exports, 'selkies_ui_finger_down', 2),
     selkies_ui_finger_up: requireExport<WasmFn0Void>(exports, 'selkies_ui_finger_up', 0),
     selkies_ui_cursor: requireExport<WasmFn0>(exports, 'selkies_ui_cursor', 0),
@@ -751,6 +753,14 @@ export class WasmUiBridge {
    */
   pressedBeside(): boolean {
     return this.api.selkies_ui_pressed_beside() !== 0;
+  }
+
+  /**
+   * Whether the interface is open, whoever has the keyboard.
+   * @returns Whether it is.
+   */
+  isOpen(): boolean {
+    return this.api.selkies_ui_is_open() !== 0;
   }
 
   /**

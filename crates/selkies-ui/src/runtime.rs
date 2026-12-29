@@ -432,6 +432,21 @@ impl SelkiesUi {
                 && (self.keyboard_captured || self.look.takes_window(&self.metrics)))
     }
 
+    /// Whether the interface is on the screen beyond its handle and what lies over the stream.
+    pub fn is_open(&self) -> bool {
+        self.scene.covered > 0 || self.state.is_in_hub() || self.state.dashboard_open
+    }
+
+    /// Whether the control `id` is one of the session's keys, or leads to them: pressing it leaves
+    /// the keyboard to the session, whose next key goes with it.
+    fn is_soft_key(&self, id: &str) -> bool {
+        let key = ["tool:hold:", "tool:key:", "tool:chord:"];
+        !self.look.takes_window(&self.metrics)
+            && (key.iter().any(|kind| id.starts_with(kind))
+                || id == "classic:soft_keys_more"
+                || id == "keyboard:show")
+    }
+
     /// Releases keyboard focus from an open non-modal dashboard back to the remote session,
     /// clearing any active text-field edit and focus ring.
     pub fn release_keyboard_capture(&mut self) {
@@ -929,6 +944,7 @@ impl SelkiesUi {
             UiInput::Use { id } => self.use_by_name(id, None),
             UiInput::SlideTo { id, at } => self.use_by_name(id, Some(*at)),
             UiInput::FocusOn { id } => {
+                self.keyboard_captured |= self.state.dashboard_open;
                 self.focus_on(id.clone());
                 Vec::new()
             }
@@ -1194,13 +1210,22 @@ impl SelkiesUi {
                 self.release_keyboard_capture();
                 return Vec::new();
             }
-            HitResult::UiControl => self.keyboard_captured = true,
+            HitResult::UiControl => {}
         }
         let Some(item) = self.scene.control_at(x, y) else {
+            self.keyboard_captured = true;
             return self.press_beside(x, y);
         };
         let (id, what) = (item.node.id.clone(), item.node.what.clone());
-        if item.node.disabled {
+        if self.is_soft_key(&id) && !item.node.disabled {
+            self.release_keyboard_capture();
+            self.pressed = Some(id);
+            return Vec::new();
+        }
+        let disabled = item.node.disabled;
+        // The handle opens and shuts, and says itself who has the keyboard after.
+        self.keyboard_captured |= !matches!(what, What::Handle { .. });
+        if disabled {
             // A finger points at nothing before.
             self.state.asked_why = Some(id).filter(|id| self.is_off(id));
             return Vec::new();
@@ -1285,7 +1310,7 @@ impl SelkiesUi {
                     edge: held.edge.as_str().to_owned(),
                 }];
             }
-            Drag::Handle(_) => return self.toggle(),
+            Drag::Handle(_) => return self.toggle_beside(),
             Drag::None => {}
         }
         let hit = self
@@ -1372,6 +1397,41 @@ impl SelkiesUi {
         self.keyboard_captured = open;
         self.hover(None);
         act::open_interface(&mut self.state, open)
+    }
+
+    /// Opens the interface, or closes it, for one who goes on in the session. The drawer of Classic
+    /// lies beside the stream, whose user types on until a control in it is pressed. The other
+    /// looks are walked by key from the first.
+    pub fn toggle_beside(&mut self) -> Vec<UiCommand> {
+        let out = self.toggle();
+        if self.state.active_shell == crate::contract::UiShellId::Classic {
+            self.keyboard_captured = false;
+        }
+        out
+    }
+
+    /// Leads the keyboard into the interface, which opens for it, or back to the session. A look
+    /// that has the whole window has the keyboard while it is open, and shuts.
+    pub fn lead_keyboard(&mut self) -> Vec<UiCommand> {
+        if !self.state.dashboard_open || self.look.takes_window(&self.metrics) {
+            return self.toggle();
+        }
+        self.dirty = true;
+        if self.keyboard_captured {
+            self.release_keyboard_capture();
+        } else {
+            self.keyboard_captured = true;
+        }
+        Vec::new()
+    }
+
+    /// Shuts the interface as the page goes to a mode whose user is in the session.
+    pub fn fold(&mut self) -> Vec<UiCommand> {
+        if self.state.dashboard_open && !self.state.is_in_hub() {
+            self.toggle()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Takes one key.

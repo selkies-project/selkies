@@ -570,20 +570,20 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   window.addEventListener('gamepadconnected', onGamepadConnected);
   window.addEventListener('gamepaddisconnected', onGamepadDisconnected);
 
-  // Hold `touch-action: none` on the root document while the overlay captures input so mobile
+  // Hold `touch-action: none` on the root document while the overlay is open so mobile
   // compositors (Firefox Android APZ / Chrome Android) never steal vertical drags over sheets,
   // Apps, or Files for browser pan or pull-to-refresh.
   let touchActionHeld = false;
   let prevHtmlTouchAction = '';
   let prevBodyTouchAction = '';
-  const syncRootTouchAction = (captured: boolean): void => {
-    if (captured && !touchActionHeld) {
+  const syncRootTouchAction = (open: boolean): void => {
+    if (open && !touchActionHeld) {
       prevHtmlTouchAction = document.documentElement.style.touchAction;
       prevBodyTouchAction = document.body.style.touchAction;
       document.documentElement.style.touchAction = 'none';
       document.body.style.touchAction = 'none';
       touchActionHeld = true;
-    } else if (!captured && touchActionHeld) {
+    } else if (!open && touchActionHeld) {
       document.documentElement.style.touchAction = prevHtmlTouchAction;
       document.body.style.touchAction = prevBodyTouchAction;
       touchActionHeld = false;
@@ -602,9 +602,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     },
     onCaptureChange: (captured) => {
       onOpen(captured);
-      syncRootTouchAction(captured);
       syncGamepadPolling();
     },
+    onOpenChange: syncRootTouchAction,
   });
   if (document.fullscreenElement) {
     coreBridge.notifyDisplayMode('fullscreen');
@@ -1197,9 +1197,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     if (!key) return;
     event.stopImmediatePropagation();
     event.preventDefault();
-    coreBridge?.dispatchInput({ kind: 'key_press', key, mods });
+    if (isMenuToggleChord) coreBridge?.toggle(mods.alt || mods.meta);
+    else coreBridge?.dispatchInput({ kind: 'key_press', key, mods });
   };
 
+  // What closes over the page gives the focus back to what had it, which may be the canvas of an interface that is shut by now.
+  canvas.addEventListener('focus', () => { if (!bridge.inputCaptured()) focusStream(); });
   window.addEventListener('pointerdown', onPointerDown, { capture: true });
   window.addEventListener('pointermove', onPointerMove, { capture: true });
   window.addEventListener('pointerrawupdate', onPointerRawUpdate, { capture: true });

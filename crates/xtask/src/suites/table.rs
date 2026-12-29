@@ -1055,6 +1055,7 @@ pub static SUITES: &[Suite] = &[
             "webkit-websockets",
             "phone",
             "touched",
+            "drawer",
             "displays-2",
             "displays-4",
             "beside-chromium",

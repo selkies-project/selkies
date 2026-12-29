@@ -82,7 +82,10 @@ export interface CoreBridgeOptions {
   gpuPicture: InterfacePicture | null;
   cpuPicture: CpuPicture | null;
   allowedShells: readonly RustShellId[];
+  /** Called as the interface takes the keyboard, and as it gives it back. */
   onCaptureChange: (captured: boolean) => void;
+  /** Called as the interface opens, and as it shuts. */
+  onOpenChange: (open: boolean) => void;
   /** Called whenever the interface may have changed what is written in. */
   onSettled: () => void;
 }
@@ -179,6 +182,7 @@ export class CoreBridge {
   private readonly isGpu: boolean;
   private readonly allowedShells: readonly RustShellId[];
   private readonly onCaptureChange: (captured: boolean) => void;
+  private readonly onOpenChange: (open: boolean) => void;
   private readonly onSettled: () => void;
   private readonly apps: AppsFeed;
   private readonly cover: CoverFeed;
@@ -187,6 +191,7 @@ export class CoreBridge {
   /** What was last told of each kind, so that what did not change is not told again. */
   private readonly told = new Map<string, string>();
   private lastCaptured = false;
+  private lastOpen = false;
   /** What the user may have asked the device for: less motion, more contrast, less glass. */
   private readonly wishes = ['(prefers-reduced-motion: reduce)', '(prefers-contrast: more)', '(prefers-reduced-transparency: reduce)']
     .map((query) => window.matchMedia(query));
@@ -219,6 +224,7 @@ export class CoreBridge {
     this.isGpu = options.gpuPicture !== null;
     this.allowedShells = options.allowedShells;
     this.onCaptureChange = options.onCaptureChange;
+    this.onOpenChange = options.onOpenChange;
     this.onSettled = options.onSettled;
     this.apps = new AppsFeed(this.bridge, () => { this.scheduleFrame(); });
     this.cover = new CoverFeed(this.bridge, () => { this.scheduleFrame(); });
@@ -312,11 +318,21 @@ export class CoreBridge {
   }
 
   /**
+   * Opens the interface by its chord, or shuts it.
+   * @param keyboard Whether the chord leads the keyboard there and back.
+   */
+  toggle(keyboard: boolean): void {
+    this.happen({ type: 'toggle_dashboard', keyboard });
+    this.settle();
+  }
+
+  /**
    * Tells the interface that the page went to fullscreen or left it.
    * @param mode How the page is shown now.
    */
   notifyDisplayMode(mode: WasmDisplayMode): void {
     this.tell({ type: 'display_mode', mode });
+    this.settle();
   }
 
   /**
@@ -491,8 +507,7 @@ export class CoreBridge {
     switch (message.type) {
       case 'fileDialogLimits': this.happen({ type: 'files_refused', refused: message.refused === true }); break;
       case 'toggleDashboard':
-        this.happen({ type: 'toggle_dashboard' });
-        this.settle();
+        this.toggle(message.keyboard === true);
         break;
       case 'gamepadButtonUpdate': {
         const [index, button, value] = [message.gamepadIndex, message.buttonIndex, message.value].map((n) => numberOr(n));
@@ -801,13 +816,19 @@ export class CoreBridge {
   }
 
   private syncInputCapture(): void {
+    const open = this.bridge.isOpen();
+    if (open !== this.lastOpen) {
+      this.lastOpen = open;
+      if (open) this.session?.settings.relistAudioDevices();
+      this.session?.dashboard.reportChromeOpen(open);
+      this.onOpenChange(open);
+    }
     const captured = this.bridge.inputCaptured();
     if (captured === this.lastCaptured) return;
     this.lastCaptured = captured;
-    if (captured) this.session?.settings.relistAudioDevices();
     if (captured && !this.bridge.wantsTextInput()) this.canvas.focus({ preventScroll: true });
-    else if (!captured && document.activeElement === this.canvas) focusStream();
-    this.session?.dashboard.reportChromeOpen(captured);
+    // The element a screen reader knows a control by, or the field over one, may have it as well as the canvas.
+    else if (!captured && this.canvas.parentElement?.contains(document.activeElement)) focusStream();
     this.onCaptureChange(captured);
   }
 }
