@@ -160,7 +160,7 @@ impl FakeHost {
                 "clipboard_binary" => {
                     let mime = parts.next().unwrap_or("").to_string();
                     let data = BASE64.decode(parts.next().unwrap_or("")).unwrap();
-                    out.push(Payload::binary(mime, data));
+                    out.push(Payload::binary(mime, data).marked(secret));
                     secret = false;
                 }
                 "clipboard_start" => {
@@ -181,7 +181,7 @@ impl FakeHost {
                                 Payload::text(text)
                             });
                         } else {
-                            out.push(Payload::binary(mime, buf));
+                            out.push(Payload::binary(mime, buf).marked(secret));
                         }
                     }
                     secret = false;
@@ -1329,8 +1329,8 @@ fn x11_reads_a_password_managers_copy_as_a_secret() {
     )
     .unwrap();
     assert!(
-        is_secret(&p, HIDDEN_TEXT),
-        "a secret copy reads as its text alone, whatever else it offers"
+        p.secret && p.mime == FLAVORS_MIME && !p.may_be_password(),
+        "a marked copy reads whole, by the rule of any other: {p:?}"
     );
     let p = x11_table_read(&[("UTF8_STRING", b""), (HINTS[0], b"secret")], false).unwrap();
     assert!(is_secret(&p, ""), "an empty secret reads as an empty one");
@@ -1372,6 +1372,86 @@ async fn a_hint_that_reads_as_nothing_marks_a_secret() {
         let p = h.app_clipboard_read(true).await.unwrap();
         assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}, refused");
     }
+}
+
+/// A browser's private window marks every copy as a password manager does: a picture or markup is
+/// read whole on every rung, and kept out of sight; a picture nobody takes is no empty secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marked_picture_or_markup_is_read_whole_and_concealed() {
+    const PNG: &[u8] = b"\x89PNG";
+    let picture: &[(&str, &[u8])] = &[
+        ("text/html", b"<img src=\"x\">"),
+        ("image/png", PNG),
+        (HINTS[0], b"secret"),
+    ];
+    let markup: &[(&str, &[u8])] = &[
+        ("text/html", b"<b>rich</b>"),
+        ("text/plain", b"rich"),
+        ("UTF8_STRING", b"rich"),
+        (HINTS[0], b"secret"),
+    ];
+    let rich = Payload::envelope(&text_entries(&markup[..2])).marked(true);
+    let png = Payload::binary("image/png", PNG).marked(true);
+    assert_eq!(x11_table_read(picture, true), Some(png.clone()));
+    // The X11 table names its text by one target.
+    let x11: Vec<(&str, &[u8])> = vec![markup[0], markup[2], markup[3]];
+    assert_eq!(x11_table_read(&x11, true), Some(rich.clone()));
+    let staged = text_entries(&[markup[0], markup[1], markup[3]]);
+    assert_eq!(native_payload(&staged, true), Some(rich.clone()));
+    for (offer, wanted) in [(picture, &png), (markup, &rich)] {
+        let h = nested_handler(controller(), FakeCompositor::new().with_app(offer), true);
+        assert_eq!(h.app_clipboard_read(true).await.as_ref(), Some(wanted));
+    }
+    let bare: &[(&str, &[u8])] = &[("image/png", PNG), (HINTS[0], b"secret")];
+    assert_eq!(native_payload(&text_entries(bare), true), Some(png.clone()));
+    assert_eq!(x11_table_read(bare, false), None, "pictures are not taken");
+    assert_eq!(native_payload(&text_entries(bare), false), None);
+    assert!(!format!("{png:?}{rich:?}").contains("bytes"));
+}
+
+/// The session letting a marked picture go takes nothing back from the clients, whose user copied
+/// it; a client's own marked copy is offered on with the hint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marked_picture_stays_and_a_clients_mark_goes_on() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let host = controller();
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(host.clone(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    comp.copy(text_entries(&[
+        ("image/png", b"\x89PNG"),
+        (HINTS[0], b"secret"),
+    ]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    comp.copy(vec![]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        host.payloads(1),
+        [Payload::binary("image/png", &b"\x89PNG"[..]).marked(true)],
+        "delivered once, marked, and not retracted"
+    );
+    stop_monitor(&h, task).await;
+
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    let picture = |data: &[u8]| format!("cb,image/png,{}", BASE64.encode(data));
+    assert!(h.on_message(1, "clipboard_secret").await);
+    h.on_message(2, &picture(b"\x89PNG2")).await;
+    h.on_message(1, &picture(b"\x89PNG1")).await;
+    h.on_message(1, &picture(b"\x89PNG3")).await;
+    let marked: Vec<bool> = comp
+        .offers
+        .lock()
+        .iter()
+        .map(|(offer, _)| offer.iter().any(|(m, _)| m == HINTS[0]))
+        .collect();
+    assert_eq!(
+        marked,
+        [false, true, false],
+        "the mark is of its client's next copy alone"
+    );
 }
 
 /// The `xclip` rung reads a copy whose hint it lists and reads as nothing as a secret, whether
@@ -1454,7 +1534,7 @@ fn the_compositors_flavors_read_a_secret_as_its_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn data_control_reads_a_secret_as_its_text_alone() {
+async fn data_control_reads_a_marked_copy_whole() {
     for hint in HINTS {
         let comp = FakeCompositor::new().with_app(&[
             ("image/png", b"\x89PNG"),
@@ -1463,13 +1543,10 @@ async fn data_control_reads_a_secret_as_its_text_alone() {
         ]);
         let h = nested_handler(controller(), comp.clone(), true);
         let p = h.app_clipboard_read(true).await.unwrap();
-        assert!(
-            is_secret(&p, HIDDEN_TEXT),
-            "data-control: a copy offering {hint} reads as its text alone, marked secret"
-        );
-        assert!(
-            !comp.app_reads.lock().contains(&"image/png".to_string()),
-            "the picture beside it is never read"
+        assert_eq!(
+            p,
+            Payload::binary("image/png", &b"\x89PNG"[..]).marked(true),
+            "data-control: a picture offering {hint} reads as itself, marked secret"
         );
     }
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);

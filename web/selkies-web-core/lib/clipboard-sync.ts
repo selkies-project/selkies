@@ -139,12 +139,10 @@ interface PendingWrite {
 interface HeldSecret {
     /** The secret text. */
     text: string;
-    /** Whether its time is up. */
+    /** Whether the session let it go. */
     due: boolean;
     /** Whether a take-back is running. */
     busy: boolean;
-    /** The timer that makes it due. */
-    timer: ReturnType<typeof setTimeout> | null;
 }
 
 /** A dashboard's wait for the session's clipboard (`ClipboardSync.request`). */
@@ -856,9 +854,6 @@ export function createDeferredClipboardWriter(): DeferredClipboardWriter {
     };
 }
 
-/** How long a secret the session copied may stay on the local clipboard. */
-export const SECRET_CLIPBOARD_TTL_MS = 60000;
-
 export interface SecretClipboardGuard {
   /** A secret reached the local */
   landed: (text: string) => void;
@@ -866,6 +861,8 @@ export interface SecretClipboardGuard {
   holds: (text: string) => boolean;
   /** The session's clipboard moved on: the secret */
   retract: () => void;
+  /** The session holds the same text as an ordinary copy: it stays. */
+  release: () => void;
 }
 
 /**
@@ -873,10 +870,11 @@ export interface SecretClipboardGuard {
  *
  * A password manager marks what it copies so that no clipboard history keeps
  * it, and empties its own clipboard after a while. A page can put no such mark
- * on what it writes, so a secret written here is taken back instead:
- * `SECRET_CLIPBOARD_TTL_MS` after it landed, or as soon as the session's
- * clipboard moves on, whichever comes first -- and only while the local
- * clipboard still holds it, since anything else there is a copy made since.
+ * on what it writes, so a secret written here is taken back instead, as soon
+ * as the session's clipboard moves on, and only while the local clipboard
+ * still holds it, since anything else there is a copy made since. How long
+ * that is, is the session's to say: a browser's private window marks every
+ * copy as a password manager does, and its user pastes when they please.
  * The check waits a task, so the write of the payload that retracted the
  * secret is issued first; a write issued before the check lands before it,
  * and one issued during it cancels the clear, since either replaces the
@@ -929,7 +927,6 @@ export function createSecretClipboardGuard({ isChromium, writer, onCleared }: { 
     }
 
     function due(s: HeldSecret): void {
-        clearTimeout(s.timer);
         s.due = true;
         setTimeout(takeBack, 0);
     }
@@ -941,14 +938,14 @@ export function createSecretClipboardGuard({ isChromium, writer, onCleared }: { 
     return {
         landed(text: string): void {
             if (!isChromium) return;
-            if (secret) clearTimeout(secret.timer);
-            const s: HeldSecret = { text, due: false, busy: false, timer: null };
-            s.timer = setTimeout((): void => due(s), SECRET_CLIPBOARD_TTL_MS);
-            secret = s;
+            secret = { text, due: false, busy: false };
         },
         holds: (text: string): boolean => !!secret && secret.text === text,
         retract(): void {
             if (secret) due(secret);
+        },
+        release(): void {
+            secret = null;
         },
     };
 }
@@ -1005,11 +1002,12 @@ export interface IncomingClipboard {
  * nothing or a page that just came, does not, as the user may have copied
  * something else here since.
  *
- * A `secret` payload is text a password manager copied in the session. Its
+ * A `secret` payload is a copy its program marked as nobody's to keep. Its
  * preview reaches the dashboards masked, never as the text, and nothing of it
- * is stored anywhere but this module's memory; written locally, it is watched
- * by `createSecretClipboardGuard`, which takes it back when its time is up or
- * when any later payload shows the session's clipboard moved on. An empty
+ * is stored anywhere but this module's memory. Text alone may be a password:
+ * written locally, it is watched by `createSecretClipboardGuard`, which takes
+ * it back when a later payload shows the session's clipboard moved on. A
+ * picture or markup is none, and stays as any other copy does. An empty
  * secret is that retraction without a replacement: the session's clipboard no
  * longer holds the secret, so nothing is written, and the local copy is taken
  * back where it is still there.
@@ -1144,7 +1142,7 @@ export function createIncomingClipboard({
             onSuccess: kind === 'image' ? (): void => onImageWritten(mime)
                 : (): void => {
                     clipboardSync.noteLocal(landing.localSig);
-                    if (secret) guard.landed(landing.text!);
+                    if (secret && kind === 'text') guard.landed(landing.text!);
                 },
             onFailure: kind === 'image' ? onImageWriteFailed
                 : (err: Error): void => console.error(`Could not copy the session clipboard to the local one: ${err && err.name} - ${err && err.message}`),
@@ -1198,12 +1196,9 @@ export function createIncomingClipboard({
             sessionSecret = t.secret && text ? text : null;
             onPreview(text, !!sessionSecret);
             content = { text };
-            if (guard.holds(text) && t.secret) {
-                // The session copied the secret again: it stays for a full term.
-                if (!fresh) guard.landed(text);
-            } else {
-                guard.retract();
-            }
+            // The session may hold the same text on from another program, which does not mark it.
+            if (!guard.holds(text)) guard.retract();
+            else if (!t.secret) guard.release();
             if (t.secret && !text) {
                 withdraw(t.landing, 'retracted');
                 return;
@@ -1217,7 +1212,8 @@ export function createIncomingClipboard({
             if (t.kind === 'flavours') {
                 const flavours = unpackClipboardFlavours(bytesOf(decoded.result));
                 clipboardSync.resolveServer(flavours.text || flavours.html, null, t.mime, digest);
-                onPreview(flavours.text || flavours.html);
+                if (t.secret) sessionSecret = flavours.text || flavours.html;
+                onPreview(flavours.text || flavours.html, t.secret);
                 content = flavours;
             } else {
                 const blob = new Blob([bytesOf(decoded.result)], { type: t.mime });
@@ -1269,7 +1265,7 @@ export function createIncomingClipboard({
         }
         const kind = kindOf(mime);
         if (!kind || (kind === 'image' && !binaryEnabled())) return null;
-        return { kind, mime, cacheOnly, secret: kind === 'text' && !!(secret || marked), copied,
+        return { kind, mime, cacheOnly, secret: !!(secret || marked), copied,
                  gen: ++generation, landing: null };
     }
 

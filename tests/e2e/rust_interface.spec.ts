@@ -28,6 +28,7 @@ import { Checks } from '../lib/checks.ts';
 import { REPO, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
+import { noisePng } from '../lib/png.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 /** The assembled web bundle, the only one with the interface's module in it (`scripts/ci/build-web.sh`). */
@@ -476,10 +477,12 @@ async function touched(host: Host): Promise<Checks> {
 /** The drawer of Classic lies beside the stream as the dashboard's does: whoever opens it goes on in the session, and what began there ends there. */
 async function drawer(host: Host): Promise<Checks> {
     const res = new Checks('rust-interface-drawer');
+    const picture = noisePng(83, 40, 7);
     const { url } = await host.start({ label: 'drawer', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'classic', SELKIES_USE_CPU: 'true' } });
     const browser = await launchBrowser('chromium');
     try {
         const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US' });
+        await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url });
         await ctx.addInitScript({ content: WIRE_TAP_JS });
         const page = await ctx.newPage();
         await page.goto(`${url}/`, { waitUntil: 'load' });
@@ -508,6 +511,11 @@ async function drawer(host: Host): Promise<Checks> {
             return composes && (await ev<string[]>(page, 'window.__wireSent')).includes('kd,113');
         };
         await page.mouse.click(900, 500);
+        // Firefox marks every copy of a private window as password managers do theirs.
+        const marked = await host.ownClipboard(null, { 'image/png': picture, 'x-kde-passwordManagerHint': 'secret' });
+        res.check('a picture marked secret is copied out of the session', await until(() => ev(page, `navigator.clipboard.read().then(async ([item]) =>
+            item.types.includes('image/png') && (await createImageBitmap(await item.getType('image/png'))).width === 83, () => false)`)));
+        await marked.release();
         const handle = await middle('activator');
         await page.mouse.click(...handle);
         res.check('the mouse opens it', await opened());

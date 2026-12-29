@@ -87,12 +87,10 @@ impl Local for Device {
 mod system {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSNumber, NSString};
-    use objc2_ui_kit::{
-        UIPasteboard, UIPasteboardOptionExpirationDate, UIPasteboardOptionLocalOnly,
-    };
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
+    use objc2_ui_kit::{UIPasteboard, UIPasteboardOptionLocalOnly};
 
-    use crate::clipboard_io::{Copied, SECRET, Unread};
+    use crate::clipboard_io::{Copied, Unread};
     use crate::picture;
 
     const TEXT: &str = "public.utf8-plain-text";
@@ -161,22 +159,12 @@ mod system {
         let item = NSDictionary::from_retained_objects(&names, &values);
         let items = NSArray::from_retained_slice(&[item]);
         let options = if secret {
-            // The system takes it away by itself, though the program may be asleep by then, and
-            // gives it to no other device.
-            let ends = NSDate::dateWithTimeIntervalSinceNow(SECRET.as_secs_f64());
-            // SAFETY: both names are the system's own and are there since iOS 10.
-            let names = unsafe {
-                [
-                    UIPasteboardOptionExpirationDate,
-                    UIPasteboardOptionLocalOnly,
-                ]
-            };
+            // The system gives it to no other device.
+            // SAFETY: the name is the system's own and is there since iOS 10.
+            let names = unsafe { [UIPasteboardOptionLocalOnly] };
             NSDictionary::from_retained_objects(
                 &names,
-                &[
-                    Retained::<AnyObject>::from(ends),
-                    Retained::<AnyObject>::from(NSNumber::new_bool(true)),
-                ],
+                &[Retained::<AnyObject>::from(NSNumber::new_bool(true))],
             )
         } else {
             NSDictionary::new()

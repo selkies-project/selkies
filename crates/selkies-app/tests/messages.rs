@@ -74,6 +74,7 @@ const SAID: &[(&str, Arm)] = &[
     ("cbd", Makes("{kind}d,{id}")),
     ("cbe", Makes("{kind}e,{id}")),
     ("cbs", Does),
+    ("clipboard_secret", Does),
     ("cmd", Does),
     ("co", Does),
     (

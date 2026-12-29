@@ -29,8 +29,8 @@
 //!
 //! The readable targets are one set in one precedence order on every rung, since a target
 //! offered on one path must be readable on all of them: a password manager's hint first
-//! (`SECRET_HINTS`, a copy marked `secret`, or offering the hint with no value, reads as its
-//! text alone), then the markup (`text/html`), the pictures (`image/png` first), a file
+//! (`SECRET_HINTS`, a copy marked `secret`, or offering the hint with no value, is concealed
+//! whatever it holds: a browser's private window marks every copy so), then the markup (`text/html`), the pictures (`image/png` first), a file
 //! manager's `text/uri-list` resolved to the picture it names, and the plain text. A copy
 //! whose markup carries text is text, and its picture is left out; one whose markup is only
 //! an `img` tag is the picture ([`flavors::markup_has_text`]). Markup travels with the plain
@@ -43,7 +43,9 @@
 //! unless something newer took it, and a paste chord pressed before then waits for it. A
 //! secret is offered with the hint that marked it, so the session's clipboard history skips
 //! it again, and the mark rides to the clients ahead of the payload (`clipboard_secret`),
-//! which keep it out of sight; an empty secret tells them the session let the secret go.
+//! which keep it out of sight. Text alone may be a password: an empty secret tells the clients
+//! that the session let it go, and they take it back. A picture or markup is no password, and
+//! stays where it was copied to.
 //!
 //! Echo suppression: the bytes this server writes become the change baseline before the write,
 //! so the ownership change that write raises never re-broadcasts a client's own content, and
@@ -164,6 +166,11 @@ pub fn secret_hint(value: &[u8]) -> bool {
     trimmed.is_empty() || trimmed == b"secret"
 }
 
+/// Whether a target is of what no password manager copies: a picture, markup, or files.
+pub fn more_than_text(target: &str) -> bool {
+    target.starts_with("image/") || matches!(target, "text/html" | "text/uri-list")
+}
+
 /// Text with LF line ends and no trailing line end: the form two clipboards holding the same
 /// text agree on, whatever line ends each keeps.
 fn same_lines(text: &[u8]) -> Vec<u8> {
@@ -191,10 +198,9 @@ fn same_lines(text: &[u8]) -> Vec<u8> {
 /// it secret.
 ///
 /// Text is `text/plain`; markup with the text beneath it is an envelope under
-/// [`FLAVORS_MIME`]; a picture carries its own mime. A secret is text alone, since markup or
-/// a picture beside it would leave the secret where the mark cannot follow; an empty secret
-/// tells the clients that the session's clipboard no longer holds the one sent before it.
-/// `Debug` shows neither a secret's text nor its length, so a log line printing a payload
+/// [`FLAVORS_MIME`]; a picture carries its own mime. Any of them may be a secret, which is kept
+/// out of sight; an empty one tells the clients that the session's clipboard no longer holds the
+/// secret text sent before it. `Debug` shows neither a secret's content nor its length, so a log line printing a payload
 /// keeps it out of sight.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Payload {
@@ -229,6 +235,18 @@ impl Payload {
             bytes: bytes.into(),
             secret: false,
         }
+    }
+
+    /// The same, a secret too where its owner marked the copy it is of.
+    #[must_use]
+    pub fn marked(mut self, secret: bool) -> Payload {
+        self.secret |= secret;
+        self
+    }
+
+    /// Whether this may be a password: a secret of text alone, as password managers copy it.
+    pub fn may_be_password(&self) -> bool {
+        self.secret && self.is_text()
     }
 
     /// Markup and the text beneath it as one envelope.
@@ -792,7 +810,7 @@ impl Clipboard {
 
     /// Read the selection of the compositor the apps use over the pixelflux data-control
     /// client; None when it is empty or unreadable. A copy its owner marked secret reads as
-    /// its text alone. A persistent failure is reported once, not per read.
+    /// any other, and is a secret. A persistent failure is reported once, not per read.
     async fn app_clipboard_read(&self, use_binary: bool) -> Option<Payload> {
         let comp = self.compositor.clone()?;
         let display = self.session.app_display();
@@ -801,17 +819,17 @@ impl Clipboard {
                          types: &[String]|
               -> Result<Option<Payload>, String> {
             let has = |m: &str| types.iter().any(|t| t == m);
-            if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h))
-                && comp
+            let secret = match SECRET_HINTS.iter().find(|h| has(h)) {
+                Some(hint) => comp
                     .clipboard_read_app(display, hint)?
-                    .is_none_or(|v| secret_hint(&v))
+                    .is_none_or(|v| secret_hint(&v)),
+                None => false,
+            };
+            if secret
+                && !types.iter().any(|t| more_than_text(t))
+                && !APP_TEXT_MIMES.iter().any(|m| has(m))
             {
-                let Some(source) = APP_TEXT_MIMES.iter().find(|m| has(m)) else {
-                    return Ok(Some(Payload::concealed("")));
-                };
-                return Ok(comp
-                    .clipboard_read_app(display, source)?
-                    .map(|d| Payload::concealed(String::from_utf8_lossy(&d).into_owned())));
+                return Ok(Some(Payload::concealed("")));
             }
             let html = if has("text/html") {
                 comp.clipboard_read_app(display, "text/html")?
@@ -826,7 +844,7 @@ impl Clipboard {
                 && let Some(data) = comp.clipboard_read_app(display, target)?
                 && !data.is_empty()
             {
-                return Ok(Some(Payload::binary(*target, data)));
+                return Ok(Some(Payload::binary(*target, data).marked(secret)));
             }
             if let Some(html) = html {
                 let plain = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
@@ -840,14 +858,13 @@ impl Clipboard {
                 if !plain.is_empty() {
                     entries.push(("text/plain".to_string(), plain));
                 }
-                return Ok(Some(Payload::envelope(&entries)));
+                return Ok(Some(Payload::envelope(&entries).marked(secret)));
             }
             if let Some(source) = APP_TEXT_MIMES.iter().find(|m| has(m))
                 && let Some(data) = comp.clipboard_read_app(display, source)?
             {
-                return Ok(Some(Payload::text(
-                    String::from_utf8_lossy(&data).into_owned(),
-                )));
+                let text = String::from_utf8_lossy(&data).into_owned();
+                return Ok(Some(Payload::text(text).marked(secret)));
             }
             Ok(None)
         };
@@ -856,7 +873,8 @@ impl Clipboard {
         let whole = move || {
             let types = comp.clipboard_types_app(&d)?;
             let payload = read(&comp, &d, &types)?;
-            if payload.as_ref().is_some_and(|p| !p.secret) && comp.clipboard_types_app(&d)? != types
+            if payload.as_ref().is_some_and(|p| !p.may_be_password())
+                && comp.clipboard_types_app(&d)? != types
             {
                 return Err("the selection changed while it was read".into());
             }
@@ -957,7 +975,7 @@ impl Clipboard {
             (p, None) if p.mime == FLAVORS_MIME => match flavors::flavors(&p.bytes) {
                 Ok(entries) => {
                     let (mime, data) = entries[0].clone();
-                    (Payload::binary(mime, data), Some(entries))
+                    (Payload::binary(mime, data).marked(p.secret), Some(entries))
                 }
                 Err(e) => {
                     warn!(target: "input", "clipboard envelope rejected: {e}");
@@ -997,7 +1015,11 @@ impl Clipboard {
                         (payload.mime.clone(), payload.bytes.to_vec()),
                     ];
                     return self
-                        .set_clipboard(Payload::binary("image/png", png), Some(entries), false)
+                        .set_clipboard(
+                            Payload::binary("image/png", png).marked(payload.secret),
+                            Some(entries),
+                            false,
+                        )
                         .await;
                 }
                 Ok(_) => {}
@@ -1056,8 +1078,8 @@ impl Clipboard {
                 ("image/png".to_string(), png.clone()),
                 (original.mime.clone(), original.bytes.to_vec()),
             ];
-            self.set_clipboard(Payload::binary("image/png", png), Some(entries), true)
-                .await;
+            let png = Payload::binary("image/png", png).marked(original.secret);
+            self.set_clipboard(png, Some(entries), true).await;
         }
         let _ = done.send(true);
     }
@@ -1273,8 +1295,8 @@ impl Clipboard {
 
 /// What the capture compositor's own selection reads as, from the flavors its sink delivered:
 /// a picture as bytes with its mime where pictures are taken, markup with the text beneath it
-/// as one envelope, text as text, and the text alone as a secret where the owner marked the
-/// copy secret; None for a picture where none is taken, and for a cleared selection, which is
+/// as one envelope, text as text, each a secret where the owner marked the copy so; None for a
+/// picture where none is taken, and for a cleared selection, which is
 /// delivered without flavors. A copy whose markup carries text is text, a picture beside it
 /// notwithstanding.
 pub fn native_payload(entries: &[Entry], use_binary: bool) -> Option<Payload> {
@@ -1289,11 +1311,8 @@ pub fn native_payload(entries: &[Entry], use_binary: bool) -> Option<Payload> {
         .iter()
         .find(|(m, _)| m != "text/html" && !m.starts_with("image/"))
         .map(|(_, d)| d);
-    if hinted {
-        let text = plain
-            .map(|d| String::from_utf8_lossy(d).into_owned())
-            .unwrap_or_default();
-        return Some(Payload::concealed(text));
+    if hinted && entries.is_empty() {
+        return Some(Payload::concealed(""));
     }
     let html = entries
         .iter()
@@ -1304,16 +1323,16 @@ pub fn native_payload(entries: &[Entry], use_binary: bool) -> Option<Payload> {
     if let Some((mime, data)) = image
         && !html.is_some_and(|h| flavors::markup_has_text(h))
     {
-        return use_binary.then(|| Payload::binary(mime.clone(), data.clone()));
+        return use_binary.then(|| Payload::binary(mime.clone(), data.clone()).marked(hinted));
     }
     if let Some(html) = html {
         let mut flavors = vec![("text/html".to_string(), html.clone())];
         if let Some(plain) = plain.filter(|p| !p.is_empty()) {
             flavors.push(("text/plain".to_string(), plain.clone()));
         }
-        return Some(Payload::envelope(&flavors));
+        return Some(Payload::envelope(&flavors).marked(hinted));
     }
-    plain.map(|d| Payload::text(String::from_utf8_lossy(d).into_owned()))
+    plain.map(|d| Payload::text(String::from_utf8_lossy(d).into_owned()).marked(hinted))
 }
 
 /// A one-reader queue of deliveries from a foreign thread, holding the newest `CAP` items:

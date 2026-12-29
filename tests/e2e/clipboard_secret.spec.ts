@@ -5,16 +5,18 @@
  */
 
 // A password copied in the session stays out of sight on the page, and off
-// the local clipboard once the session is done with it.
+// the local clipboard once the session is done with it. A copy that a user
+// made arrives and stays, though its program marks it the same way.
 //
 // KeePassXC and KDE offer `x-kde-passwordManagerHint` = `secret` beside a
 // password they copy, and a toolkit that validates mime types sees it only
 // under a `text/` or `application/` prefix. The page shows such a copy masked
 // in both dashboards' clipboard panes, with a button that copies it, and
 // keeps nothing of it in storage or in the document. With seamless sync it
-// writes it to the local clipboard and takes it back 60 seconds later, or as
-// soon as the session's clipboard lets it go, but only while the local
-// clipboard still holds it. That check runs where the engine allows one
+// writes it to the local clipboard and takes it back as soon as the session's
+// clipboard lets it go, and no sooner, but only while the local clipboard
+// still holds it. Firefox marks every copy of a private window so, pictures
+// and markup among them: those land whole, and stay once the session is done. That check runs where the engine allows one
 // without a gesture or a prompt, Chromium with clipboard-read granted;
 // Firefox and WebKit read nothing for it, which is checked as well. The
 // session's copy comes from an X client offering the hint, or on Wayland from
@@ -30,15 +32,15 @@ import { Checks } from '../lib/checks.ts';
 import { openClipboardPanel } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, runtimeDir, suitesBin, type Held } from '../lib/host.ts';
+import { noisePng } from '../lib/png.ts';
 import { within } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const HINTS = ['x-kde-passwordManagerHint', 'text/x-kde-passwordManagerHint', 'application/x-kde-passwordManagerHint'];
 const MASK = '•'.repeat(8);
 const WL_SOCKET = 'wayland-1';
-// The core's term for a secret on the local clipboard, plus the slack a
-// delivery and the check take.
-const TERM_S = 60;
+// How long a secret the session holds is watched for: once it was taken back after 60 s.
+const HELD_S = 70;
 
 const TAP_JS = `(() => {
   window.__clipMsgs = [];
@@ -123,9 +125,9 @@ class Owner {
     private held: Held | null = null;
     private app: ChildProcessWithoutNullStreams | null = null;
 
-    static async take(host: Host, wayland: boolean, runtime: string, text: string, hint = HINTS[0], value: string | null = 'secret'): Promise<Owner> {
+    static async take(host: Host, wayland: boolean, runtime: string, text: string, hint = HINTS[0], value: string | null = 'secret', more: Readonly<Record<string, string>> = {}): Promise<Owner> {
         const owner = new Owner();
-        const entries: Record<string, string> = value === null ? {} : { [hint]: value };
+        const entries: Record<string, string> = { ...more, ...(value === null ? {} : { [hint]: value }) };
         if (wayland) {
             const offers: [string, string][] = [['text/plain;charset=utf-8', text], ['text/plain', text], ...Object.entries(entries)];
             const app = spawn(suitesBin('wl-clipboard-owner'), [WL_SOCKET, ...offers.flatMap(([mime, value]) => ['--offer', mime, value])],
@@ -291,10 +293,7 @@ async function unreadableHintCheck(res: Checks, tag: string, page: Page, s: Sess
     await sleep(1000);
 }
 
-/**
- * Chromium takes a secret back when the session lets it go, and when its term
- * is up, only while the local clipboard still holds it.
- */
+/** Chromium takes a secret back when the session lets it go, and no sooner, only while the local clipboard still holds it. */
 async function takeBackChecks(res: Checks, tag: string, page: Page, s: Session): Promise<void> {
     let secret = `pw-${tag}-release-Zq8!`;
     let owner = await Owner.take(s.host, s.wayland, s.runtime, secret);
@@ -313,32 +312,49 @@ async function takeBackChecks(res: Checks, tag: string, page: Page, s: Session):
     await sleep(4000);
     res.check(`${tag} a copy the user made since is left alone when the session lets go`, (await localText(page)) === 'a copy the user made', masked(await localText(page), secret));
 
-    secret = `pw-${tag}-term-Zq8!`;
+    secret = `pw-${tag}-held-Zq8!`;
     owner = await Owner.take(s.host, s.wayland, s.runtime, secret);
     try {
         await waitUntil(async () => (await localText(page)) === secret, 10);
-        const landedAt = Date.now();
-        await sleep((TERM_S - 5) * 1000);
-        const early = await localText(page);
-        const gone = await waitUntil(async () => (await localText(page)) === '', 12, 0.5);
-        res.check(`${tag} a secret still held is taken back when its term is up, not before`, early === secret && gone,
-            `at ${TERM_S - 5} s ${r(masked(early, secret).slice(0, 20))}, emptied after ${((Date.now() - landedAt) / 1000).toFixed(1)} s`);
+        await sleep(HELD_S * 1000);
+        res.check(`${tag} a secret the session still holds is there after ${HELD_S} s`, (await localText(page)) === secret, masked(await localText(page), secret).slice(0, 20));
     } finally {
         await owner.release();
     }
-    await sleep(1500);
-
-    secret = `pw-${tag}-term-kept-Zq8!`;
-    owner = await Owner.take(s.host, s.wayland, s.runtime, secret);
-    try {
-        await waitUntil(async () => (await localText(page)) === secret, 10);
-        await js(page, "navigator.clipboard.writeText('another copy the user made')");
-        await sleep((TERM_S + 5) * 1000);
-        res.check(`${tag} a copy the user made since is left alone when the term is up`, (await localText(page)) === 'another copy the user made', masked(await localText(page), secret));
-    } finally {
-        await owner.release();
-    }
+    res.check(`${tag} and is taken back once it lets go`, await waitUntil(async () => (await localText(page)) === '', 8));
     await sleep(1000);
+}
+
+/** What stands on the local clipboard: each type, a picture with its width. */
+const LOCAL_JS = `navigator.clipboard.read().then(async (items) => {
+  const out = [];
+  for (const item of items) for (const type of item.types) {
+    const blob = await item.getType(type);
+    out.push(type.startsWith('image/') ? type + ' ' + (await createImageBitmap(blob)).width : type + ' ' + await blob.text());
+  }
+  return out.join('\\n');
+}).catch((e) => 'ERR:' + e.name)`;
+
+/** Markup and a picture whose program marks them as a password manager does land whole, are masked, and stay. */
+async function markedCopyChecks(res: Checks, tag: string, page: Page, s: Session): Promise<void> {
+    const there = async (): Promise<string> => String(await js(page, LOCAL_JS));
+    const text = `rich-${tag}-Zq8!`;
+    const owner = await Owner.take(s.host, s.wayland, s.runtime, text, HINTS[0], 'secret', { 'text/html': `<b>${text}</b>` });
+    const landed = await waitUntil(async () => /text\/html [^\n]*<b>/.test(await there()), 10);
+    res.check(`${tag} marked markup lands with its formatting`, landed && (await localText(page)) === text, masked(await there(), text).slice(0, 80));
+    const preview = await lastPreview(page);
+    res.check(`${tag} and reaches the page's panes as the flag alone`, preview.secret === true && preview.text === '', masked(r(preview), text));
+    await owner.release();
+    await sleep(3000);
+    res.check(`${tag} it stays once the session lets it go`, (await localText(page)) === text, masked(await localText(page), text));
+    // The Wayland owner of this spec offers words alone.
+    if (s.wayland) return;
+    const picture = await s.host.ownClipboard(null, { 'image/png': noisePng(83, 40, 7), 'text/html': '<img src="https://example.org/a.png">', [HINTS[0]]: 'secret' });
+    const came = await waitUntil(async () => (await there()).includes('image/png 83'), 10);
+    res.check(`${tag} a marked picture lands`, came, (await there()).slice(0, 80));
+    await picture.release();
+    await sleep(3000);
+    res.check(`${tag} and stays once the session lets it go`, (await there()).includes('image/png 83'), (await there()).slice(0, 80));
 }
 
 /** A shared viewer's page, beside the controller's, takes nothing of the session's clipboard. */
@@ -378,6 +394,7 @@ async function block(host: Host, res: Checks, mode: string, wayland: boolean): P
             await maskedChecks(res, tag, page, s, dashboard, 'chromium', i + 1);
             if (dashboard === 'default') {
                 await unreadableHintCheck(res, tag, page, s);
+                await markedCopyChecks(res, tag, page, s);
                 await takeBackChecks(res, tag, page, s);
                 if (browser !== null) await viewerChecks(res, tag, browser, url, mode, s);
             }

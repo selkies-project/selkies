@@ -28,6 +28,8 @@ const ASKED: Duration = Duration::from_millis(20);
 pub struct Device {
     clipboard: Clipboard,
     system: system::System,
+    /// What was last read is marked as nobody's to keep.
+    concealed: bool,
 }
 
 impl Device {
@@ -37,7 +39,11 @@ impl Device {
         clipboard
             .and_then(|clipboard| {
                 let system = system::System::open()?;
-                Ok(Device { clipboard, system })
+                Ok(Device {
+                    clipboard,
+                    system,
+                    concealed: false,
+                })
             })
             .map_err(|e| log::info!(target: "clipboard", "no clipboard on this device: {e}"))
             .ok()
@@ -71,15 +77,23 @@ impl Local for Device {
     }
 
     fn read(&mut self, pictures: bool) -> Result<Option<Copied>, Unread> {
-        if self.system.left_alone()? {
+        self.concealed = self.system.left_alone()?;
+        let there = self.there(pictures)?;
+        if there.is_none() || (self.concealed && matches!(there, Some(Copied::Text(_)))) {
             return Ok(None);
         }
-        let there = self.there(pictures)?;
         // Another may have been copied while this one was read, which takes a while where it is large.
-        if there.is_some() && self.system.left_alone()? {
+        if self.concealed && self.system.changed() {
+            return Err(Unread::Occupied);
+        }
+        if !self.concealed && self.system.left_alone()? {
             return Ok(None);
         }
         Ok(there)
+    }
+
+    fn concealed(&self) -> bool {
+        self.concealed
     }
 
     fn write(&mut self, copy: &Copied, secret: bool) -> Result<(), String> {

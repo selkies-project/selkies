@@ -558,7 +558,7 @@ impl Dispatcher {
                 }
             }
             "cws" | "cbs" | "cwd" | "cbd" | "cwe" | "cbe" | "cw" | "cb" | "cr"
-            | "REQUEST_CLIPBOARD" | "_ebc" => {
+            | "clipboard_secret" | "REQUEST_CLIPBOARD" | "_ebc" => {
                 let clipboard = self.clipboard();
                 clipboard.handle(conn.unwrap_or_default(), msg).await;
                 // A copy that is whole, which nothing takes on into the machine.

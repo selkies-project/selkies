@@ -5,7 +5,8 @@
  */
 
 //! The clipboard verbs a client sends: `cw`/`cb` for one text or binary payload, the
-//! `cws`/`cwd`/`cwe` and `cbs`/`cbd`/`cbe` multipart transfers, `cr` for a fetch, and
+//! `cws`/`cwd`/`cwe` and `cbs`/`cbd`/`cbe` multipart transfers, `clipboard_secret` ahead of a
+//! copy its owner marked secret, which is then offered with the hint, `cr` for a fetch, and
 //! `REQUEST_CLIPBOARD` for the copy a keyboard shortcut asks the session for.
 //!
 //! Policy is enforced here, so a modified client cannot move content a direction the
@@ -81,6 +82,8 @@ struct Transfer {
     /// is still received to its end, since a page still sending would otherwise meet a
     /// mismatched chunk with each of its remaining ones.
     outdated: bool,
+    /// Its owner marked the copy secret.
+    secret: bool,
 }
 
 /// Per-client fetch bookkeeping: the `REQUEST_CLIPBOARD` debounce and the `cr` reads in
@@ -90,6 +93,8 @@ struct Transfer {
 pub(crate) struct Requests {
     last_request: HashMap<ClientId, Instant>,
     reads: HashSet<ClientId>,
+    /// Who said that the next copy is a secret.
+    marked: HashSet<ClientId>,
 }
 
 impl Clipboard {
@@ -101,7 +106,13 @@ impl Clipboard {
     pub async fn on_message(self: &Arc<Self>, client: ClientId, msg: &str) -> bool {
         let toks: Vec<&str> = msg.split(',').collect();
         let policy = self.policy();
+        // Whatever becomes of the copy after it, the mark is spent.
+        let secret = matches!(toks[0], "cws" | "cbs" | "cw" | "cb")
+            && self.requests.lock().marked.remove(&client);
         match toks[0] {
+            "clipboard_secret" => {
+                self.requests.lock().marked.insert(client);
+            }
             "cws" | "cbs" => {
                 let binary = toks[0] == "cbs";
                 let mime = if binary {
@@ -157,6 +168,7 @@ impl Clipboard {
                     declared: declared as usize,
                     buffer: Vec::new(),
                     outdated: false,
+                    secret,
                 });
                 if binary {
                     debug!(target: "input", "Starting multi-part binary clipboard receive ({mime}), total size: {declared}");
@@ -243,8 +255,12 @@ impl Clipboard {
                     return true;
                 }
                 debug!(target: "input", "Finished multi-part clipboard receive. Total size: {received}");
-                self.on_incoming(&transfer.mime, Bytes::from(transfer.buffer), true)
-                    .await;
+                let data = Bytes::from(transfer.buffer);
+                if let Some((payload, flavors)) = Self::decode_incoming(&transfer.mime, data, true)
+                {
+                    let payload = payload.marked(transfer.secret);
+                    self.write_incoming(payload, flavors, true).await;
+                }
             }
             "cr" => {
                 if !policy.outbound() {
@@ -298,7 +314,7 @@ impl Clipboard {
                     return true;
                 }
                 match BASE64.decode(toks[2]) {
-                    Ok(data) => self.on_single(toks[1], Bytes::from(data)).await,
+                    Ok(data) => self.on_single(toks[1], Bytes::from(data), secret).await,
                     Err(e) => error!(target: "input", "Binary clipboard write error: {e}"),
                 }
             }
@@ -311,7 +327,8 @@ impl Clipboard {
                     Some(Ok(data)) => {
                         // Invalid sequences are dropped, as the browser's own decoder would.
                         let text: String = data.utf8_chunks().map(|c| c.valid()).collect();
-                        self.on_single("text/plain", Bytes::from(text)).await;
+                        self.on_single("text/plain", Bytes::from(text), secret)
+                            .await;
                     }
                     Some(Err(e)) => error!(target: "input", "Clipboard decode error: {e}"),
                     None => error!(target: "input", "Clipboard decode error: missing payload"),
@@ -344,23 +361,14 @@ impl Clipboard {
         self.inbound.lock().transfer = None;
     }
 
-    /// Content a client pushed, decoded: a flavor envelope is unpacked and written as its
-    /// markup with every flavor offered, anything else as it is. True when the clipboard took
-    /// it; the audit collector hears of a transfer that did.
-    pub async fn on_incoming(self: &Arc<Self>, mime: &str, data: Bytes, multipart: bool) -> bool {
-        match Self::decode_incoming(mime, data, multipart) {
-            Some((payload, flavors)) => self.write_incoming(payload, flavors, multipart).await,
-            None => false,
-        }
-    }
-
     /// A copy that came in one message: one the clipboard can take ends the transfer in
     /// progress before it is written, so the transfer's end cannot land after it. A rejected
     /// one leaves the transfer to land.
-    async fn on_single(self: &Arc<Self>, mime: &str, data: Bytes) {
+    async fn on_single(self: &Arc<Self>, mime: &str, data: Bytes, secret: bool) {
         if let Some((payload, flavors)) = Self::decode_incoming(mime, data, false) {
             self.supersede_transfer();
-            self.write_incoming(payload, flavors, false).await;
+            self.write_incoming(payload.marked(secret), flavors, false)
+                .await;
         }
     }
 

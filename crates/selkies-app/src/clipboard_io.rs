@@ -21,10 +21,12 @@
 //! waits. Copies cross by themselves only while a window of the session has the focus: the last one
 //! made on either side meanwhile crosses as one gets it. What this device's user copied without the
 //! session's focus wins over all that the session copied in that time, whichever came later: it was
-//! made to be pasted, there or here. What a program marks as nobody's to keep, as password managers do,
-//! and copies of files are left alone; a paste in the session that comes after files is told so. A secret of the session's stays off the clipboard until its user
-//! asks for it, and is taken back from there after a minute, or as soon as the session lets go of it,
-//! another begins, or the program ends.
+//! made to be pasted, there or here. Copies of files are left alone; a paste in the session that comes
+//! after files is told so. A program may mark a copy as nobody's to keep: password managers do, and a
+//! browser's private window does with all it copies. Text alone that is marked may be a password: this
+//! device's stays here, and the session's stays off the clipboard until its user asks for it, and is
+//! taken back from there as soon as the session lets go of it, another begins, or the program ends.
+//! A picture or formatted text is none, and crosses as any other, the mark with it.
 //!
 //! A clipboard another program holds just then is read again a moment later, and a copy that did not
 //! reach the session may be sent again. [`ClipboardBridge::way`] says whether a copy is on its way or
@@ -49,8 +51,6 @@ use crate::picture::{self, Picture};
 
 /// How often a new copy is looked for while a session is open.
 const LOOK: Duration = Duration::from_millis(100);
-/// How long a secret stays on this device's clipboard.
-pub const SECRET: Duration = Duration::from_secs(60);
 /// How long the thread has to hand the clipboard over as the application ends.
 const ENDING: Duration = Duration::from_millis(500);
 /// How long a clipboard that cannot be read just then is tried again.
@@ -157,8 +157,12 @@ pub trait Local {
     /// Whether something was copied since the last look, which costs next to nothing.
     fn changed(&mut self) -> bool;
     /// What is there now, a picture only where `pictures` are wanted; `None` where there is nothing, or
-    /// the program that copied it wants it left alone.
+    /// it is text that the program that copied it wants left alone.
     fn read(&mut self, pictures: bool) -> Result<Option<Copied>, Unread>;
+    /// Whether the program marked what was last read as nobody's to keep.
+    fn concealed(&self) -> bool {
+        false
+    }
     /// Puts `copy` there, marked for others to leave alone where it is a `secret`; the change that
     /// makes is not reported by [`Local::changed`].
     fn write(&mut self, copy: &Copied, secret: bool) -> Result<(), String>;
@@ -358,8 +362,8 @@ struct Exchange<L> {
     waits: bool,
     /// Since when it could not be read.
     occupied: Option<Instant>,
-    /// The secret put here, and since when.
-    secret: Option<(Copied, Instant)>,
+    /// The secret put here.
+    secret: Option<Copied>,
 }
 
 impl<L: Local> Exchange<L> {
@@ -416,8 +420,7 @@ impl<L: Local> Exchange<L> {
     fn act(&mut self, orders: Orders, reads: bool) -> Result<(), Failure> {
         let policy = orders.policy.unwrap_or_default();
         let moved_on = orders.begun || orders.let_go || orders.came.is_some();
-        let secret = self.secret.as_ref();
-        if secret.is_some_and(|(_, since)| moved_on || since.elapsed() >= SECRET) {
+        if moved_on {
             self.take_back();
         }
         if orders.policy.is_some() && !policy.send && self.number > orders.settled {
@@ -497,7 +500,7 @@ impl<L: Local> Exchange<L> {
             Some(Asked::PutSecret(text)) => {
                 let secret = Copied::Text(text);
                 self.put(&secret, true)?;
-                self.secret = Some((secret, Instant::now()));
+                self.secret = Some(secret);
                 Ok(())
             }
             Some(Asked::PutFiles(files, since)) => {
@@ -545,7 +548,7 @@ impl<L: Local> Exchange<L> {
                 Copied::Picture(picture::read(&data).map_err(Failure::PictureNotPut)?)
             }
         };
-        self.put(&copy, false)?;
+        self.put(&copy, came.secret)?;
         log::debug!(target: "clipboard", "a copy of the session's is on this device's clipboard");
         Ok(())
     }
@@ -598,7 +601,7 @@ impl<L: Local> Exchange<L> {
                 text
             }
         };
-        let payload = match copy {
+        let mut payload = match copy {
             Copied::Text(text) if text.is_empty() => return Ok(()),
             Copied::Text(text) => ClipboardPayload::text(ends(text)),
             Copied::Formatted { html, text } => ClipboardPayload::formatted(&html, &ends(text)),
@@ -607,6 +610,7 @@ impl<L: Local> Exchange<L> {
             }
             Copied::Files(_) => return Ok(()),
         };
+        payload.secret = self.local.concealed();
         self.same = Some(print);
         self.send(payload, session);
         Ok(())
@@ -614,7 +618,7 @@ impl<L: Local> Exchange<L> {
 
     /// Takes a secret back off this device's clipboard, where it still is.
     fn take_back(&mut self) {
-        if let Some((secret, _)) = self.secret.take()
+        if let Some(secret) = self.secret.take()
             && self.local.holds(&secret)
         {
             self.local.clear();
@@ -650,7 +654,7 @@ impl ClipboardSession {
         if orders.session != self.session || self.shared.shut.load(Ordering::Acquire) {
             return Shown::default();
         }
-        if copy.secret {
+        if copy.secret && copy.is_text() {
             let text = String::from_utf8_lossy(&copy.data).into_owned();
             let held = !text.is_empty();
             *self.shared.secret.lock() = held.then_some(text);
@@ -662,21 +666,25 @@ impl ClipboardSession {
                 ..Shown::default()
             };
         }
+        let mut hidden = None;
         let shown = match copy.content() {
             Ok(ClipboardContent::Text(text)) => text,
             Ok(ClipboardContent::Formatted { html, text }) => {
-                if text.is_empty() {
-                    html
+                let shown = if text.is_empty() { html } else { text };
+                if copy.secret {
+                    hidden = Some(shown);
+                    String::new()
                 } else {
-                    text
+                    shown
                 }
             }
             Ok(ClipboardContent::Picture { mime, .. }) => mime,
             Err(_) => String::new(),
         };
         // What answers a fetch is what was there before, and not a copy made now.
+        let secret = hidden.is_some();
         if copy.reply_to.is_none() {
-            *self.shared.secret.lock() = None;
+            *self.shared.secret.lock() = hidden;
             orders.came = Some(copy);
             self.shared.left.notify_one();
         }
@@ -685,7 +693,7 @@ impl ClipboardSession {
         Shown {
             truncated: text.len() < shown.len(),
             text: text.to_owned(),
-            secret: false,
+            secret,
         }
     }
 
@@ -1259,6 +1267,24 @@ mod tests {
         desk.copies(text("ours"));
         desk.step(|orders| orders.let_go = true);
         assert_eq!(desk.held(), Some(&text("ours")));
+    }
+
+    #[test]
+    fn formatted_text_that_is_marked_crosses_and_is_not_shown() {
+        let mut marked = ClipboardPayload::formatted("<b>hunter2</b>", "hunter2");
+        marked.secret = true;
+        let mut desk = Desk::new(ALL);
+        desk.comes(marked.clone());
+        let there = desk.held().cloned();
+        assert!(matches!(there, Some(Copied::Formatted { .. })), "{there:?}");
+        // It is no password: the session letting it go takes nothing away here.
+        desk.step(|orders| orders.let_go = true);
+        assert_eq!(desk.held().cloned(), there);
+
+        let bridge = ClipboardBridge::over(|| None::<Paper>);
+        let shown = bridge.session().take(marked);
+        assert_eq!((shown.secret, shown.text.as_str()), (true, ""));
+        assert!(bridge.shared.orders.lock().came.is_some(), "it is put here");
     }
 
     #[test]

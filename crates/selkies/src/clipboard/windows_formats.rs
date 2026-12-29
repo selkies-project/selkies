@@ -122,12 +122,10 @@ impl Copied for [Entry] {
 }
 
 /// A copy as one payload, by the rule the X11 monitor reads a selection by
-/// (`x11::read_selection`): the text alone of a secret, a picture where pictures are taken unless
-/// its markup carries text, the markup with the text beneath it, and else the text.
+/// (`x11::read_selection`): a picture where pictures are taken unless its markup carries text, the
+/// markup with the text beneath it, and else the text; a secret where its owner marked it.
 pub fn payload<C: Copied + ?Sized>(copied: &C, use_binary: bool) -> Option<Payload> {
-    if copied.secret() {
-        return Some(Payload::concealed(copied.text().unwrap_or_default()));
-    }
+    let secret = copied.secret();
     let html = copied.html().filter(|html| !html.is_empty());
     if use_binary
         && !html
@@ -135,30 +133,25 @@ pub fn payload<C: Copied + ?Sized>(copied: &C, use_binary: bool) -> Option<Paylo
             .is_some_and(|html| flavors::markup_has_text(html.as_bytes()))
         && let Some((mime, picture)) = copied.picture()
     {
-        return Some(Payload::binary(mime, picture));
+        return Some(Payload::binary(mime, picture).marked(secret));
     }
     let text = copied.text();
     let Some(html) = html else {
-        return text.map(Payload::text);
+        let text = text.or_else(|| (secret && copied.picture().is_none()).then(String::new));
+        return text.map(|text| Payload::text(text).marked(secret));
     };
     let mut entries = vec![("text/html".to_string(), html.into_bytes())];
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         entries.push(("text/plain".to_string(), text.into_bytes()));
     }
-    Some(Payload::envelope(&entries))
+    Some(Payload::envelope(&entries).marked(secret))
 }
 
-/// The formats that carry `entries`, in the order a program should prefer them. A secret is its
-/// text and the marks; an entry of a type no format stands for is left out, as is a picture of a
+/// The formats that carry `entries`, in the order a program should prefer them, and the marks of a
+/// secret after them; an entry of a type no format stands for is left out, as is a picture of a
 /// kind few programs take until its PNG comes beside it (`Clipboard::add_png_beside`).
 pub fn offers(entries: &[Entry]) -> Vec<(Target, Vec<u8>)> {
     let mut out = Vec::new();
-    if entries.secret() {
-        let text = entries.text().unwrap_or_default();
-        out.push((Target::Text, text_to_windows(&text)));
-        out.extend(SECRET_MARKS.map(|(mark, data)| (Target::Registered(mark), data.to_vec())));
-        return out;
-    }
     for (mime, data) in entries.iter().filter(|(_, data)| !data.is_empty()) {
         let text = || String::from_utf8_lossy(data);
         match mime.as_str() {
@@ -177,6 +170,12 @@ pub fn offers(entries: &[Entry]) -> Vec<(Target, Vec<u8>)> {
             }
             _ => {}
         }
+    }
+    if entries.secret() {
+        if out.is_empty() {
+            out.push((Target::Text, text_to_windows("")));
+        }
+        out.extend(SECRET_MARKS.map(|(mark, data)| (Target::Registered(mark), data.to_vec())));
     }
     out
 }
@@ -905,6 +904,24 @@ mod tests {
         }
         let read = payload(&entries[..], true).unwrap();
         assert!(read.secret && read.bytes == "hunter2");
+    }
+
+    #[test]
+    fn a_marked_picture_or_markup_is_offered_and_read_whole() {
+        for (mime, data) in [("image/png", &b"\x89PNG"[..]), ("text/html", b"<b>x</b>")] {
+            let entries = [entry(mime, data), entry(SECRET_HINTS[0], b"secret")];
+            let offered = offers(&entries);
+            assert!(offered.len() > SECRET_MARKS.len(), "{mime} and the marks");
+            assert!(matches!(offered.last(), Some((Target::Registered(mark), _))
+                if SECRET_MARKS.iter().any(|(known, _)| known == mark)));
+            let read = payload(&entries[..], true).unwrap();
+            assert!(read.secret && !read.may_be_password(), "{mime}");
+        }
+        let picture = [
+            entry("image/png", b"\x89PNG"),
+            entry(SECRET_HINTS[0], b"secret"),
+        ];
+        assert!(payload(&picture[..], false).is_none(), "pictures not taken");
     }
 
     #[test]

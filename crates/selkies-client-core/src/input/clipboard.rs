@@ -223,6 +223,7 @@ impl ClipboardEncoder {
         Ok(Verbs {
             copy: copy.clone(),
             id,
+            mark: copy.secret,
             chunk_bytes: self.chunk_bytes,
             next: if size < self.chunk_bytes {
                 Next::Whole
@@ -246,6 +247,8 @@ enum Next {
 pub struct Verbs {
     copy: ClipboardPayload,
     id: String,
+    /// It is still to be said that the copy is a secret.
+    mark: bool,
     chunk_bytes: usize,
     next: Next,
 }
@@ -254,6 +257,9 @@ impl Iterator for Verbs {
     type Item = String;
 
     fn next(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.mark) {
+            return Some("clipboard_secret".to_owned());
+        }
         let (text, id, data) = (self.copy.is_text(), &self.id, &self.copy.data);
         let mime = &self.copy.mime;
         let kind = if text { "cw" } else { "cb" };
@@ -499,6 +505,14 @@ mod tests {
 
         let large = ClipboardPayload::text("x".repeat(1025));
         assert!(encoder.verbs(&large).is_err());
+        let mut marked = ClipboardPayload::png(vec![1, 2, 3]);
+        marked.secret = true;
+        assert_eq!(
+            super::ClipboardEncoder::verbs(&mut encoder, &marked)
+                .expect("verbs")
+                .collect::<Vec<_>>(),
+            ["clipboard_secret", "cb,image/png,AQID"]
+        );
     }
 
     #[test]

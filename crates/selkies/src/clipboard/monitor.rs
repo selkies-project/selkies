@@ -567,7 +567,7 @@ impl Clipboard {
                     self.outdate_transfer();
                 }
                 self.set_baseline(&payload);
-                secret_out = payload.secret && !payload.is_empty();
+                secret_out = payload.may_be_password() && !payload.is_empty();
                 let me = self.clone();
                 tokio::spawn(async move {
                     if recopied {

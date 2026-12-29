@@ -519,6 +519,8 @@ pub struct Device {
     seen: u64,
     /// The text last put there, and the number of that copy.
     held: Option<(u64, String)>,
+    /// What was last read is marked as nobody's to keep.
+    concealed: bool,
 }
 
 impl Device {
@@ -530,6 +532,7 @@ impl Device {
             link,
             seen,
             held: None,
+            concealed: false,
         })
     }
 
@@ -583,15 +586,18 @@ impl Local for Device {
 
     fn read(&mut self, pictures: bool) -> Result<Option<Copied>, Unread> {
         let before = self.link.shared.there.lock().changes;
-        if self.left_alone()? {
-            return Ok(None);
-        }
+        self.concealed = self.left_alone()?;
         let there = self.there(pictures)?;
+        let there = there.filter(|copy| !(self.concealed && matches!(copy, Copied::Text(_))));
         // Another took its place while it was read: that one is what is there.
         if self.link.shared.there.lock().changes != before {
             return Err(Unread::Occupied);
         }
         Ok(there)
+    }
+
+    fn concealed(&self) -> bool {
+        self.concealed
     }
 
     fn write(&mut self, copy: &Copied, secret: bool) -> Result<(), String> {

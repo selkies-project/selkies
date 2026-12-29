@@ -6,14 +6,14 @@
 
 /**
  * A secret the session copied, on the page. Its preview reaches the dashboards
- * masked, never as its text; written locally, it is taken back 60 seconds
- * later, or as soon as the session's clipboard moves on, but only while the
- * local clipboard still holds it, and only where the engine lets a page check
+ * masked, never as its text; written locally, it is taken back as soon as the
+ * session's clipboard moves on, and no sooner, but only while the local
+ * clipboard still holds it, and only where the engine lets a page check
  * that without a gesture or a prompt (Chromium, with clipboard-read granted
  * and the page focused), whatever line ends the local clipboard gave it. The
- * engine is modeled by those rules; the long timer is fired by hand,
- * everything shorter runs on the real clock, and decoding runs in the real
- * worker.
+ * engine is modeled by those rules; a timer of a minute or more is only
+ * noted, everything shorter runs on the real clock, and decoding runs in the
+ * real worker.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -59,7 +59,6 @@ const worker: Pick<ClipboardWorkerBridge, 'decode' | 'hashBytes' | 'decodeStream
 interface LongTimer {
     fn: () => void;
     ms: number;
-    fired: boolean;
     cleared: boolean;
 }
 
@@ -69,7 +68,7 @@ const realClearTimeout = globalThis.clearTimeout;
 Object.assign(globalThis, {
     setTimeout: (fn: () => void, ms: number, ...args: []) => {
         if (ms >= 60000) {
-            const timer = { fn, ms, fired: false, cleared: false };
+            const timer = { fn, ms, cleared: false };
             longTimers.push(timer);
             return timer;
         }
@@ -80,11 +79,6 @@ Object.assign(globalThis, {
         else realClearTimeout(t);
     },
 });
-/** Runs every deadline not cleared since it was set. */
-function fireDeadlines(): void {
-    for (const t of longTimers.splice(0)) if (!t.cleared) { t.fired = true; t.fn(); }
-}
-
 /** A listener as the stand-in window calls it. */
 type Listener = (event: StandIn<Event>) => void;
 
@@ -142,7 +136,7 @@ if (!(item instanceof FakeClipboardItem)) throw new Error('the module wrote an i
 });
 
 const {
-    clipboardPreviewMessage, createClipboardSync, createDeferredClipboardWriter, createIncomingClipboard,
+    CLIPBOARD_FLAVOURS_MIME, clipboardPreviewMessage, createClipboardSync, createDeferredClipboardWriter, createIncomingClipboard,
 } = await import('../../web/selkies-web-core/lib/clipboard-sync.ts');
 
 let failed = 0;
@@ -222,16 +216,21 @@ function reset(): Promise<void> {
           JSON.stringify(previews[2]));
 }
 
-// Taken back once its time is up, only while the local clipboard still holds it.
+/** The session's clipboard lets the secret go, as a password manager has it do. */
+const letGo = async (incoming: IncomingClipboard): Promise<void> => {
+    incoming.single('text/plain', '', false, true);
+    await settle();
+};
+
+// It stays for as long as the session holds it, and is taken back only while the local clipboard still has it.
 {
     await reset();
     const { incoming } = page();
     incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
     await settle();
-    fireDeadlines();
-    await settle();
-    check('a secret still on the local clipboard is taken back when its time is up',
-          local.text === '' && calls.includes('writeText:'), JSON.stringify(calls));
+    check('a secret the session still holds has no term', longTimers.length === 0 && local.text === HIDDEN_TEXT, `${longTimers.length} timers`);
+    await letGo(incoming);
+    check('let go in the session, it is taken back', local.text === '' && calls.includes('writeText:'), JSON.stringify(calls));
 
     calls.length = 0;
     incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
@@ -245,19 +244,38 @@ function reset(): Promise<void> {
     const landed = local.text === lines;
     // Chromium on Windows keeps text with CRLF line ends.
     local.text = lines.replace('\n', '\r\n');
-    fireDeadlines();
-    await settle();
+    await letGo(incoming);
     check('and so is one of several lines that Windows keeps with CRLF line ends', landed && local.text === '', JSON.stringify(local.text));
 
     incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
     await settle();
     local.text = 'a copy the user made since';
     calls.length = 0;
-    fireDeadlines();
-    await settle();
+    await letGo(incoming);
     check('anything else on the local clipboard is left alone',
           local.text === 'a copy the user made since' && calls.includes('readText')
           && !calls.includes('writeText:'), JSON.stringify(calls));
+
+    incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
+    await settle();
+    calls.length = 0;
+    // A clipboard manager keeps what its owner left, without the mark.
+    incoming.single('text/plain', b64(HIDDEN_TEXT), false);
+    await settle();
+    await letGo(incoming);
+    check('the same text held on in the session as an ordinary copy stays', local.text === HIDDEN_TEXT, JSON.stringify(calls));
+}
+
+// Markup that is marked is masked, lands whole, and is no password to take back.
+{
+    await reset();
+    const { incoming, previews } = page();
+    incoming.single(CLIPBOARD_FLAVOURS_MIME, b64(JSON.stringify({ 'text/html': `<b>${HIDDEN_TEXT}</b>`, 'text/plain': HIDDEN_TEXT })), false, true);
+    await settle();
+    check('marked markup reaches the dashboards as the flag alone', previews.at(-1)?.secret === true && !JSON.stringify(previews).includes(HIDDEN_TEXT), JSON.stringify(previews.at(-1)));
+    const landed = local.text;
+    await letGo(incoming);
+    check('it lands, and stays once the session lets it go', landed === HIDDEN_TEXT && local.text === HIDDEN_TEXT, JSON.stringify([landed, local.text]));
 }
 
 // Taken back as soon as the session's clipboard lets it go.
@@ -268,8 +286,8 @@ function reset(): Promise<void> {
     await settle();
     incoming.single('text/plain', '', false, true);
     await settle();
-    check('an empty secret takes the secret back at once, before its time is up',
-          local.text === '' && longTimers.every((t) => !t.fired), JSON.stringify(calls));
+    check('an empty secret takes the secret back at once',
+          local.text === '', JSON.stringify(calls));
     check('and empties the preview', previews[previews.length - 1].text === ''
           && previews[previews.length - 1].secret === false, JSON.stringify(previews[previews.length - 1]));
 }
@@ -282,8 +300,6 @@ function reset(): Promise<void> {
     await settle();
     calls.length = 0;
     incoming.single('text/plain', b64('the next copy'), false);
-    await settle();
-    fireDeadlines();
     await settle();
     check('a later copy written locally replaces the secret, with nothing emptied',
           local.text === 'the next copy' && !calls.includes('writeText:'), JSON.stringify(calls));
@@ -298,20 +314,6 @@ function reset(): Promise<void> {
           local.text === '' && calls.includes('writeText:'), JSON.stringify(calls));
 }
 
-// The same secret copied again stays for a full term.
-{
-    await reset();
-    const { incoming } = page();
-    incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
-    await settle();
-    const first = longTimers[0];
-    incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
-    await settle();
-    check('copying the same secret again restarts its term',
-          first.cleared && longTimers.length === 2 && !longTimers[1].cleared && local.text === HIDDEN_TEXT,
-          `${longTimers.length} timers`);
-}
-
 // The engine's own rules.
 {
     await reset();
@@ -320,8 +322,7 @@ function reset(): Promise<void> {
     incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
     await settle();
     calls.length = 0;
-    fireDeadlines();
-    await settle();
+    await letGo(incoming);
     check('without clipboard-read granted nothing is read, so no prompt is raised',
           !calls.includes('readText') && local.text === HIDDEN_TEXT, JSON.stringify(calls));
 
@@ -332,8 +333,7 @@ function reset(): Promise<void> {
     await settle();
     engine.focused = false;
     calls.length = 0;
-    fireDeadlines();
-    await settle();
+    await letGo(incoming);
     const whileAway = local.text;
     engine.focused = true;
     dispatch('focus');
@@ -349,8 +349,6 @@ function reset(): Promise<void> {
     await settle();
     incoming.single('text/plain', '', false, true);
     await settle();
-    fireDeadlines();
-    await settle();
     check('outside Chromium nothing is read or emptied, and no timer runs',
           !calls.includes('readText') && !calls.includes('writeText:') && longTimers.length === 0
           && previews[0].secret === true, JSON.stringify(calls));
@@ -365,9 +363,10 @@ function reset(): Promise<void> {
     await settle();
     const before = local.text;
     const copied = await incoming.copySecret();
-    check('the copy button writes the masked secret, which is then watched like any other',
-          before === 'what the user had' && copied === true && local.text === HIDDEN_TEXT
-          && longTimers.length === 1, JSON.stringify(calls));
+    check('the copy button writes the masked secret, which the session still holds',
+          before === 'what the user had' && copied === true && local.text === HIDDEN_TEXT, JSON.stringify(calls));
+    await letGo(incoming);
+    check('and taken back like any other', local.text === '', JSON.stringify(calls));
     incoming.single('text/plain', b64('ordinary'), false);
     await settle();
     check('with no secret in the session it writes nothing', await incoming.copySecret() === false);

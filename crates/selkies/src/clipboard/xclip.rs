@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{IMAGE_MIMES, Payload, SECRET_HINTS, flavors, secret_hint, x11};
+use super::{IMAGE_MIMES, Payload, SECRET_HINTS, flavors, more_than_text, secret_hint, x11};
 
 /// Why an `xclip` run failed.
 enum Failure {
@@ -129,7 +129,7 @@ impl Xclip {
     }
 
     /// Read the CLIPBOARD selection through `xclip`: the targets first, then the same
-    /// precedence as the native rungs (a secret as its text alone, a copy whose markup
+    /// precedence as the native rungs (a secret where its owner marked it, a copy whose markup
     /// carries text as its plain text, else the first picture, a file manager's uri-list, and
     /// the text). None when nothing is readable.
     pub async fn read(&self, use_binary: bool, display: Option<&str>) -> Option<Payload> {
@@ -192,22 +192,18 @@ impl Xclip {
                 .is_none_or(|v| secret_hint(&v));
         }
         let mut text_copy = false;
-        if use_binary
-            && !secret
-            && has("text/html")
-            && targets.iter().any(|t| t.starts_with("image/"))
-        {
+        if use_binary && has("text/html") && targets.iter().any(|t| t.starts_with("image/")) {
             text_copy = fetch("text/html", 1, "xclip text/html".into())
                 .await?
                 .is_some_and(|h| flavors::markup_has_text(&h));
         }
-        if use_binary && !secret && !text_copy {
+        if use_binary && !text_copy {
             for mime in IMAGE_MIMES {
                 if has(mime)
                     && let Some(data) = fetch(mime, 3, format!("xclip {mime}")).await?
                     && !data.is_empty()
                 {
-                    return Ok(Some(Payload::binary(mime, data)));
+                    return Ok(Some(Payload::binary(mime, data).marked(secret)));
                 }
             }
             if has("text/uri-list")
@@ -220,7 +216,7 @@ impl Xclip {
                         .ok()
                         .flatten();
                 if let Some((bytes, mime)) = resolved {
-                    return Ok(Some(Payload::binary(mime, bytes)));
+                    return Ok(Some(Payload::binary(mime, bytes).marked(secret)));
                 }
             }
         }
@@ -228,13 +224,10 @@ impl Xclip {
             && let Some(text) = fetch("UTF8_STRING", 1, "xclip UTF8_STRING".into()).await?
         {
             let text = String::from_utf8_lossy(&text).into_owned();
-            return Ok(Some(if secret {
-                Payload::concealed(text)
-            } else {
-                Payload::text(text)
-            }));
+            return Ok(Some(Payload::text(text).marked(secret)));
         }
-        Ok(secret.then(|| Payload::concealed("")))
+        let text_alone = !targets.iter().any(|t| more_than_text(t));
+        Ok((secret && text_alone).then(|| Payload::concealed("")))
     }
 
     /// Offer `payload` on the CLIPBOARD selection through `xclip -i`; true when it took it.

@@ -16,7 +16,7 @@
 //! PRIMARY as well as CLIPBOARD, mirroring the middle-click paste a Wayland compositor
 //! provides natively, and one payload is served on both, so a `SelectionClear` drops it only
 //! once a foreign owner has taken both. A copy whose owner offers a password manager's hint
-//! reads as its text alone, marked secret, and such text is offered with the hint again.
+//! is a secret, whatever it holds, and a secret is offered with the hint again.
 //!
 //! Conversions carry a generation and cycle through eight transfer properties: a reply that
 //! arrives after its reader gave up lands on a retired property, where neither it nor the
@@ -608,8 +608,8 @@ impl Drop for X11Monitor {
 }
 
 /// Read the CLIPBOARD selection through `convert`, one conversion per target: text as
-/// `text/plain` (a secret for a copy marked so), markup with the text beneath it as one
-/// envelope, a picture as bytes with its mime.
+/// `text/plain`, markup with the text beneath it as one envelope, a picture as bytes with its
+/// mime; each a secret for a copy marked so.
 ///
 /// Images come first where the caller takes them, since a copied picture offers markup of
 /// its own (an `img` tag pointing back at a page) that is worth less than the picture, unless
@@ -637,16 +637,14 @@ pub fn read_selection(
         Some(Reply::Bytes(b)) => Some(b),
         _ => None,
     };
-    if let Some(hint) = atoms.secret_hints.iter().find(|a| has(**a))
-        && bytes(convert(*hint)).is_none_or(|v| secret_hint(&v))
-    {
-        let Some((atom, _)) = atoms.texts.iter().find(|(a, _)| has(*a)) else {
-            return Some(Payload::concealed(""));
-        };
-        let text = bytes(convert(*atom))?;
-        return Some(Payload::concealed(
-            String::from_utf8_lossy(&text).into_owned(),
-        ));
+    let hint = atoms.secret_hints.iter().find(|a| has(**a));
+    let secret = hint.is_some_and(|h| bytes(convert(*h)).is_none_or(|v| secret_hint(&v)));
+    let holds = has(atoms.html)
+        || has(atoms.uri_list)
+        || atoms.images.iter().any(|(a, _)| has(*a))
+        || atoms.texts.iter().any(|(a, _)| has(*a));
+    if secret && !holds {
+        return Some(Payload::concealed(""));
     }
     let html = if has(atoms.html) {
         bytes(convert(atoms.html)).filter(|h| !h.is_empty())
@@ -659,7 +657,7 @@ pub fn read_selection(
                 && let Some(data) = bytes(convert(*atom))
                 && !data.is_empty()
             {
-                return Some(Payload::binary(*mime, data));
+                return Some(Payload::binary(*mime, data).marked(secret));
             }
         }
         if has(atoms.uri_list)
@@ -667,7 +665,7 @@ pub fn read_selection(
             && !list.is_empty()
             && let Some((data, mime)) = resolve_uri_list_image(&list)
         {
-            return Some(Payload::binary(mime, data));
+            return Some(Payload::binary(mime, data).marked(secret));
         }
     }
     if let Some(html) = html {
@@ -680,13 +678,14 @@ pub fn read_selection(
         if let Some(plain) = plain {
             entries.push(("text/plain".to_string(), plain));
         }
-        return Some(Payload::envelope(&entries));
+        return Some(Payload::envelope(&entries).marked(secret));
     }
     for (atom, _) in &atoms.texts {
         if has(*atom)
             && let Some(text) = bytes(convert(*atom))
         {
-            return Some(Payload::text(String::from_utf8_lossy(&text).into_owned()));
+            let text = String::from_utf8_lossy(&text).into_owned();
+            return Some(Payload::text(text).marked(secret));
         }
     }
     None

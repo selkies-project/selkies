@@ -452,11 +452,11 @@ impl X11Monitor {
     }
 
     /// The paths of the files another program copied, as it wrote them; none where the copy is
-    /// not of files, is marked secret, or is this monitor's own.
+    /// not of files or is this monitor's own.
     pub fn files(&self) -> Result<Vec<String>, String> {
         let _transfer = self.shared.transfer();
         let open = Open::acquire(self.window)?;
-        if self.window.owns_clipboard() || open.secret() {
+        if self.window.owns_clipboard() {
             return Ok(Vec::new());
         }
         let files = open.with(u32::from(CF_HDROP.0), windows_formats::files_from_windows);
