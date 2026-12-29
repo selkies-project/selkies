@@ -172,6 +172,7 @@ export function deviceOf({ dashboard: d, settings: s }: Session): WasmDevice {
     touch: d.isTouch,
     mobile: isMobileClient,
     address: shareablePageURL(),
+    opus_for_pcm: s.audioCodec === 'pcm' && s.pcmBitrateKbps === null,
     unplayable: s.encoderOptions.filter((encoder) => !canPlayEncoder(encoder, s.isWebrtc)),
     transport_note: s.webTransportMissing === null ? '' : t(`streamingModes.missing.${s.webTransportMissing}`),
   };

@@ -339,6 +339,8 @@ export interface WasmDevice {
   touch: boolean;
   /** The page's address as it is handed to others. */
   address: string;
+  /** Whether the page is sent Opus though PCM is picked, for one of the session's pages plays no other. */
+  opus_for_pcm: boolean;
   /** The encoders this browser does not play. */
   unplayable: string[];
   /** Why the page does without the WebTransport its server is in, or empty where it does not. */

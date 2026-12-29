@@ -446,9 +446,9 @@ impl UiState {
         carried && !self.is_secondary_display
     }
 
-    /// Whether the sound is asked for as it is, which takes the same bitrate always.
-    fn sound_is_raw(&self) -> bool {
-        self.picks_sound() && self.word("audio_codec") == "pcm"
+    /// Whether the sound comes as it is, which takes the same bitrate always.
+    pub(crate) fn sound_is_raw(&self) -> bool {
+        self.picks_sound() && self.word("audio_codec") == "pcm" && !self.device.opus_for_pcm
     }
 
     /// The sizes of the sound's buffer from the smallest, and the one in force. One that is a packet

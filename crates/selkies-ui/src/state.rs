@@ -2119,6 +2119,8 @@ pub struct Device {
     pub mobile: bool,
     /// The page's address as it is handed to others, or empty where the host is none.
     pub address: String,
+    /// Whether a page is sent Opus though PCM is picked, for one of the session's pages plays no other.
+    pub opus_for_pcm: bool,
     /// The encoders a page's browser does not play.
     pub unplayable: Vec<String>,
     /// Why the page does without the WebTransport its server is in, or empty where it does not.
@@ -2143,6 +2145,7 @@ impl Default for Device {
             touch: false,
             mobile: false,
             address: String::new(),
+            opus_for_pcm: false,
             unplayable: Vec::new(),
             transport_note: String::new(),
         }

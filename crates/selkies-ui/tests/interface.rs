@@ -555,6 +555,14 @@ fn the_sound_is_sent_as_it_is_picked() {
                     .find(bitrate)
                     .is_some_and(|item| item.node.disabled)
             );
+            // Opus comes in its place while one of the session's pages plays no other.
+            ui.state.device.opus_for_pcm = true;
+            ui.rebuild();
+            assert_eq!(figure(&ui, bitrate), before);
+            let slider = ui.scene().find(bitrate).map(|item| item.node.disabled);
+            assert_eq!(slider, Some(false));
+            ui.state.device.opus_for_pcm = false;
+            ui.rebuild();
             assert!(ui.inspect().lints().is_empty(), "{look}");
             if look == UiShellId::Classic {
                 let _ = press(&mut ui, "list:audio_codec");

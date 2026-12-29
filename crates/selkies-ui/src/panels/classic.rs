@@ -710,7 +710,7 @@ fn audio_rows(make: &Make<'_>) -> Vec<Node> {
             }
             rows.push(codecs.wide(Width::Full));
         }
-        let is_pcm = make.s.word("audio_codec") == "pcm";
+        let is_pcm = make.s.sound_is_raw();
         let bitrate_hint = make.t.t(if is_pcm {
             "sections.audio.pcmBitrateDetails"
         } else {
