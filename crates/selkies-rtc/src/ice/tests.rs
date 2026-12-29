@@ -2837,6 +2837,56 @@ async fn a_turns_connection_settles_on_the_hybrid_group_and_takes_a_classical_se
     }
 }
 
+/// A page behind a router is taken at once at the address its candidate names, and a relayed one
+/// after the wait that leaves a direct pair time to answer.
+#[tokio::test]
+async fn a_page_behind_a_router_is_not_kept_waiting() {
+    let mut took = Vec::new();
+    for kind in [CandidateType::Srflx, CandidateType::Relay] {
+        let mut server = Harness::new(loopback_config(true, false)).await;
+        let mut client = Harness::new(loopback_config(false, false)).await;
+        let now = Instant::now();
+        for c in client.host_candidates() {
+            let seen = Candidate {
+                kind,
+                related_address: Some("0.0.0.0".into()),
+                related_port: Some(0),
+                ..c
+            };
+            server.conn.add_remote_candidate(now, Some(seen));
+        }
+        server.conn.add_remote_candidate(now, None);
+        for c in server.host_candidates() {
+            client.conn.add_remote_candidate(now, Some(c));
+        }
+        client.conn.add_remote_candidate(now, None);
+        server
+            .conn
+            .set_remote_parameters(client.conn.local_parameters());
+        client
+            .conn
+            .set_remote_parameters(server.conn.local_parameters());
+        let started = Instant::now();
+        server.start();
+        client.start();
+        assert!(
+            both_complete(&mut server, &mut client, Duration::from_secs(15)).await,
+            "{kind:?}: no pair"
+        );
+        took.push(started.elapsed());
+        assert_eq!(server.conn.selected_pair().unwrap().1.kind, kind);
+        server.conn.close();
+        client.conn.close();
+    }
+    let (router, relay) = (took[0], took[1]);
+    assert!(relay >= Duration::from_millis(500), "relay after {relay:?}");
+    assert!(relay < Duration::from_millis(1900), "relay after {relay:?}");
+    assert!(
+        router < Duration::from_millis(450),
+        "router after {router:?}"
+    );
+}
+
 /// A relay that lands after the checks began joins them: the server's host candidate and the
 /// client's are kept apart, so only the trickled relay can carry the pair, which the client
 /// learns as a candidate after the server's end of gathering.

@@ -1,8 +1,9 @@
 use crate::agent::Agent;
+use crate::agent::agent_config::DEFAULT_RELAY_ACCEPTANCE_MIN_WAIT;
 use crate::rand::RandomTransactionId;
 use log::{debug, error, trace, warn};
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use stun::attributes::*;
 use stun::fingerprint::*;
 use stun::integrity::*;
@@ -54,7 +55,30 @@ trait ControlledSelector {
     );
 }
 
+/// How long a direct pair may take to answer where a relayed one took `round_trip`: the peer
+/// learns its public address in one, tells it in a half, and a check that opens the way in and one
+/// that uses it take two more. No longer than a relayed candidate waits by default.
+fn direct_pair_wait(round_trip: Duration) -> Duration {
+    (round_trip * 4).min(DEFAULT_RELAY_ACCEPTANCE_MIN_WAIT)
+}
+
 impl Agent {
+    /// Whether both candidates of `pair` have waited long enough to be nominated, as of `now`, and
+    /// a relayed pair long enough for a direct one over the same path to have answered.
+    fn is_pair_nominatable(&self, now: Instant, pair: &CandidatePair) -> bool {
+        let relayed = [
+            &self.local_candidates[pair.local_index],
+            &self.remote_candidates[pair.remote_index],
+        ]
+        .iter()
+        .any(|c| c.candidate_type() == CandidateType::Relay);
+        self.is_nominatable(now, pair.local_index, true)
+            && self.is_nominatable(now, pair.remote_index, false)
+            && (!relayed
+                || now.saturating_duration_since(self.start_time)
+                    > direct_pair_wait(pair.current_round_trip_time))
+    }
+
     /// Whether `index` has been waiting long enough to be nominated, as of `now`.
     ///
     /// `now` is supplied by the caller rather than sampled here so that one nomination decision
@@ -235,8 +259,7 @@ impl ControllingSelector for Agent {
             let has_nominated_pair = if let Some(pair_index) = self.get_best_valid_candidate_pair()
             {
                 let p = self.candidate_pairs[pair_index];
-                self.is_nominatable(now, p.local_index, true)
-                    && self.is_nominatable(now, p.remote_index, false)
+                self.is_pair_nominatable(now, &p)
             } else {
                 false
             };
@@ -401,10 +424,7 @@ impl ControllingSelector for Agent {
                         "controllingSelector: getBestAvailableCandidatePair {}",
                         best_pair_index
                     );
-                    if best_pair_index == pair_index
-                        && self.is_nominatable(now, p.local_index, true)
-                        && self.is_nominatable(now, p.remote_index, false)
-                    {
+                    if best_pair_index == pair_index && self.is_pair_nominatable(now, p) {
                         trace!(
                             "The candidate ({}, {}) is the best candidate available, marking it as nominated",
                             p.local_index, p.remote_index
@@ -582,5 +602,17 @@ impl ControlledSelector for Agent {
                 self.ping_candidate(now, local_index, remote_index);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relayed_pair_waits_by_its_own_round_trip_up_to_the_default() {
+        let wait = |ms| direct_pair_wait(Duration::from_millis(ms)).as_millis();
+        assert_eq!((wait(0), wait(60), wait(300)), (0, 240, 1200));
+        assert_eq!(wait(5000), DEFAULT_RELAY_ACCEPTANCE_MIN_WAIT.as_millis());
     }
 }
