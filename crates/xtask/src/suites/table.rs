@@ -446,6 +446,8 @@ pub static SUITES: &[Suite] = &[
             "said",
             "less-motion",
             "high-contrast",
+            "rust-keys",
+            "rust-keys-page",
         ],
         name: None,
     },

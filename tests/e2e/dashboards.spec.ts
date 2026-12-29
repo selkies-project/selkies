@@ -2816,15 +2816,23 @@ const sentKeys = (page: Page): Promise<string[]> =>
     ev<string[]>(page, "(window.__wireSent || []).filter((d) => typeof d === 'string' && /^k[du],/.test(d))");
 
 /** The diagnostics dialog has the keyboard while it is open: Escape shuts it, and the session gets no key. */
-async function dialogKeysBlock(host: Host): Promise<Checks> {
-    const res = new Checks('dialog-keys');
-    await tappedSidebar(host, 'dialog-keys', async (page) => {
+async function dialogKeysBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`dialog-keys-${layout}`);
+    const rust = layout === RUST;
+    await tapped(host, `dialog-keys-${layout}`, layout, async (page) => {
         await sidebarSection(page, 'Stats');
-        await page.locator('.sidebar button:has-text("Export diagnostics")').click();
-        const dialog = page.locator('[role="dialog"]');
-        await dialog.waitFor({ timeout: 5000 });
+        await (rust ? await control(page, 'modal:diagnostics') : page.locator('.sidebar button:has-text("Export diagnostics")')).click();
+        const dialog = page.locator(rust ? rustSelector('diagnostics:text') : '[role="dialog"]');
+        await dialog.waitFor({ state: 'attached', timeout: 5000 });
         await sleep(500);
         const mark = (await sentKeys(page)).length;
+        if (rust) {
+            const top = async (): Promise<number> => (await dialog.boundingBox())?.y ?? 0;
+            const before = await top();
+            await page.keyboard.press('PageDown');
+            await sleep(800);
+            res.check('a key scrolls the diagnostics', await top() < before - 100, [before, await top()]);
+        }
         await page.keyboard.press('Tab');
         await page.keyboard.press('Escape');
         await sleep(800);
@@ -3531,20 +3539,34 @@ async function typedClipboardBlock(host: Host, layout: string): Promise<Checks> 
             await waitWsVideo(page);
             await ev(page, "window.__uiTexts = []; window.addEventListener('message', (e) => { if (e.data?.type === 'clipboardUpdateFromUI') window.__uiTexts.push(e.data.text); })");
             const area = page.locator('#dashboardClipboardTextarea');
+            const rust = layout === RUST;
+            // Writes the box anew, as the menu or the panel shut and opened again shows it.
+            const write = async (text: string): Promise<boolean> => {
+                if (!rust) {
+                    const open = await barOpenMenuItem(page, 'Clipboard');
+                    await area.click();
+                    await area.fill(text);
+                    return open;
+                }
+                await sidebarSection(page, 'Clipboard');
+                const box = await control(page, '#dashboardClipboardTextarea');
+                await box.click();
+                await page.keyboard.press('Control+a');
+                await page.keyboard.type(text);
+                return true;
+            };
             for (const [by, shut] of [
                 ['Escape', () => page.keyboard.press('Escape')],
                 ['a click outside', () => page.mouse.click(720, 700)],
                 ['the hotkey', () => page.keyboard.press('Control+Shift+M')],
             ] as const) {
                 const text = `typed before ${by}`;
-                const open = await barOpenMenuItem(page, 'Clipboard');
-                await area.click();
-                await area.fill(text);
+                const open = await write(text);
                 await shut();
                 await sleep(1000);
                 const [sent, left] = [await ev<string[]>(page, 'window.__uiTexts'), await area.count()];
                 res.check(`${by} sends the text typed in the box`, open && sent.at(-1) === text, [open, left, sent]);
-                await barCloseMenus(page);
+                if (!rust) await barCloseMenus(page);
             }
         } finally {
             await browser.close();
@@ -4039,8 +4061,8 @@ const RUNS: Record<string, Run> = {
     'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
     'focus-return': async (h) => [await focusReturnBlock(h, 'wish'), await focusReturnBlock(h, 'edge')],
     // The sidebar's way of the keyboard, in the Rust interface.
-    'rust-keys': async (h) => [await hotkeyWayBlock(h, RUST), await handleKeysBlock(h, RUST), await hiddenSidebarKeysBlock(h, RUST), await toastKeysBlock(h, RUST)],
-    'rust-keys-page': async (h) => [await streamHelpBlock(h, RUST), await playKeyBlock(h, RUST), await plainHttpCopyBlock(h, RUST)],
+    'rust-keys': async (h) => [await hotkeyWayBlock(h, RUST), await handleKeysBlock(h, RUST), await hiddenSidebarKeysBlock(h, RUST), await toastKeysBlock(h, RUST), await dialogKeysBlock(h, RUST)],
+    'rust-keys-page': async (h) => [await streamHelpBlock(h, RUST), await playKeyBlock(h, RUST), await plainHttpCopyBlock(h, RUST), await typedClipboardBlock(h, RUST)],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {
