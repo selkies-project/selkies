@@ -681,8 +681,10 @@ export class CoreBridge {
       case 'launch_second_display': {
         const d = session?.dashboard;
         const side = oneOf(given.direction, ['up', 'down', 'left', 'right'] as const);
-        if (side) d?.launchWindow(side, d.placements?.[side]);
-        else if (d) {
+        if (side) {
+          // A window the browser refused leaves the question open, for another try.
+          if (d && !d.launchWindow(side, d.placements?.[side])) this.showAgainSoon();
+        } else if (d) {
           // The interface shut its own question, which the page still has open.
           d.dismissPlacements();
           void d.addScreen().then(() => { this.showAgainSoon(); });
