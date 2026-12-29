@@ -1297,6 +1297,33 @@ fn the_drawer_of_classic_opens_beside_a_user_who_types_on() {
 }
 
 #[test]
+fn a_press_of_the_handle_that_is_taken_back_opens_nothing() {
+    for look in LOOKS {
+        let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+        let _ = ui.fold();
+        // The handle is there again once the interface has gone.
+        for _ in 0..20 {
+            let _ = ui.tick(100, true);
+        }
+        ui.rebuild();
+        let (x, y) = center(
+            ui.scene()
+                .find("activator")
+                .unwrap_or_else(|| panic!("no handle in {look}")),
+        );
+        let _ = ui.handle_input(&UiInput::PointerDown { x, y, button: LEFT });
+        let _ = ui.handle_input(&UiInput::PointerUp {
+            x: -1.0,
+            y: -1.0,
+            button: LEFT,
+        });
+        assert!(!ui.is_open(), "{look}");
+        let _ = press(&mut ui, "activator");
+        assert!(ui.is_open(), "{look}: the next one does");
+    }
+}
+
+#[test]
 fn a_key_of_the_sessions_leaves_the_keyboard_to_the_session() {
     let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
     ui.state.device.touch = true;

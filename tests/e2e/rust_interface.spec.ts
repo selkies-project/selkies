@@ -536,6 +536,24 @@ async function drawer(host: Host): Promise<Checks> {
         const keys = (await ev<string[]>(page, 'window.__wireSent')).filter((text) => /^k[du],/.test(text)).join(' ');
         res.check('a key goes with the soft Control', keys === 'kd,65507 kd,99 ku,99 ku,65507', keys);
 
+        await press(page, 'classic:soft_keys_more');
+        res.check('a chord of one\'s own is written', await press(page, 'chord:new'));
+        await page.keyboard.type('Alt+Shift+T');
+        // The Enter of an input method, as Safari sends it once the composition is over.
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 };
+        await screen.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...enter });
+        await screen.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+        await sleep(700);
+        res.check('the Enter that ends a composition does not add it', await find(page, 'tool:chord:Alt+Shift+T') === undefined);
+        await page.keyboard.press('Enter');
+        res.check('the next one does', await shows(page, 'tool:chord:Alt+Shift+T'));
+        await page.mouse.click(900, 500);
+        await screen.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: handle[0], y: handle[1] }] });
+        await screen.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        await sleep(700);
+        // It is open here: a press would have shut it.
+        res.check('a touch of the handle the system takes back is none', await opened());
+
         await page.keyboard.press('Control+Alt+Shift+M');
         res.check('the chord with Alt leads the keyboard in', !(await typed()) && await opened());
         await page.keyboard.press('Control+Alt+Shift+M');

@@ -1310,6 +1310,8 @@ impl SelkiesUi {
                     edge: held.edge.as_str().to_owned(),
                 }];
             }
+            // A press the system took back ends nowhere on the window.
+            Drag::Handle(_) if x < 0.0 => return Vec::new(),
             Drag::Handle(_) => return self.toggle_beside(),
             Drag::None => {}
         }
@@ -1427,11 +1429,13 @@ impl SelkiesUi {
 
     /// Shuts the interface as the page goes to a mode whose user is in the session.
     pub fn fold(&mut self) -> Vec<UiCommand> {
-        if self.state.dashboard_open && !self.state.is_in_hub() {
-            self.toggle()
-        } else {
-            Vec::new()
+        if !self.state.dashboard_open || self.state.is_in_hub() {
+            return Vec::new();
         }
+        let out = self.toggle();
+        // What is gone takes no press from here on.
+        self.rebuild();
+        out
     }
 
     /// Takes one key.

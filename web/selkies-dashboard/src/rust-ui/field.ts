@@ -135,6 +135,8 @@ export class FieldInput {
    */
   key(event: KeyboardEvent): void {
     if (event.isComposing || this.composing || !isKey(event.key)) return;
+    // Safari ends the composition ahead of the Enter that did it: the code of a key the input method took tells it apart.
+    if (event.keyCode === 229) return;
     // Lines are walked and broken in the box itself.
     if (this.element === this.box && event.key !== 'Escape' && event.key !== 'Tab') return;
     event.preventDefault();

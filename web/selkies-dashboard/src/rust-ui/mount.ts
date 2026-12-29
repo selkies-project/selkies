@@ -1035,8 +1035,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     event.preventDefault();
     coreBridge?.dispatchInput({
       kind: 'pointer_up',
-      x,
-      y,
+      // Nowhere, so that nothing is pressed.
+      x: -1,
+      y: -1,
       button: mouseButtonOf(event.button),
     });
     syncCursor(HIT_PASS_THROUGH);
