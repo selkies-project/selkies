@@ -107,11 +107,17 @@ export function rustId(selector: string): string {
 export const rustSelector = (selector: string): string => elementOf(rustId(selector));
 
 /**
+ * Whether the page's server gave it the Rust interface, once it has said: the page asks as it starts.
  * @param page The client.
- * @returns Whether its server gave it the Rust interface.
+ * @returns Whether it did.
  */
-export const isRust = async (page: Page): Promise<boolean> =>
-    within(page.evaluate(() => Reflect.get(window, '__SELKIES_UI_RUST__') === true));
+export async function isRust(page: Page): Promise<boolean> {
+    for (const end = Date.now() + 5000; Date.now() < end; await sleep(100)) {
+        const said = await within(page.evaluate((): unknown => Reflect.get(window, '__SELKIES_UI_RUST__')));
+        if (typeof said === 'boolean') return said;
+    }
+    return false;
+}
 
 /** Waits for the element of a control to be there, or with `gone` to go. */
 async function waits(page: Page, id: string, gone = false, forMs = 3000): Promise<boolean> {
