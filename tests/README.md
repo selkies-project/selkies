@@ -108,6 +108,7 @@ cargo xtask suites --match 'matrix and proxy'                       # both trans
 | `SELKIES_TEST_SERVER` | `target/release/selkies` in the tree, else `selkies` on `PATH` | The selkies server under test. Each suite process starts it on a free port of its own, so runs do not have to be serialized. |
 | `E2E_PAGE_CALL_TIMEOUT` | `60` | Seconds a browser is given to answer a call that carries no deadline of its own (`evaluate`, a close). An engine whose renderer wedges would otherwise hold a suite to the runner's kill; past the bound the call raises and the suite reports who did not answer. 0 turns it off. |
 | `E2E_CHROME` | unset | System Chrome/Chromium binary. Unset uses Playwright's bundled Chromium. |
+| `E2E_ANGLE` | unset | ANGLE backend (`gl-egl`, `vulkan`) that draws Chromium's WebGL on the host's graphics card. Unset leaves software WebGL alone, which the Rust interface does not use. |
 | `SELKIES_SUITES_HOST` | the debug build in the target directory (`CARGO_TARGET_DIR`, else `target/`), built first where `cargo` is on `PATH` | The `suites-host` program the Playwright suites start their servers through. |
 | `E2E_FIREFOX_PROFILE` | `$E2E_WORKDIR/firefox-profile` | Persistent Firefox profile; clipboard permission does not survive a fresh one, and `tests/tools/fetch-openh264.sh` seeds the OpenH264 plugin into it. Firefox negotiates no H.264 without that plugin, and the WebRTC block skips. |
 | `E2E_TURN_REST_URI` | unset | TURN REST endpoint. WebRTC runs on host candidates alone without it. |

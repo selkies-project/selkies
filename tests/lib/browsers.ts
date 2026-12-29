@@ -43,6 +43,14 @@ export const BROWSER_ARGS: readonly string[] = [
 const WEBKIT_SOFTWARE_DECODERS = ['vp8', 'vp9', 'h264'].flatMap((c) => [`nv${c}dec:0`, `va${c}dec:0`, `v4l2sl${c}dec:0`]).join(',');
 
 /**
+ * The switches that draw WebGL on the host's graphics card, through the ANGLE
+ * backend `E2E_ANGLE` names (`gl-egl`, `vulkan`). Without it a Chromium of the
+ * suites has software WebGL alone, which the Rust interface does not use.
+ */
+const GPU_ARGS: readonly string[] = process.env.E2E_ANGLE
+    ? ['--use-gl=angle', `--use-angle=${process.env.E2E_ANGLE}`, '--ignore-gpu-blocklist'] : [];
+
+/**
  * A headless Chromium: Playwright's own, or the system Chrome `E2E_CHROME`
  * names, which is how a release Chrome build gets covered (its media stack
  * differs from Chromium's).
@@ -51,7 +59,7 @@ const WEBKIT_SOFTWARE_DECODERS = ['vp8', 'vp9', 'h264'].flatMap((c) => [`nv${c}d
  */
 export function launchChromium(extraArgs: readonly string[] = []): Promise<Browser> {
     const executablePath = process.env.E2E_CHROME || undefined;
-    return chromium.launch({ headless: true, args: [...BROWSER_ARGS, ...extraArgs], executablePath });
+    return chromium.launch({ headless: true, args: [...BROWSER_ARGS, ...GPU_ARGS, ...extraArgs], executablePath });
 }
 
 let glSink: boolean | undefined;
