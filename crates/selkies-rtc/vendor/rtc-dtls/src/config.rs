@@ -119,6 +119,7 @@ pub struct ConfigBuilder {
     psk: Option<PskCallback>,
     psk_identity_hint: Option<Vec<u8>>,
     insecure_skip_verify: bool,
+    skip_hello_verify: bool,
     insecure_hashes: bool,
     insecure_verification: bool,
     verify_peer_certificate: Option<VerifyPeerCertificateFn>,
@@ -144,6 +145,7 @@ impl Default for ConfigBuilder {
             psk: None,
             psk_identity_hint: None,
             insecure_skip_verify: false,
+            skip_hello_verify: false,
             insecure_hashes: false,
             insecure_verification: false,
             verify_peer_certificate: None,
@@ -234,6 +236,14 @@ impl ConfigBuilder {
     /// psk_identity_hint sets the pre-shared key hint
     pub fn with_psk_identity_hint(mut self, psk_identity_hint: Option<Vec<u8>>) -> Self {
         self.psk_identity_hint = psk_identity_hint;
+        self
+    }
+
+    /// Whether a server answers the first ClientHello with its ServerHello, where the transport
+    /// has already proven the client's address, as ICE's connectivity checks do. The
+    /// HelloVerifyRequest it leaves out costs a round trip and proves no more than that.
+    pub fn with_skip_hello_verify(mut self, skip_hello_verify: bool) -> Self {
+        self.skip_hello_verify = skip_hello_verify;
         self
     }
 
@@ -585,6 +595,7 @@ impl ConfigBuilder {
             local_certificates: self.certificates,
             name_to_certificate: Default::default(),
             insecure_skip_verify: self.insecure_skip_verify,
+            skip_hello_verify: self.skip_hello_verify,
             insecure_verification: self.insecure_verification,
             verify_peer_certificate: self.verify_peer_certificate.take(),
             roots_cas: self.roots_cas,
@@ -644,6 +655,7 @@ pub struct HandshakeConfig {
     pub(crate) local_certificates: Vec<Certificate>,
     pub(crate) name_to_certificate: HashMap<String, Certificate>,
     pub(crate) insecure_skip_verify: bool,
+    pub(crate) skip_hello_verify: bool,
     pub(crate) insecure_verification: bool,
     pub(crate) verify_peer_certificate: Option<VerifyPeerCertificateFn>,
     pub(crate) roots_cas: rustls::RootCertStore,
@@ -674,6 +686,7 @@ impl fmt::Debug for HandshakeConfig {
             .field("local_certificates", &self.local_certificates)
             .field("name_to_certificate", &self.name_to_certificate)
             .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("skip_hello_verify", &self.skip_hello_verify)
             .field("insecure_verification", &self.insecure_verification)
             .field("roots_cas", &self.roots_cas)
             .field("retransmit_interval", &self.retransmit_interval)
@@ -701,6 +714,7 @@ impl HandshakeConfig {
             local_certificates: vec![],
             name_to_certificate: HashMap::new(),
             insecure_skip_verify: false,
+            skip_hello_verify: false,
             insecure_verification: false,
             verify_peer_certificate: None,
             roots_cas: rustls::RootCertStore::empty(),

@@ -281,7 +281,11 @@ impl Dtls {
                 }
             })));
         if !is_client {
-            builder = builder.with_client_auth(ClientAuthType::RequireAnyClientCert);
+            // ICE passes on no datagram from an address it has not authenticated, and the answer goes
+            // to the pair it selected: the client's address is proven.
+            builder = builder
+                .with_client_auth(ClientAuthType::RequireAnyClientCert)
+                .with_skip_hello_verify(true);
         }
         builder
             .build(is_client, Some(PEER_KEY))

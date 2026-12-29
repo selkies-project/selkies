@@ -1,3 +1,70 @@
+diff --git a/src/config.rs b/src/config.rs
+index bc21c05..5f49aea 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -119,6 +119,7 @@ pub struct ConfigBuilder {
+     psk: Option<PskCallback>,
+     psk_identity_hint: Option<Vec<u8>>,
+     insecure_skip_verify: bool,
++    skip_hello_verify: bool,
+     insecure_hashes: bool,
+     insecure_verification: bool,
+     verify_peer_certificate: Option<VerifyPeerCertificateFn>,
+@@ -144,6 +145,7 @@ impl Default for ConfigBuilder {
+             psk: None,
+             psk_identity_hint: None,
+             insecure_skip_verify: false,
++            skip_hello_verify: false,
+             insecure_hashes: false,
+             insecure_verification: false,
+             verify_peer_certificate: None,
+@@ -237,6 +239,14 @@ impl ConfigBuilder {
+         self
+     }
+ 
++    /// Whether a server answers the first ClientHello with its ServerHello, where the transport
++    /// has already proven the client's address, as ICE's connectivity checks do. The
++    /// HelloVerifyRequest it leaves out costs a round trip and proves no more than that.
++    pub fn with_skip_hello_verify(mut self, skip_hello_verify: bool) -> Self {
++        self.skip_hello_verify = skip_hello_verify;
++        self
++    }
++
+     /// insecure_skip_verify controls whether a client verifies the
+     /// server's certificate chain and host name.
+     /// If insecure_skip_verify is true, TLS accepts any certificate
+@@ -585,6 +595,7 @@ impl ConfigBuilder {
+             local_certificates: self.certificates,
+             name_to_certificate: Default::default(),
+             insecure_skip_verify: self.insecure_skip_verify,
++            skip_hello_verify: self.skip_hello_verify,
+             insecure_verification: self.insecure_verification,
+             verify_peer_certificate: self.verify_peer_certificate.take(),
+             roots_cas: self.roots_cas,
+@@ -644,6 +655,7 @@ pub struct HandshakeConfig {
+     pub(crate) local_certificates: Vec<Certificate>,
+     pub(crate) name_to_certificate: HashMap<String, Certificate>,
+     pub(crate) insecure_skip_verify: bool,
++    pub(crate) skip_hello_verify: bool,
+     pub(crate) insecure_verification: bool,
+     pub(crate) verify_peer_certificate: Option<VerifyPeerCertificateFn>,
+     pub(crate) roots_cas: rustls::RootCertStore,
+@@ -674,6 +686,7 @@ impl fmt::Debug for HandshakeConfig {
+             .field("local_certificates", &self.local_certificates)
+             .field("name_to_certificate", &self.name_to_certificate)
+             .field("insecure_skip_verify", &self.insecure_skip_verify)
++            .field("skip_hello_verify", &self.skip_hello_verify)
+             .field("insecure_verification", &self.insecure_verification)
+             .field("roots_cas", &self.roots_cas)
+             .field("retransmit_interval", &self.retransmit_interval)
+@@ -701,6 +714,7 @@ impl HandshakeConfig {
+             local_certificates: vec![],
+             name_to_certificate: HashMap::new(),
+             insecure_skip_verify: false,
++            skip_hello_verify: false,
+             insecure_verification: false,
+             verify_peer_certificate: None,
+             roots_cas: rustls::RootCertStore::empty(),
 diff --git a/src/crypto/crypto_cbc.rs b/src/crypto/crypto_cbc.rs
 index e7c56da..6ad9418 100644
 --- a/src/crypto/crypto_cbc.rs
@@ -331,10 +398,16 @@ index 8ea2379..a59f536 100644
  
      Ok(())
 diff --git a/src/flight/flight0.rs b/src/flight/flight0.rs
-index 24c9d7f..21e679d 100644
+index 24c9d7f..502dd73 100644
 --- a/src/flight/flight0.rs
 +++ b/src/flight/flight0.rs
-@@ -111,9 +111,12 @@ impl Flight for Flight0 {
+@@ -1,4 +1,5 @@
+ use super::flight2::*;
++use super::flight4::*;
+ use super::*;
+ use crate::config::*;
+ use crate::conn::*;
+@@ -111,9 +112,12 @@ impl Flight for Flight0 {
                          }
                      }
                      Extension::UseSrtp(e) => {
@@ -348,6 +421,19 @@ index 24c9d7f..21e679d 100644
                          ) {
                              state.srtp_protection_profile = profile;
                          } else {
+@@ -168,7 +172,11 @@ impl Flight for Flight0 {
+                 };
+             }
+ 
+-            Ok(Box::new(Flight2 {}))
++            if cfg.skip_hello_verify {
++                Ok(Box::new(Flight4 {}))
++            } else {
++                Ok(Box::new(Flight2 {}))
++            }
+         } else {
+             Err((
+                 Some(Alert {
 diff --git a/src/flight/flight4.rs b/src/flight/flight4.rs
 index 781d826..8c2aebc 100644
 --- a/src/flight/flight4.rs
