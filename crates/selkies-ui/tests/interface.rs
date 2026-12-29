@@ -2469,3 +2469,38 @@ fn the_marks_of_classics_strip_are_not_read_out_as_letters() {
     assert!(said.iter().any(|node| node.id == "cstrip:fps"));
     assert!(!said.iter().any(|node| node.id == "classic:strip_marks"));
 }
+
+#[test]
+fn a_window_too_narrow_for_what_is_in_it_is_drawn_all_the_same() {
+    let narrow = |width, height, insets| DisplayMetrics {
+        width,
+        height,
+        scale: 1.0,
+        insets,
+        touch: false,
+        dark_mode: true,
+    };
+    for look in LOOKS {
+        // The first view has sliders in every look, and here they are in sight.
+        for width in [40, 41, 44, 52, 63] {
+            let mut ui = open_at(look, narrow(width, 4_000, [0.0; 4]), 0);
+            ui.state.text_scale = 2.0;
+            ui.mark_dirty();
+            let _ = ui.draw_cpu();
+        }
+    }
+    // A cutout's inset is no whole number, and a tip as wide as the room beside it rounds past it.
+    for width in 100..600 {
+        let mut ui = open(
+            UiShellId::Classic,
+            narrow(width, 480, [59.0, 0.3, 34.0, 47.7]),
+        );
+        ui.state.text_scale = 2.0;
+        ui.state.modal = ModalKind::Files;
+        ui.rebuild();
+        ui.state.asked_why = Some("files:up".to_owned());
+        ui.mark_dirty();
+        ui.rebuild();
+        assert!(ui.scene().find("why").is_some(), "{width}");
+    }
+}

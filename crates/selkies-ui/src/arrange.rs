@@ -64,7 +64,7 @@ pub fn unfinished(writing: &Unfinished, safe: [f32; 4], look: &Look) -> Part {
     } else {
         0.0
     };
-    let left = (writing.at[0] + gap).clamp(x, x + w - width);
+    let left = (writing.at[0] + gap).clamp(x, (x + w - width).max(x));
     let top = (writing.at[1] - height * 0.5).clamp(y, (y + h - height).max(y));
     flow.place(
         node,
@@ -1052,7 +1052,7 @@ impl Stage<'_> {
             measure_text(Face::Regular, self.look.body(), &from.node.hint).0 + self.px(54.0);
         let width = measured.clamp(self.px(120.0), self.px(280.0)).min(w);
         let height = flow.height(&node, width);
-        let left = (from.rect[0] + (from.rect[2] - width) * 0.5).clamp(x, x + w - width);
+        let left = (from.rect[0] + (from.rect[2] - width) * 0.5).clamp(x, (x + w - width).max(x));
         let gap = self.px(4.0);
         let under = from.rect[1] + from.rect[3] + gap;
         let top = if under + height <= y + h {

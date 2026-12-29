@@ -1975,7 +1975,7 @@ impl Painter<'_> {
         } else {
             let (w, h) = (look.px(4.0), high + look.px(8.0));
             let thumb = [
-                (x - w * 0.5).clamp(track[0], track[0] + track[2] - w),
+                (x - w * 0.5).clamp(track[0], (track[0] + track[2] - w).max(track[0])),
                 y - h * 0.5,
                 w,
                 h,
