@@ -8,8 +8,9 @@
 //! would put the display to sleep under the stream, which then stands still, and later itself.
 //!
 //! A power request of the process does it (`powercfg /requests` lists it with its reason), held
-//! while any capture runs and given back with the last one. It keeps a display on that is on and
-//! wakes none that sleeps: that takes input, a move of the pointer there and back.
+//! while any capture runs and given back with the last one. It keeps a display on that is on, but
+//! wakes none that sleeps and stops none that is about to: that takes input, a move of the pointer
+//! there and back.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -145,6 +146,7 @@ impl Awake {
         if display {
             requests.watch();
         }
+        let first = requests.display.holders == 1;
         drop(requests);
         let what = if display {
             "The display and the system are"
@@ -157,7 +159,7 @@ impl Awake {
             Err(e) => eprintln!("[Windows] {what} not kept awake: {e}"),
         }
         if display {
-            wake();
+            wake(first);
         }
         Self { display }
     }
@@ -226,9 +228,11 @@ fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
 }
 
 /// Wake the display where it sleeps, and wait for it: a monitor that sleeps may be missing from
-/// the desktop, or give no picture.
-fn wake() {
-    if DISPLAY.load(Ordering::Acquire) != OFF {
+/// the desktop, or give no picture. The `first` capture does so whatever Windows says: for the last
+/// seconds before it puts the display to sleep it still calls it on, but draws nothing more, and a
+/// power request comes too late then.
+fn wake(first: bool) {
+    if !first && DISPLAY.load(Ordering::Acquire) != OFF {
         return;
     }
     let nudge = |dx| INPUT {
