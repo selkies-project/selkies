@@ -407,6 +407,56 @@ async function phone(host: Host): Promise<Checks> {
     return res;
 }
 
+/** A laptop with a touch screen: a finger works the interface, and nothing in it changes its size for that. */
+async function touched(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-touched');
+    const { url } = await host.start({ label: 'touched', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'classic' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 }, locale: 'en-US' });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await waitWsVideo(page, 45)));
+        res.check('its main pointer is a mouse', !(await ev<boolean>(page, "matchMedia('(pointer: coarse)').matches")));
+        // The emulation of a touch screen would make it the main pointer.
+        const screen = await ctx.newCDPSession(page);
+        const tap = async (x: number, y: number): Promise<void> => {
+            await screen.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+            await sleep(60);
+            await screen.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        };
+        res.check('the interface is there', await shows(page, 'activator'));
+        const slim = JSON.stringify((await find(page, 'activator'))?.rect);
+        await tap(800, 400);
+        await sleep(500);
+        const handle = (await find(page, 'activator'))?.rect ?? [0, 0, 0, 0];
+        res.check('a touch of the stream changes no size', JSON.stringify(handle) === slim, `${slim} ${JSON.stringify(handle)}`);
+        const middle = handle[1] + handle[3] / 2;
+        await page.mouse.move(handle[0] + 6, middle);
+        await page.mouse.click(handle[0] + 6, middle);
+        res.check('the mouse opens it', await shows(page, 'classic:menu'));
+        await sleep(600);
+        const sizes = async (): Promise<string> => JSON.stringify((await controls(page)).filter((c) => /^(classic:|stream:)/.test(c.id)).map((c) => [c.id, c.rect[2], c.rect[3]]));
+        const before = await sizes();
+        await page.mouse.click(handle[0] + 6, middle);
+        res.check('and closes it', await shows(page, 'classic:menu', true));
+        await page.mouse.move(800, 400);
+        await sleep(600);
+        // A finger does not hit so slim a bar, and does not have to.
+        await tap(30, middle);
+        res.check('a finger near the bar opens it', await shows(page, 'classic:menu'));
+        await sleep(600);
+        const after = await sizes();
+        res.check('with everything as large as for the mouse', after === before && before.length > 40, `${before} ${after}`);
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** Beside a look that leaves the stream in sight the keyboard goes where the pointer does, but for a field that is written in. */
 async function beside(host: Host, engine: Engine): Promise<Checks> {
     const res = new Checks(`rust-interface-beside-${engine}`);
@@ -567,6 +617,15 @@ test('phone', async () => {
     const host = new Host(suiteOf(import.meta.filename));
     try {
         (await phone(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('touched', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await touched(host)).finish();
     } finally {
         await host.close();
     }

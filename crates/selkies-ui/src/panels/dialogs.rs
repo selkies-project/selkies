@@ -478,7 +478,7 @@ fn session_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
         head.push(Node::text("prompt:replaces", says, Prose::Alarm));
     }
     let row = |file: &&FileEntry| {
-        let row = file_row(file, None, s.device.touch);
+        let row = file_row(file, None, s.finger_sized);
         if file.is_dir || asked.directory {
             return row;
         }
@@ -543,7 +543,7 @@ fn none_listed(make: &Make<'_>, empty: &str) -> Node {
 fn crumbs(make: &Make<'_>) -> Node {
     let cwd = &make.s.files.cwd;
     let classic = make.s.active_shell == crate::contract::UiShellId::Classic;
-    if classic && !make.s.device.touch {
+    if classic && !make.s.finger_sized {
         let mut path = vec![
             Node::button(
                 "files:up",
@@ -678,7 +678,7 @@ fn files(make: &Make<'_>) -> Dialog {
     };
 
     let classic = s.active_shell == crate::contract::UiShellId::Classic;
-    let tools_row = if classic && !s.device.touch {
+    let tools_row = if classic && !s.finger_sized {
         let mut bar = vec![
             Node::field("files:find", "", s.text("files:find"), Act::None)
                 .saying_while_empty(make.t.t("client.search"))
@@ -780,7 +780,7 @@ fn files(make: &Make<'_>) -> Dialog {
     let get = r.file_download.then(|| make.words("files.download"));
     let mut body: Vec<Node> = entries
         .iter()
-        .map(|file| file_row(file, get.as_deref(), s.device.touch))
+        .map(|file| file_row(file, get.as_deref(), s.finger_sized))
         .collect();
     if held.error.is_some() || body.is_empty() {
         body.insert(0, none_listed(make, "files.emptyFolder"));
@@ -984,7 +984,7 @@ fn apps(make: &Make<'_>) -> Dialog {
     let head = if s.active_shell == crate::contract::UiShellId::Classic {
         let search = Node::field(
             "apps:find",
-            if s.device.touch {
+            if s.finger_sized {
                 make.words("client.search")
             } else {
                 String::new()
@@ -1000,7 +1000,7 @@ fn apps(make: &Make<'_>) -> Dialog {
             Act::named("apps:installed_only"),
         )
         .with_icon(icon::CHECK_CIRCLE);
-        let top = if s.device.touch {
+        let top = if s.finger_sized {
             Node::group(
                 "apps:tools",
                 vec![search.sharing(150.0), installed.sharing(130.0)],

@@ -746,6 +746,79 @@ fn the_handle_leaves_the_corners_and_the_bars_of_a_desktop_free() {
     }
 }
 
+/// The columns of Classic's handle that have its bar in them.
+fn bar_of(ui: &mut SelkiesUi) -> [f32; 2] {
+    let [x, y, w, h] = ui.scene().find("activator").expect("the handle").rect;
+    let picture = ui.draw_cpu();
+    let row = ((y + h * 0.5) as u32 * picture.width) as usize;
+    let seen = |at: &usize| picture.pixels[(row + at) * 4 + 3] > 90;
+    let columns: Vec<usize> = (x as usize..(x + w) as usize).filter(seen).collect();
+    [columns[0] as f32, columns[columns.len() - 1] as f32 + 1.0]
+}
+
+#[test]
+fn classics_bar_is_where_the_sidebars_is_whichever_the_sizes() {
+    let desktop = ViewportPreset::Desktop1080p.metrics();
+    let by_finger = DisplayMetrics {
+        touch: true,
+        ..desktop
+    };
+    for metrics in [desktop, by_finger] {
+        for (edge_swipe, middle) in [(false, 7.5), (true, 17.5)] {
+            for locale in [Locale::En, Locale::Ar] {
+                let mut ui = closed(UiShellId::Classic, metrics);
+                ui.state.locale = locale;
+                ui.state.edge_swipe = edge_swipe;
+                ui.rebuild();
+                let [from, to] = bar_of(&mut ui);
+                let rtl = locale == Locale::Ar;
+                let at = (from + to) * 0.5;
+                let at = if rtl { 1920.0 - at } else { at };
+                assert!((at - middle).abs() <= 1.0, "{locale:?}: {from} to {to}");
+                // All of it is pressed.
+                assert!(ui.scene().control_at(from, 540.0).is_some());
+                assert!(ui.scene().control_at(to - 0.5, 540.0).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finger_changes_no_size_and_reaches_a_slim_handle() {
+    for look in LOOKS {
+        let mut ui = closed(look, ViewportPreset::Desktop1080p.metrics());
+        let slim = ui.scene().find("activator").expect("the handle").rect;
+        let y = slim[1] + slim[3] * 0.5;
+        // Beyond a finger's reach the press is the session's.
+        let far = ui.finger_down(60.0, y);
+        assert_eq!(far, (60.0, y), "{look}");
+        ui.finger_up();
+        let (x, y) = ui.finger_down(40.0, y);
+        assert!(ui.scene().control_at(x, y).is_some(), "{look}: {x} {y}");
+        let _ = ui.handle_input(&UiInput::PointerMove { x, y });
+        assert_eq!(ui.cursor_kind(), selkies_ui::runtime::CursorKind::Grab);
+        assert_eq!(ui.scene().find("activator").expect("it").rect, slim);
+        let _ = ui.handle_input(&UiInput::TouchDown { x, y });
+        let _ = ui.handle_input(&UiInput::TouchTap { x, y });
+        ui.finger_up();
+        assert!(ui.state.dashboard_open, "{look}");
+        assert!(ui.state.hovered_id.is_none() && !ui.state.finger_sized);
+        // Shut again it is as slim as it was.
+        let shuts = if look == UiShellId::Classic {
+            "activator"
+        } else {
+            "close_dashboard"
+        };
+        let _ = press(&mut ui, shuts);
+        let _ = ui.handle_input(&UiInput::PointerMove { x: 900.0, y: 500.0 });
+        (0..80).for_each(|_| {
+            let _ = ui.tick(16, false);
+        });
+        ui.rebuild();
+        assert_eq!(ui.scene().find("activator").expect("it").rect, slim);
+    }
+}
+
 #[test]
 fn a_new_user_is_told_once_where_the_controls_are() {
     for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {

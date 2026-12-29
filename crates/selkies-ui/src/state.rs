@@ -2210,6 +2210,13 @@ pub struct UiState {
     /// How much larger than usual the user wants text, 1 for as usual.
     #[serde(default = "one")]
     pub text_scale: f32,
+    /// Whether the controls have a finger's sizes, which the device's main pointer decides and a
+    /// single touch does not.
+    #[serde(default)]
+    pub finger_sized: bool,
+    /// Whether a swipe from the screen's edge is the system's, so that the handle keeps off it.
+    #[serde(default)]
+    pub edge_swipe: bool,
     /// The id of the choice whose list is open, or empty.
     #[serde(default)]
     pub open_list: String,
@@ -2362,6 +2369,8 @@ impl UiState {
             fields: BTreeMap::new(),
             editing: None,
             text_scale: 1.0,
+            finger_sized: false,
+            edge_swipe: false,
             open_list: String::new(),
             poor_connection: false,
             told: None,

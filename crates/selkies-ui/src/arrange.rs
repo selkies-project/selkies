@@ -76,6 +76,12 @@ pub fn unfinished(writing: &Unfinished, safe: [f32; 4], look: &Look) -> Part {
     }
 }
 
+/// How far from the window's edge the middle of Classic's bar is, whichever sizes the controls have:
+/// as far as the sidebar's own, and further in where a swipe from the edge is the system's.
+pub const fn classic_bar_middle(state: &UiState) -> f32 {
+    if state.edge_swipe { 17.5 } else { 7.5 }
+}
+
 /// What a scene is made for.
 struct Stage<'a> {
     state: &'a UiState,
@@ -413,7 +419,7 @@ impl Stage<'_> {
         body.extend(classic::soft_keys(state));
         body.extend(classic::sections(state));
         body.extend(classic::footer(state));
-        // Reserve 18 px on the left margin on desktop so the 8 px edge toggle handle never
+        // Reserve 18 px on the left margin on desktop so the edge toggle handle never
         // overlaps controls inside the drawer.
         let mut part = self.classic_drawer([x, y, drawer_w, h], head, body);
         part.ground = Ground::Panel;
@@ -718,9 +724,12 @@ impl Stage<'_> {
         let [x, y, _w, h] = self.safe;
         if state.active_shell == UiShellId::Classic {
             let (_, fy, _) = state.activator.effective_position(UiShellId::Classic);
-            // Touch clients (especially iPadOS/iOS WebKit) need a wide 48 px slop zone so the
-            // centered pill sits 22 px inward, clear of the system left-edge swipe gesture zone.
-            let wide = if self.look.touch { 48.0 } else { 8.0 };
+            // A finger's target reaches further than the bar that is drawn in it.
+            let wide = if self.look.touch {
+                48.0
+            } else {
+                classic_bar_middle(state) + self.px(2.25)
+            };
             let high = self.px(60.0).min(h);
             let top = (y + fy.clamp(0.0, 1.0) * h - high * 0.5).clamp(y, (y + h - high).max(y));
             let seen = if state.activator.auto_hide

@@ -872,7 +872,7 @@ fn stats_rows(make: &Make<'_>) -> Vec<Node> {
     )
     .with_icon(icon::CLIPBOARD)
     .with_hint(make.t.t("sections.stats.copyLabel"))
-    .wide(Width::Own(if s.device.touch { 44.0 } else { 30.0 }));
+    .wide(Width::Own(if s.finger_sized { 44.0 } else { 30.0 }));
 
     let mut pipeline = pipeline_status_rows(make);
     if !pipeline.is_empty() {

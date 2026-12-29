@@ -1404,8 +1404,14 @@ impl Painter<'_> {
                 .max(self.state.motion.activator_hover.current.clamp(0.0, 1.0));
             let bar_w = look.px(4.0 + warm * 2.5).min(rect[2]);
             let bar_h = (rect[3] - look.px(16.0 - warm * 6.0)).max(look.px(24.0));
+            let middle = crate::arrange::classic_bar_middle(self.state);
+            let middle = if self.state.locale.is_rtl() {
+                rect[0] + rect[2] - middle
+            } else {
+                rect[0] + middle
+            };
             let bar = [
-                rect[0] + (rect[2] - bar_w) * 0.5,
+                middle - bar_w * 0.5,
                 rect[1] + (rect[3] - bar_h) * 0.5,
                 bar_w,
                 bar_h,

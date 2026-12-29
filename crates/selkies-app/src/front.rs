@@ -1016,6 +1016,7 @@ impl FrontController {
             ui_state.locale = selkies_ui::i18n::Locale::from_tag(&language);
         }
         ui_state.device.macos = cfg!(target_os = "macos");
+        ui_state.edge_swipe = cfg!(any(target_os = "android", target_os = "ios"));
         ui_state.device.density = f64::from(metrics.scale);
         ui_state.device.modes = ["websockets", "webtransport", "webrtc"]
             .map(str::to_owned)

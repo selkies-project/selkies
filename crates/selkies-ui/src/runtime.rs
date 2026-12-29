@@ -48,6 +48,9 @@ const DRAG_AFTER: f32 = 8.0;
 const LONGEST_STEP: u32 = 100;
 /// For how many milliseconds the handle says to a new user what it is.
 const TELLING: u32 = 12_000;
+/// The least width and height of what a finger presses, in logical pixels.
+const FINGER: f32 = 48.0;
+
 /// Resting hover delay before an enabled control's tooltip appears, matching browser `title` tips.
 const TOOLTIP_DELAY_MS: u32 = 650;
 
@@ -115,6 +118,8 @@ pub struct SelkiesUi {
     pub keyboard_captured: bool,
     /// What the user used last.
     pub last_input_source: InputSource,
+    /// Whether a finger is down, which hovers over nothing.
+    finger: bool,
     pressed: Option<String>,
     drag: Drag,
     dirty: bool,
@@ -156,6 +161,7 @@ impl SelkiesUi {
     pub fn new(mut state: UiState, metrics: DisplayMetrics) -> Self {
         let metrics = sane(metrics);
         state.device.touch |= metrics.touch;
+        state.finger_sized = metrics.touch;
         state
             .motion
             .open_spring
@@ -174,6 +180,7 @@ impl SelkiesUi {
             clock: AnimClock::new(true),
             focused_id: None,
             last_input_source: InputSource::Mouse,
+            finger: false,
             pressed: None,
             drag: Drag::None,
             dirty: true,
@@ -313,7 +320,7 @@ impl SelkiesUi {
             )
         };
         let field =
-            |item: &Placed| matches!(item.node.what, What::Field { .. }) && !self.metrics.touch;
+            |item: &Placed| matches!(item.node.what, What::Field { .. }) && !self.by_finger();
         let body =
             |item: &Placed| !matches!(item.node.id.as_str(), "modal:close" | "close_dashboard");
         self.focused_id = if front.is_empty() {
@@ -387,7 +394,7 @@ impl SelkiesUi {
     /// The pointer to show where it is now.
     pub fn cursor_kind(&self) -> CursorKind {
         let classic_desktop =
-            self.state.active_shell == crate::contract::UiShellId::Classic && !self.metrics.touch;
+            self.state.active_shell == crate::contract::UiShellId::Classic && !self.by_finger();
         match self.drag {
             Drag::Figures(_) => return CursorKind::Grabbing,
             Drag::Handle(_) if self.state.activator.dragging => return CursorKind::Grabbing,
@@ -535,6 +542,51 @@ impl SelkiesUi {
         if self.state.activator.telling_ms > 0 {
             self.state.activator.telling_ms = 0;
             self.dirty = true;
+        }
+    }
+
+    /// Whether the interface is pressed by a finger now, or always is.
+    const fn by_finger(&self) -> bool {
+        self.metrics.touch || self.finger
+    }
+
+    /// Notes that a finger came down, and returns where its press counts: on the handle where it is
+    /// near that and on nothing else, since the handle of a device with a mouse is slim.
+    pub fn finger_down(&mut self, x: f32, y: f32) -> (f32, f32) {
+        self.finger = true;
+        if self.hit_test(x, y) != HitResult::PassThrough {
+            return (x, y);
+        }
+        let near = self.handle_rect().filter(|[left, top, wide, high]| {
+            let [across, along] = [wide, high].map(|side| ((FINGER - side) * 0.5).max(0.0));
+            // Half of the room is beyond the edge the handle is at, so that all of it is given within.
+            contains(
+                [
+                    left - across * 2.0,
+                    top - along * 2.0,
+                    wide + across * 4.0,
+                    high + along * 4.0,
+                ],
+                x,
+                y,
+            )
+        });
+        near.map_or((x, y), |[left, top, wide, high]| {
+            let within = |at: f32, from: f32, size: f32| {
+                let inset = size.min(2.0) * 0.5;
+                at.clamp(from + inset, from + size - inset)
+            };
+            (within(x, left, wide), within(y, top, high))
+        })
+    }
+
+    /// Notes that the finger is gone, and with it what it was over. What it asked about stays told.
+    pub fn finger_up(&mut self) {
+        if std::mem::take(&mut self.finger) && !self.metrics.touch {
+            let why = self.state.asked_why.take();
+            self.hover(None);
+            self.state.asked_why = why;
+            self.rebuild();
         }
     }
 
@@ -806,6 +858,7 @@ impl SelkiesUi {
             UiInput::Resize(metrics) => {
                 self.metrics = sane(*metrics);
                 self.state.device.touch |= self.metrics.touch;
+                self.state.finger_sized = self.metrics.touch;
                 self.dirty = true;
                 // A phone's keyboard takes the lower half, where the field may be.
                 if let Some(written) = self.state.editing.as_ref().map(|e| e.id.clone()) {
@@ -983,7 +1036,7 @@ impl SelkiesUi {
         if item.node.disabled {
             return !item.node.hint.is_empty();
         }
-        if self.state.active_shell != crate::contract::UiShellId::Classic || self.metrics.touch {
+        if self.state.active_shell != crate::contract::UiShellId::Classic || self.by_finger() {
             return false;
         }
         !item.node.hint.is_empty()
@@ -1006,7 +1059,7 @@ impl SelkiesUi {
         self.state
             .motion
             .activator_hover
-            .set_target(f32::from(u8::from(on_handle && !self.metrics.touch)));
+            .set_target(f32::from(u8::from(on_handle && !self.by_finger())));
         self.state.motion.set_hovered(id.as_deref());
         self.pending_tooltip = None;
         match id.as_deref() {
@@ -1257,7 +1310,7 @@ impl SelkiesUi {
         let opened = self.state.is_in_hub() && self.state.hub.active_tab == form && before != form;
         // Whoever opens the form writes the address next. On a screen that is touched a keyboard
         // would jump up for it.
-        if opened && !self.metrics.touch && self.last_input_source != InputSource::Gamepad {
+        if opened && !self.by_finger() && self.last_input_source != InputSource::Gamepad {
             self.write_in("host:url");
         }
         asked

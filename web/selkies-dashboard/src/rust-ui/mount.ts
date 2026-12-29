@@ -19,7 +19,7 @@
 import { resolveLocale } from '@/i18n';
 import { translations } from '@/translations';
 import { clientTranslations } from '@/translations-client';
-import { isMobileClient, isSecondaryDisplay } from '@/utils';
+import { isSecondaryDisplay } from '@/utils';
 import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouchGamepad.ts';
 import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
@@ -147,13 +147,18 @@ function detectDarkMode(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-/** Detects whether the device primarily uses coarse touch pointers or iOS/iPadOS WebKit. */
-function detectTouch(): boolean {
-  if (isMobileClient) return true;
-  if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-touch-callout', 'none')) {
-    return true;
-  }
-  return typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+/** Whether the browser is one of iOS or iPadOS. */
+const isIos = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-touch-callout', 'none');
+
+/** The question whether a finger is the device's main pointer, as the dashboard's own style sheet asks it. */
+const coarsePointer = typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: coarse)') : null;
+
+/**
+ * Whether the controls are to have a finger's sizes. A touch does not decide it: a laptop with a
+ * touch screen has a mouse as its main pointer, and its controls keep their size when it is touched.
+ */
+function fingerSized(): boolean {
+  return isIos || coarsePointer?.matches === true;
 }
 
 /** Filters server-advertised allowed shells into validated `RustShellId` values. */
@@ -324,7 +329,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     type.load(),
   ]);
 
-  let touchActive = detectTouch();
   const darkActive = detectDarkMode();
   let disposed = false;
 
@@ -358,11 +362,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     height: initialHeight,
     scale: initialScale,
     insets: initialInsets,
-    touch: touchActive,
+    touch: fingerSized(),
     dark: darkActive,
     presets_json: presetsJson,
     transport: initialTransport,
     is_secondary_display: isSecondaryDisplay,
+    edge_swipe: isIos || /Android/.test(navigator.userAgent),
     pelorus: window.__SELKIES_PELORUS__ === true,
   });
 
@@ -628,7 +633,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
         cpuPicture.resize(w, h);
       }
       bridge.setInsets(insets[0], insets[1], insets[2], insets[3]);
-      bridge.resize(w, h, scale, touchActive, darkActive);
+      bridge.resize(w, h, scale, fingerSized(), darkActive);
       coreBridge?.scheduleFrame();
     } catch (err) {
       console.error('[selkies-ui] viewport sync error:', err);
@@ -679,6 +684,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     watchDpr();
   };
   watchDpr();
+  coarsePointer?.addEventListener('change', syncViewport);
 
   // Three-state synchronous capture-phase DOM input routing:
   // - HIT_PASS_THROUGH (0): untouched pass-through to selkies-web-core.
@@ -728,6 +734,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     startY: number;
     lastX: number;
     lastY: number;
+    /** How far from the finger its press counts. */
+    offX: number;
+    offY: number;
     captured: boolean;
     hitKind: number;
     sliderCandidate: boolean;
@@ -735,10 +744,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   }
   let touchStart: TouchGesture | null = null;
 
-  const beginTouchGesture = (id: number, source: 'pointer' | 'touch', x: number, y: number): boolean => {
+  const beginTouchGesture = (id: number, source: 'pointer' | 'touch', fingerX: number, fingerY: number): boolean => {
+    const [x, y] = bridge.fingerDown(fingerX, fingerY);
     const hit = bridge.hitTest(x, y);
     if (hit === HIT_PASS_THROUGH) {
       touchStart = null;
+      bridge.fingerUp();
       return false;
     }
 
@@ -766,6 +777,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       startY: y,
       lastX: x,
       lastY: y,
+      offX: x - fingerX,
+      offY: y - fingerY,
       captured: true,
       hitKind: hit,
       sliderCandidate,
@@ -774,8 +787,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     return true;
   };
 
-  const moveTouchGesture = (x: number, y: number): void => {
+  const moveTouchGesture = (fingerX: number, fingerY: number): void => {
     if (!touchStart?.captured) return;
+    const [x, y] = [fingerX + touchStart.offX, fingerY + touchStart.offY];
     if (touchStart.mode === 'drag') {
       coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
     } else if (touchStart.mode === 'scroll') {
@@ -812,10 +826,11 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     touchStart.lastY = y;
   };
 
-  const endTouchGesture = (x: number, y: number, canceled: boolean): void => {
+  const endTouchGesture = (fingerX: number, fingerY: number, canceled: boolean): void => {
     const start = touchStart;
     touchStart = null;
     if (!start?.captured) return;
+    const [x, y] = [fingerX + start.offX, fingerY + start.offY];
 
     if (start.mode === 'drag') {
       coreBridge?.dispatchInput({
@@ -834,6 +849,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       coreBridge?.dispatchInput({ kind: 'touch_tap', x, y });
       field.sync();
     }
+    bridge.fingerUp();
+    coreBridge?.scheduleFrame();
     shortenMouseSuppression();
   };
 
@@ -848,10 +865,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
-      if (!touchActive) {
-        touchActive = true;
-        syncViewport();
-      }
       if (touchStart !== null) {
         // Multi-touch arrived: finalize active single-finger gesture cleanly.
         endTouchGesture(touchStart.lastX, touchStart.lastY, true);
@@ -1043,10 +1056,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const onTouchStart = (event: TouchEvent): void => {
     if (isFields(event)) return;
-    if (!touchActive) {
-      touchActive = true;
-      syncViewport();
-    }
     // If PointerEvent already claimed this touch, only suppress browser pan/core forwarding.
     if (touchStart?.source === 'pointer') {
       if (event.touches.length !== 1) {
@@ -1239,6 +1248,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       window.removeEventListener('orientationchange', syncViewport);
       window.visualViewport?.removeEventListener('resize', syncViewport);
       window.visualViewport?.removeEventListener('scroll', syncViewport);
+      coarsePointer?.removeEventListener('change', syncViewport);
       window.removeEventListener('gamepadconnected', onGamepadConnected);
       window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
       dprMql?.removeEventListener('change', onDprChange);

@@ -87,6 +87,9 @@ pub struct InitConfig {
     /// Optional flag indicating a secondary browser display window.
     #[serde(default)]
     pub is_secondary_display: Option<bool>,
+    /// Whether a swipe from the screen's edge is the system's.
+    #[serde(default)]
+    pub edge_swipe: bool,
     /// Optional flag indicating whether the server exposes the Pelorus assistant.
     #[serde(default)]
     pub pelorus: Option<bool>,
@@ -667,6 +670,7 @@ impl WasmUi {
         };
         state.recording.available = false;
         state.is_secondary_display = is_secondary;
+        state.edge_swipe = config.edge_swipe;
         state.pelorus_enabled = config.pelorus.unwrap_or(false);
 
         let mut sanitized_insets = config.insets;
@@ -1444,6 +1448,35 @@ pub extern "C" fn selkies_ui_hit_test(x: f32, y: f32) -> u32 {
             HitResult::BackdropDismiss => 2,
         }
     })
+}
+
+/// Notes that a finger came down at `(x, y)`, and writes where its press counts as JSON into the
+/// output buffer, returning its length.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_finger_down(x: f32, y: f32) -> usize {
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut().filter(|_| x.is_finite() && y.is_finite()) else {
+            return 0;
+        };
+        let at = wasm_ui.ui.finger_down(x, y);
+        wasm_ui.out_buf = serde_json::to_vec(&at).unwrap_or_default();
+        wasm_ui.out_buf.len()
+    })
+}
+
+/// Notes that the finger is gone.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_finger_up() {
+    STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(wasm_ui) = guard.as_mut()
+        {
+            wasm_ui.ui.finger_up();
+        }
+    });
 }
 
 /// Tells the interface of a press that was the session's. Returns `1` where it has to be drawn anew.

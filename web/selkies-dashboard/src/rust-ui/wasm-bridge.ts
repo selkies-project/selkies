@@ -165,6 +165,8 @@ export interface WasmInitConfig {
   presets_json: string | null;
   transport: WasmTransportKind;
   is_secondary_display: boolean;
+  /** Whether a swipe from the screen's edge is the system's. */
+  edge_swipe: boolean;
   pelorus?: boolean;
 }
 
@@ -486,6 +488,8 @@ interface WasmUiExports {
   selkies_ui_hit_test: WasmFn2;
   selkies_ui_input_captured: WasmFn0;
   selkies_ui_pressed_beside: WasmFn0;
+  selkies_ui_finger_down: WasmFn2;
+  selkies_ui_finger_up: WasmFn0Void;
   selkies_ui_cursor: WasmFn0;
   selkies_ui_stats_active: WasmFn0;
   selkies_ui_media_panel_open: WasmFn0;
@@ -551,6 +555,8 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_hit_test: requireExport<WasmFn2>(exports, 'selkies_ui_hit_test', 2),
     selkies_ui_input_captured: requireExport<WasmFn0>(exports, 'selkies_ui_input_captured', 0),
     selkies_ui_pressed_beside: requireExport<WasmFn0>(exports, 'selkies_ui_pressed_beside', 0),
+    selkies_ui_finger_down: requireExport<WasmFn2>(exports, 'selkies_ui_finger_down', 2),
+    selkies_ui_finger_up: requireExport<WasmFn0Void>(exports, 'selkies_ui_finger_up', 0),
     selkies_ui_cursor: requireExport<WasmFn0>(exports, 'selkies_ui_cursor', 0),
     selkies_ui_stats_active: requireExport<WasmFn0>(exports, 'selkies_ui_stats_active', 0),
     selkies_ui_media_panel_open: requireExport<WasmFn0>(exports, 'selkies_ui_media_panel_open', 0),
@@ -720,6 +726,23 @@ export class WasmUiBridge {
    */
   inputCaptured(): boolean {
     return this.api.selkies_ui_input_captured() !== 0;
+  }
+
+  /**
+   * Tells the interface that a finger came down.
+   * @param x Horizontal coordinate in CSS pixels.
+   * @param y Vertical coordinate in CSS pixels.
+   * @returns Where its press counts: on the handle where it is near that and on nothing else.
+   */
+  fingerDown(x: number, y: number): [x: number, y: number] {
+    const length = this.api.selkies_ui_finger_down(x, y);
+    const at = length > 0 ? parseJson(this.readOutUtf8(length)) : null;
+    return Array.isArray(at) && typeof at[0] === 'number' && typeof at[1] === 'number' ? [at[0], at[1]] : [x, y];
+  }
+
+  /** Tells the interface that the finger is gone. */
+  fingerUp(): void {
+    this.api.selkies_ui_finger_up();
   }
 
   /**
