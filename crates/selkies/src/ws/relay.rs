@@ -1549,6 +1549,7 @@ impl VideoRelay {
             // Read before this relay's lock is taken: neither lock is taken under the other,
             // here or where the writer asks `waiting`.
             let paced = self.client.paced();
+            let held = paced || self.client.opening_holds_padding();
             let (item, train, pad, wait) = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
@@ -1568,12 +1569,17 @@ impl VideoRelay {
                     None => {
                         let at = now();
                         // No padding goes into a path the writer paces: it would stand there
-                        // ahead of the next frame, and such a path is sounded already.
-                        let train = inner.train.take().filter(|_| !paced);
-                        let pad = if paced { None } else { inner.padding_due(at) };
-                        let padding = inner.pad_bps > 0.0 && at < inner.pad_until;
+                        // ahead of the next frame, and such a path is sounded already. Into one
+                        // still opened it goes as the page counts what is in flight.
+                        if paced {
+                            inner.train = None;
+                        }
+                        let train = if held { None } else { inner.train.take() };
+                        let pad = if held { None } else { inner.padding_due(at) };
+                        let padding =
+                            inner.train.is_some() || inner.pad_bps > 0.0 && at < inner.pad_until;
                         let wait = padding.then(|| {
-                            if paced {
+                            if held {
                                 PAD_STEP_S
                             } else {
                                 (inner.pad_next - at).max(0.0)

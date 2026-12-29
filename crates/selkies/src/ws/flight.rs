@@ -401,18 +401,26 @@ impl Flight {
         self.ponged = self.ponged.max(through);
     }
 
-    /// Whether the opening allowance has no room for `more` bytes at `now`. With no bulk frame in
-    /// flight one goes whatever its size: nothing would be counted meanwhile, so no wait would
-    /// make room for it.
+    /// Whether the opening allowance has no room for a frame of `more` bytes at `now`. One of any
+    /// size goes where no other is in flight: the page counts at once what carries a frame, and
+    /// the padding behind its last only with the ack it repeats over a still screen.
     fn opening_full(&self, now: f64, more: usize) -> bool {
+        let arrived = self.delivered.max(self.ponged);
+        let mut out = self.out.iter();
+        out.any(|sent| sent.frame.is_some() && sent.through > arrived)
+            && self.opening_spent(now, more)
+    }
+
+    /// Whether what is in flight at `now` leaves no room in the opening allowance for padding.
+    pub fn opening_holds_padding(&self, now: f64) -> bool {
+        self.delivered.max(self.ponged) < self.bulk_written && self.opening_spent(now, 0)
+    }
+
+    fn opening_spent(&self, now: f64, more: usize) -> bool {
         let Some((from, Some(began))) = self.opening else {
             return false;
         };
-        let arrived = self.delivered.max(self.ponged);
-        if arrived >= self.bulk_written {
-            return false;
-        }
-        let counted = from.max(arrived);
+        let counted = from.max(self.delivered).max(self.ponged);
         now - began <= FLIGHT_UNANSWERED_S
             && self.written - counted + more as u64 > FLIGHT_OPENING_BYTES + (counted - from)
     }
@@ -2300,6 +2308,28 @@ mod tests {
         };
         assert!(worst(false) > 5.0, "{}", worst(false));
         assert!(worst(true) < 3.0, "{}", worst(true));
+    }
+
+    #[test]
+    fn a_large_frame_goes_on_an_opening_path_behind_padding_alone() {
+        let mut flight = Flight::default();
+        flight.open();
+        flight.wrote(8_192, 1.0, true, Some(1), true, false);
+        let said = Said {
+            received: 8_192,
+            frame: 1,
+            held: 0.0,
+        };
+        flight.note_stamp(1.2, said, 1.2);
+        flight.wrote(100_000, 1.3, true, None, false, false);
+        assert!(flight.opening_holds_padding(1.4), "no more padding goes");
+        let span = crate::ws::relay::VIDEO_RELAY_PACED_SECONDS;
+        let frame = flight.bulk_pacing(1.4, span, 200_000);
+        assert!(!frame.paced && frame.room, "no frame is in flight");
+        assert!(flight.clear(1.4, FLIGHT_LATE_S, false));
+        assert!(flight.clears_after(1.4, 200_000, 0, 0.0));
+        flight.wrote(200_000, 1.4, true, Some(2), false, false);
+        assert!(flight.bulk_pacing(1.5, span, 200_000).opening, "one is");
     }
 
     #[test]
