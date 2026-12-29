@@ -5212,7 +5212,7 @@ mod tests {
         let mut d = Desktop::load(false);
         let t0 = Instant::now();
         d.settings.id = Some(1);
-        d.settings.focus_field(Field::Command, "abcd".to_string(), t0);
+        d.settings.focus_field(Field::Command, "wxyz".to_string(), t0);
         assert_eq!(d.settings.caret, 4);
         assert!(d.settings.caret_visible);
         assert_eq!(d.settings.next_caret_blink(), Some(t0 + CARET_BLINK));
@@ -5222,15 +5222,15 @@ mod tests {
         assert_eq!(d.settings.caret, 2);
 
         key_at(&mut d, Key::Char('X'), t0);
-        assert_eq!(d.settings.editing, "abXcd");
+        assert_eq!(d.settings.editing, "wxXyz");
         assert_eq!(d.settings.caret, 3);
 
         key_at(&mut d, Key::Backspace, t0);
-        assert_eq!(d.settings.editing, "abcd");
+        assert_eq!(d.settings.editing, "wxyz");
         assert_eq!(d.settings.caret, 2);
 
         key_at(&mut d, Key::Delete, t0);
-        assert_eq!(d.settings.editing, "abd");
+        assert_eq!(d.settings.editing, "wxz");
         assert_eq!(d.settings.caret, 2);
 
         key_at(&mut d, Key::Home, t0);
@@ -5238,7 +5238,7 @@ mod tests {
         key_at(&mut d, Key::Left, t0);
         assert_eq!(d.settings.caret, 0);
         key_at(&mut d, Key::Backspace, t0);
-        assert_eq!(d.settings.editing, "abd");
+        assert_eq!(d.settings.editing, "wxz");
         assert_eq!(d.settings.caret, 0);
 
         key_at(&mut d, Key::End, t0);
@@ -5246,11 +5246,11 @@ mod tests {
         key_at(&mut d, Key::Right, t0);
         assert_eq!(d.settings.caret, 3);
         key_at(&mut d, Key::Delete, t0);
-        assert_eq!(d.settings.editing, "abd");
+        assert_eq!(d.settings.editing, "wxz");
         assert_eq!(d.settings.caret, 3);
 
         key_at(&mut d, Key::Char('!'), t0);
-        assert_eq!(d.settings.editing, "abd!");
+        assert_eq!(d.settings.editing, "wxz!");
         assert_eq!(d.settings.caret, 4);
 
         key_at(&mut d, Key::Enter, t0);
@@ -5258,7 +5258,7 @@ mod tests {
         assert!(d.settings.editing.is_empty());
         assert_eq!(d.settings.caret, 0);
         assert_eq!(d.settings.next_caret_blink(), None);
-        assert_eq!(d.settings.command, "abd!");
+        assert_eq!(d.settings.command, "wxz!");
     }
 
     #[test]
