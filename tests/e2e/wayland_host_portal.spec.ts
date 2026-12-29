@@ -56,6 +56,10 @@
 // it back: Mutter then puts its own copy in place without the mark, and the
 // password must never reach the browser.
 //
+// `gnome-headless-still` leaves a detailed picture standing in that session and
+// loads the page again over it, then asks for a key frame: nothing changes on
+// the host any more, and the picture must still come out of the blur each time.
+//
 // `gnome-headless-keys-fr`, `-de`, `-fr-us` and `-us` give that headless
 // Mutter a French, German or US keymap and type symbols from a browser on a
 // French, German or US keyboard: `^ ! ( @`, and on German the `` ` `` that has
@@ -910,6 +914,77 @@ async function runHeadless(host: Host, res: Checks, mode: string, clipboard: 'cr
     }
 }
 
+/** The mean step between neighbouring pixels in a crop of the scene's noise, which a blurred picture lacks. */
+const DETAIL_JS = `(() => {
+    const v = [...document.querySelectorAll('video')].find((k) => k.videoWidth >= 640 && k.style.display !== 'none');
+    const s = v || [...document.querySelectorAll('canvas')].find((k) => k.width >= 640 && k.style.display !== 'none');
+    if (!s) return 0;
+    const c = document.createElement('canvas');
+    c.width = 128; c.height = 96;
+    const x = c.getContext('2d');
+    x.drawImage(s, 200, (v ? v.videoHeight : s.height) - 120, 128, 96, 0, 0, 128, 96);
+    const p = x.getImageData(0, 0, 128, 96).data;
+    let sum = 0;
+    for (let i = 4; i < p.length; i += 4) if ((i / 4) % 128) sum += Math.abs(p[i + 1] - p[i - 3]);
+    return sum / (127 * 96);
+})()`;
+
+/** Whether the page's picture comes to `least` of detail within `timeoutS`, and what it had last. */
+async function clears(page: Page, least: number, timeoutS: number): Promise<{ ok: boolean; detail: number }> {
+    let detail = 0;
+    for (const until = Date.now() + timeoutS * 1000; Date.now() < until; await sleep(250)) {
+        detail = await within(page.evaluate<number>(DETAIL_JS));
+        if (detail >= least) return { ok: true, detail };
+    }
+    return { ok: false, detail };
+}
+
+/** A picture that stands still behind a headless Mutter: sharp again for a page that opens onto it, and after a key frame. */
+async function runStill(host: Host, res: Checks): Promise<void> {
+    const rig = new GnomeRig(1, true, false, false, false);
+    const why = await rig.start();
+    if (why) {
+        await rig.stop();
+        res.skip('the suite', `${rig.name} stack unavailable: ${why}`);
+        return;
+    }
+    let scene: ChildProcess | null = null;
+    try {
+        const { url } = await host.start({ label: res.block, mode: 'websockets', wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime } });
+        const { browser, page } = await launchClient(url, { mode: 'websockets' });
+        try {
+            res.check('the session opens', await host.saw('portal session open', 60), textTail(await host.log(), 8));
+            res.check('the page shows the empty desktop', Boolean(await waitWsVideo(page, 30)));
+            scene = spawn(suitesBin('wl-motion-scene'), [rig.socketPath], { stdio: 'ignore', env: { ...process.env, XDG_RUNTIME_DIR: rig.runtime, WLOBS_DURATION: '600' } });
+            res.check('the scene moves in the page', (await clears(page, 5, 20)).ok);
+            await sleep(2000);
+            // A stopped client's last frame stands: the host has nothing new to send.
+            scene.kill('SIGSTOP');
+            await sleep(6000);
+            const sharp = await within(page.evaluate<number>(DETAIL_JS));
+            res.check('the picture left standing is sharp', sharp > 40, r(sharp));
+            await page.reload({ waitUntil: 'load' });
+            const again = await clears(page, sharp * 0.9, 15);
+            res.check('a page that opens onto it comes to the same picture', again.ok, again);
+            const viewer = await newPage(page.context(), url, { mode: 'websockets', hash: '#shared' });
+            try {
+                res.check('a viewer is shown it', Boolean(await waitWsVideo(viewer, 30)));
+                await sleep(1000);
+                const beside = await clears(page, sharp * 0.9, 15);
+                res.check("and the key frame it needed leaves the first page's picture sharp", beside.ok, beside);
+            } finally {
+                await viewer.close();
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        scene?.kill('SIGKILL');
+        await host.stop();
+        await rig.stop();
+    }
+}
+
 /** One CDP Input.dispatchKeyEvent's parameters, as much of them as these cells send. */
 interface KeyEvent {
     type: 'rawKeyDown' | 'keyDown' | 'keyUp';
@@ -1141,6 +1216,7 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-headless-clipboard': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-clipboard', eis: true },
     'gnome-headless-clipboard-webrtc': { mode: 'webrtc', scale: 1, desktop: 'gnome-headless-clipboard', eis: true },
     'gnome-headless-clipboard-secret': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-clipboard-secret', eis: true },
+    'gnome-headless-still': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-still', eis: true },
     'gnome-headless-keys-fr': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-keys-fr', eis: true },
     'gnome-headless-keys-de': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-keys-de', eis: true },
     'gnome-headless-keys-fr-us': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-keys-fr-us', eis: true },
@@ -1160,7 +1236,7 @@ for (const [which, run_] of Object.entries(RUNS)) {
         const res = new Checks(`wl-host-portal-${mode}${desktop !== 'kde' ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await (desktop.includes('-keys-') ? runLayoutKeys(host, res, mode, desktop.slice(desktop.indexOf('-keys-') + '-keys-'.length), desktop.startsWith('kde')) : desktop.startsWith('gnome-headless') ? runHeadless(host, res, mode, desktop === 'gnome-headless-clipboard' ? 'cross' : desktop === 'gnome-headless-clipboard-secret' ? 'secret' : null) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
+            await (desktop.includes('-keys-') ? runLayoutKeys(host, res, mode, desktop.slice(desktop.indexOf('-keys-') + '-keys-'.length), desktop.startsWith('kde')) : desktop === 'gnome-headless-still' ? runStill(host, res) : desktop.startsWith('gnome-headless') ? runHeadless(host, res, mode, desktop === 'gnome-headless-clipboard' ? 'cross' : desktop === 'gnome-headless-clipboard-secret' ? 'secret' : null) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
         } finally {
             await host.close();
         }
