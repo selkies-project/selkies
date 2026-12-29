@@ -44,8 +44,6 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::geometry::{Physical, Rectangle};
-use image::ImageEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
 
 use crate::computer_use::{GpuReadback, READBACK_TIMEOUT};
@@ -81,7 +79,7 @@ static FRAMES: AtomicU32 = AtomicU32::new(0);
 /// One update to the consumer's lossless picture of a `width` x `height` frame, in its pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StillUpdate {
-    /// The exact pixels of a rectangle, as an opaque 8-bit RGB or grayscale PNG, read from frame `stamp`.
+    /// The exact pixels of a rectangle, as an opaque 8-bit RGB or indexed PNG, read from frame `stamp`.
     Tile {
         stamp: u32,
         width: u16,
@@ -675,7 +673,7 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
 
 /// True if every RGB triple on the row has equal channels, in either RGBX or BGRX.
 /// For each pair of pixels, compare adjacent bytes inside the first three channels.
-/// Masking off the other two comparisons ignores the fourth byte and the pixel boundary.
+/// The mask keeps only R/G and G/B differences in each pixel, ignoring padding and pixel boundaries.
 fn gray_row(row: &[u8]) -> bool {
     let (blocks, tail) = row.as_chunks::<1024>();
     for block in blocks {
@@ -690,6 +688,22 @@ fn gray_row(row: &[u8]) -> bool {
     let (pixels, remainder) = tail.as_chunks::<4>();
     remainder.is_empty() && pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2])
 }
+
+/// Each index names an explicit RGB triple. Some canvas decoders change the levels of
+/// grayscale PNGs when drawing large tiles, even with an sRGB chunk.
+static GRAY_PALETTE: [u8; 256 * 3] = {
+    let mut palette = [0; 256 * 3];
+    let mut i = 0;
+    while i < palette.len() {
+        palette[i] = (i / 3) as u8;
+        i += 1;
+    }
+    palette
+};
+
+/// A full PLTE chunk costs the RGB triples, its length, its tag and its CRC.
+/// Skip the gray check when dropping two channels cannot recover those bytes before compression.
+const PALETTE_BYTES: usize = GRAY_PALETTE.len() + 12;
 
 /// A job's tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
 fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
@@ -708,13 +722,28 @@ fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
                 let at = row * job.stride + x;
                 &job.pixels[at..at + 4 * w]
             });
-            let (data, color) = if rows.clone().all(gray_row) {
+            let mut png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png, w as u32, h as u32);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::Filter::Adaptive);
+            let data = if w * h * 2 > PALETTE_BYTES && rows.clone().all(gray_row) {
+                encoder.set_color(png::ColorType::Indexed);
                 let mut gray = Vec::with_capacity(w * h);
                 for row in rows {
                     gray.extend(row.as_chunks::<4>().0.iter().map(|p| p[1]));
                 }
-                (gray, image::ExtendedColorType::L8)
+                let level = gray[0];
+                if gray.iter().all(|&g| g == level) {
+                    let at = usize::from(level) * 3;
+                    encoder.set_palette(&GRAY_PALETTE[at..at + 3]);
+                    gray.fill(0);
+                } else {
+                    encoder.set_palette(&GRAY_PALETTE[..]);
+                }
+                gray
             } else {
+                encoder.set_color(png::ColorType::Rgb);
                 let mut rgb = Vec::with_capacity(w * h * 3);
                 let (r, b) = if job.rgba { (0, 2) } else { (2, 0) };
                 for row in rows {
@@ -722,12 +751,11 @@ fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
                         rgb.extend_from_slice(&[px[r], px[1], px[b]]);
                     }
                 }
-                (rgb, image::ExtendedColorType::Rgb8)
+                rgb
             };
-            let mut png = Vec::new();
-            PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
-                .write_image(&data, tile.size.w as u32, tile.size.h as u32, color)
-                .ok()?;
+            let mut writer = encoder.write_header().ok()?;
+            writer.write_image_data(&data).ok()?;
+            writer.finish().ok()?;
             Some((*tile, png))
         })
         .collect();
@@ -856,7 +884,7 @@ mod tests {
             assert_eq!(encoded.len(), 2);
             for (n, (r, png)) in encoded.iter().enumerate() {
                 assert_eq!(png[24], 8);
-                assert_eq!(png[25], if n == 0 { 0 } else { 2 });
+                assert_eq!(png[25], if n == 0 { 3 } else { 2 });
                 let decoded = image::load_from_memory(png).unwrap().to_rgba8();
                 assert_eq!(decoded.dimensions(), (r.size.w as u32, r.size.h as u32));
                 for (x, y, px) in decoded.enumerate_pixels() {
@@ -876,6 +904,30 @@ mod tests {
             assert!(encode(&job, bytes - 1).is_none());
             job.cancel.store(true, Ordering::Relaxed);
             assert!(encode(&job, bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn small_gray_tiles_use_rgb_and_solid_tiles_need_one_palette_entry() {
+        for level in [0, 128, 255] {
+            let job = Job {
+                stamp: 1,
+                rect: rect(0, 0, 48, 16),
+                tiles: vec![rect(0, 0, 16, 16), rect(16, 0, 32, 16)],
+                pixels: vec![level; 48 * 16 * 4],
+                stride: 48 * 4,
+                rgba: true,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let encoded = encode(&job, 4 << 20).unwrap();
+            assert_eq!(encoded[0].1[25], 2);
+            let png = &encoded[1].1;
+            assert_eq!(png[25], 3);
+            assert_eq!(&png[33..41], b"\x00\x00\x00\x03PLTE");
+            for (_, bytes) in encoded {
+                let rgb = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                assert!(rgb.as_raw().iter().all(|&v| v == level));
+            }
         }
     }
 
