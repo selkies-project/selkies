@@ -636,7 +636,7 @@ fn a_page_alone_asks_its_browser_for_low_latency() {
 }
 
 #[test]
-fn the_form_of_the_sound_is_picked_over_websockets_alone() {
+fn the_codec_of_the_sound_is_picked_over_websockets_alone_and_its_buffer_over_webtransport_too() {
     let rows = |ui: &mut SelkiesUi| {
         ui.rebuild();
         [
@@ -660,17 +660,17 @@ fn the_form_of_the_sound_is_picked_over_websockets_alone() {
     assert_eq!(rows(&mut ui), [false; 3], "it is not a viewer's");
     ui.state.snapshot.role = SessionRole::Controller;
     for (by, there) in [
-        ("webtransport", false),
-        ("webrtc", false),
-        ("websockets", true),
+        ("webtransport", [false, true, true]),
+        ("webrtc", [false; 3]),
+        ("websockets", [true; 3]),
     ] {
         ui.state.transport_in_use = carried(by);
-        assert_eq!(rows(&mut ui), [there; 3], "{by}");
+        assert_eq!(rows(&mut ui), there, "{by}");
     }
     // A page is told of its transport by the setting.
     ui.state.transport_in_use = None;
     let _ = ui.state.set("transport", json!("webtransport"));
-    assert_eq!(rows(&mut ui), [false; 3]);
+    assert_eq!(rows(&mut ui), [false, true, true]);
     let _ = ui.state.set("transport", json!("websockets"));
     ui.state.is_secondary_display = true;
     assert_eq!(rows(&mut ui), [false; 3]);

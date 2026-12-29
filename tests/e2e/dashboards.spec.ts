@@ -1689,8 +1689,9 @@ async function leastHeld(page: Page): Promise<number> {
  * reload, 2.5 ms among them. A shared viewer leaves PCM on. An operator's size
  * starts the slider, holds its reserve on a page that picked none, and hides
  * the slider where it is the only one, as a lock does the hint's switch. A mono
- * session's raw samples are played by a mono player. WebRTC and WebTransport
- * show none of the three.
+ * session's raw samples are played by a mono player. WebRTC shows none of the
+ * three, and WebTransport all but the codec: a size and the hint hold there, and
+ * over a switch to WebSockets.
  */
 async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chromium'): Promise<Checks> {
     const res = new Checks(`audio-${dashboard}-${engine}`);
@@ -1827,11 +1828,23 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
 
         url = await dashboardServer(host, `audio-${dashboard}-webtransport`, dashboard, 'webtransport', { SELKIES_AUDIO_CODEC: 'pcm,opus' });
         const start = await host.mark();
-        page = await opened(browser, url, 'webtransport', '#audioBitrateSlider');
+        page = await opened(browser, url, 'webtransport', '#audioBufferSizeSlider');
         s = await audioShown(page);
-        const coded = await host.log(start);
-        res.check('so does WebTransport, whose sound is Opus whatever is set', s.bitrate !== null && !s.bitrateLocked && s.codec === null && s.buffer === null
-            && s.hint === null && coded.includes('Opus at ') && !coded.includes('raw PCM'), [s, coded.slice(-600)]);
+        let coded = await host.log(start);
+        res.check('WebTransport shows all but the codec, and its sound is Opus whatever is set', s.bitrate !== null && !s.bitrateLocked && s.codec === null
+            && !!s.buffer?.includes('(10 ms)') && s.hint === 'false' && coded.includes('Opus at ') && !coded.includes('raw PCM'), [s, coded.slice(-600)]);
+        const picked = await host.mark();
+        await pickBuffer(page, 5);
+        s = await audioShown(page);
+        coded = await host.log(picked);
+        res.check('5 ms is a packet duration there too', !!s.buffer?.includes('(5 ms)') && s.packet === '5' && coded.includes(' 5 ms packets') && !coded.includes('raw PCM'), [s, coded.slice(-600)]);
+        await pickBuffer(page, 80);
+        await (await control(page, '#audioLowLatencyHintToggle')).click({ timeout: 5000 });
+        await sleep(3000);
+        s = await audioShown(page);
+        held = await leastHeld(page);
+        const over = await ev<string>(page, 'window.__SELKIES_STREAMING_MODE__');
+        res.check('80 ms is held, and the hint asks for the smallest buffer', over === 'webtransport' && !!s.buffer?.includes('(80 ms)') && s.hint === 'true' && s.asked === 0 && held >= 60, [over, held, s]);
         const back = await host.mark();
         await page.evaluate(() => fetch('/api/switch', { method: 'POST', body: JSON.stringify({ mode: 'websockets' }) }));
         await sleep(5000);
@@ -1839,8 +1852,8 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         await sleep(1000);
         s = await audioShown(page);
         const recoded = await host.log(back);
-        res.check('and the three are back, the codec in force, once the mode is WebSockets',
-            s.codec === 'pcm' && s.buffer !== null && s.hint === 'false' && recoded.includes('raw PCM'), [s, recoded.slice(-600)]);
+        res.check('and the codec is back and in force, with the picks kept, once the mode is WebSockets',
+            s.codec === 'pcm' && !!s.buffer?.includes('(80 ms)') && s.hint === 'true' && recoded.includes('raw PCM'), [s, recoded.slice(-600)]);
     } finally {
         await browser.close();
         pulseUnload(tone);

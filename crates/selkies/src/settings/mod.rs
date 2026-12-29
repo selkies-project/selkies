@@ -1561,7 +1561,7 @@ impl Settings {
         (!allowed.is_empty()).then(|| allowed.swap_remove(fits.unwrap_or(0)).1)
     }
 
-    /// The packet duration a WebSockets capture starts with: what an operator's
+    /// The packet duration a WebSockets or WebTransport capture starts with: what an operator's
     /// `audio_target_buffer_ms` runs with, else `audio_frame_duration_ms`.
     pub fn audio_packet_ms(&self) -> String {
         self.was_provided("audio_target_buffer_ms")

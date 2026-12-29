@@ -187,9 +187,9 @@ pub struct WsService {
     /// Held while a host's monitors are arranged for the pages or put back.
     host_turn: tokio::sync::Mutex<()>,
     reconfigure_pending: AtomicBool,
-    /// Whether the pages' picks of the audio's coding and packet duration are followed
-    /// ([`WsService::follow_audio_picks`]).
-    audio_picks_followed: AtomicBool,
+    /// Whether the pages' pick of the audio's coding is followed
+    /// ([`WsService::follow_codec_picks`]).
+    codec_picks_followed: AtomicBool,
     video_capture_lock: tokio::sync::Mutex<()>,
     settings_received: watch::Sender<bool>,
     runtime: Handle,
@@ -227,7 +227,7 @@ impl WsService {
             reconfigure_lock: tokio::sync::Mutex::new(()),
             host_turn: tokio::sync::Mutex::new(()),
             reconfigure_pending: AtomicBool::new(false),
-            audio_picks_followed: AtomicBool::new(true),
+            codec_picks_followed: AtomicBool::new(true),
             video_capture_lock: tokio::sync::Mutex::new(()),
             settings_received,
             runtime: Handle::current(),
@@ -1486,7 +1486,8 @@ impl WsService {
             if let Some(frame_ms) = &frame_ms {
                 st.seeds.audio_frame_duration_ms.clone_from(frame_ms);
             }
-            if self.audio_picks_followed.load(Ordering::Relaxed) {
+            let codec = codec.filter(|_| self.codec_picks_followed.load(Ordering::Relaxed));
+            if codec.is_some() || frame_ms.is_some() {
                 self.deps
                     .audio
                     .set_format(codec.as_deref(), frame_ms.as_deref());
@@ -1494,24 +1495,19 @@ impl WsService {
         }
     }
 
-    /// Follow the audio's coding and packet duration as set and picked, which holds over the
-    /// WebSocket alone, or, over WebTransport, send what WebRTC does: Opus in packets of
-    /// `audio_frame_duration_ms`. The picks are kept meanwhile. The format goes to the capture
-    /// under the state's lock, so a pick that comes during the switch is not left in force.
-    pub fn follow_audio_picks(&self, follow: bool) {
+    /// Follow the audio's coding as set and picked, which holds over the WebSocket alone, or, over
+    /// WebTransport, send Opus: raw PCM has nothing that tells of a lost datagram. The pick is kept
+    /// meanwhile, and the packet duration is the pages' to pick over both. The coding goes to the
+    /// capture under the state's lock, so a pick that comes during the switch is not left in force.
+    pub fn follow_codec_picks(&self, follow: bool) {
         let st = self.st.lock();
-        self.audio_picks_followed.store(follow, Ordering::Relaxed);
-        let (codec, frame_ms) = if follow {
-            let seeds = &st.seeds;
-            (
-                seeds.audio_codec.clone(),
-                seeds.audio_frame_duration_ms.clone(),
-            )
+        self.codec_picks_followed.store(follow, Ordering::Relaxed);
+        let codec = if follow {
+            st.seeds.audio_codec.as_str()
         } else {
-            let frame_ms = settings().audio_frame_duration_ms().to_string();
-            ("opus".to_string(), frame_ms)
+            "opus"
         };
-        self.deps.audio.set_format(Some(&codec), Some(&frame_ms));
+        self.deps.audio.set_format(Some(codec), None);
     }
 
     /// The rate a display that opens a new capped CRF session under congestion control, where

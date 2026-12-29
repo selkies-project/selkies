@@ -345,9 +345,9 @@ impl UiState {
         self.offered(key)
             && match key {
                 "audio_codec" => self.picks_sound(),
-                BUFFER => self.picks_sound() && self.buffer().0.len() > 1,
+                BUFFER => self.picks_buffer() && self.buffer().0.len() > 1,
                 // It is asked of a browser.
-                "audio_low_latency_hint" => device.browser && self.picks_sound(),
+                "audio_low_latency_hint" => device.browser && self.picks_buffer(),
                 "transport" => self.allows("enable_dual_mode") && self.device.modes.len() > 1,
                 "webcam_encoder" => {
                     self.snapshot.transport != TransportKind::WebRtc && device.webcam
@@ -433,17 +433,27 @@ impl UiState {
             }
     }
 
-    /// Whether the form of the sound is picked here: WebRTC and WebTransport have their own, and a
+    /// Whether WebTransport carries the session.
+    fn over_webtransport(&self) -> bool {
+        match &self.transport_in_use {
+            Some(now) => now.carries == "webtransport",
+            None => self.word("transport") == "webtransport",
+        }
+    }
+
+    /// Whether how much sound is held is picked here: over WebRTC the browser holds its own, and a
     /// further display of a page plays none.
-    fn picks_sound(&self) -> bool {
+    fn picks_buffer(&self) -> bool {
         let carried = match &self.transport_in_use {
-            Some(now) => now.carries == "websockets",
-            None => {
-                self.snapshot.transport == TransportKind::WebSockets
-                    && self.word("transport") != "webtransport"
-            }
+            Some(now) => now.carries != "webrtc",
+            None => self.snapshot.transport == TransportKind::WebSockets,
         };
         carried && !self.is_secondary_display
+    }
+
+    /// Whether the codec of the sound is picked here too, which over WebTransport is Opus.
+    fn picks_sound(&self) -> bool {
+        self.picks_buffer() && !self.over_webtransport()
     }
 
     /// Whether the sound comes as it is, which takes the same bitrate always.
@@ -482,7 +492,7 @@ impl UiState {
 
     /// Whether the sound's buffer is so small that a computer has to give the sound precedence.
     pub fn buffer_is_risky(&self) -> bool {
-        self.picks_sound() && self.buffer().1 <= 5.0
+        self.picks_buffer() && self.buffer().1 <= 5.0
     }
 
     /// The sizes of the sound's buffer, or the stops of another slider.

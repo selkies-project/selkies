@@ -8,8 +8,7 @@
 //!
 //! A size up to 10 ms is how long the packets are, which everybody on the display shares, so it is
 //! asked of the server. A longer one is the reserve this program's player keeps, which nobody else
-//! notices, over packets of 10 ms. Over WebRTC and WebTransport the server's packets and its
-//! reserve hold.
+//! notices, over packets of 10 ms. Over WebRTC the server's packets and its reserve hold.
 
 use selkies_client_core::types::Wire;
 use serde_json::Value;
@@ -38,7 +37,7 @@ impl FrontController {
     /// Has the player hold the user's size.
     pub(super) fn hold_buffer(&self) {
         let wire = self.transport_in_use.as_ref().map(|in_use| in_use.wire);
-        let own = matches!(wire, None | Some(Wire::WebSocket));
+        let own = wire != Some(Wire::WebRtc);
         self.ear.choose(self.picked_buffer().filter(|_| own));
     }
 
