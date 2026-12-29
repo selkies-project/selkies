@@ -950,6 +950,9 @@ impl Connection {
                 .flatten()
         };
         if let Some(link) = link {
+            if stamp.is_none() {
+                self.client.stamps_nothing();
+            }
             let back_ms = stamp.map_or(0.0, |(sent_ms, received)| {
                 let said = Said {
                     received,
@@ -1332,6 +1335,7 @@ impl Connection {
                 if let Some(link) = service.link(display_id) {
                     link.lock().forget_path();
                 }
+                self.client.open_flight();
                 service.seed_floor(&self.client);
             }
             self.client
@@ -1386,6 +1390,7 @@ impl Connection {
                 Arc::new(parking_lot::Mutex::new(link)),
             );
         }
+        self.client.open_flight();
         service.seed_floor(&self.client);
         // The page stops being a capture candidate with its socket still open.
         service.deps.webcam.demand_sync(service.clone()).await;
