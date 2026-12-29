@@ -26,8 +26,8 @@ use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab,
-    LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, ToastLevel, TransportUse,
-    Unfinished,
+    LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, StatsOverlayMode,
+    ToastLevel, TransportUse, Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -2457,4 +2457,15 @@ fn a_dialog_that_changes_its_size_comes_to_rest() {
             assert!(rest(&mut ui, step), "{look} {step} ms: a smaller window");
         }
     }
+}
+
+#[test]
+fn the_marks_of_classics_strip_are_not_read_out_as_letters() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    ui.state.stats_overlay.mode = StatsOverlayMode::CompactStrip;
+    ui.rebuild();
+    assert!(ui.scene().find("classic:strip_marks").is_some());
+    let said = ui.words().said;
+    assert!(said.iter().any(|node| node.id == "cstrip:fps"));
+    assert!(!said.iter().any(|node| node.id == "classic:strip_marks"));
 }

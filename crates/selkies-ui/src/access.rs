@@ -149,6 +149,10 @@ fn said(item: &Placed, depth: u8) -> Option<Said> {
     if matches!(node.what, What::Cover(..)) {
         return None;
     }
+    // Its value is a letter for each mark that is drawn, no word.
+    if node.id == "classic:strip_marks" {
+        return None;
+    }
     let (role, value, on, at) = read(node);
     if role == Role::Group && node.name.is_empty() && value.is_empty() {
         return None;
