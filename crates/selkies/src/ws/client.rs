@@ -953,6 +953,12 @@ impl Client {
         self.flight.lock().paced_at(now())
     }
 
+    /// Whether padding waits for the page to count more of what opens its path
+    /// (`Flight::opening_holds_padding`).
+    pub fn opening_holds_padding(&self) -> bool {
+        self.flight.lock().opening_holds_padding(now())
+    }
+
     /// `paced`, or was within `span` seconds: what a check that runs every `span` reads.
     pub fn paced_within(&self, span: f64) -> bool {
         self.flight.lock().paced_within(now(), span)
