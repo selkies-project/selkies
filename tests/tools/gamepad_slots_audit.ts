@@ -9,7 +9,8 @@
  * one slot as the number it always was, or a token's list of them, each pad
  * on its own slot in the browser's order (pad 0 on slot 3, pad 1 on slot 4),
  * a slot that goes released and the pads re-announced where the list moves,
- * and a rumble played on the pad driving the slot it is for.
+ * a rumble played on the pad driving the slot it is for, and a pad lent to the
+ * page's own interface at rest in the session until it is let go there.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -36,11 +37,12 @@ const element: StandIn<HTMLElement> = {
     offsetHeight: 720,
     focus() {},
 };
+const heard = new Set<(event: StandIn<MessageEvent>) => void>();
 Object.assign(globalThis, {
     window: {
         devicePixelRatio: 1,
         requestAnimationFrame: () => 0,
-        addEventListener() {},
+        addEventListener(type: string, listener: (event: StandIn<MessageEvent>) => void) { if (type === 'message') heard.add(listener); },
         removeEventListener() {},
         postMessage() {},
         location: { origin: 'http://localhost' },
@@ -153,6 +155,44 @@ check('a verdict of several slots targets the first of them, as one of a single 
     input.rumble(1, 0.5, 0.5, 300);
     check('and its rumble plays on every pad it has', JSON.stringify(plays) === JSON.stringify([['Pad A', 0.5]]),
           JSON.stringify(plays));
+    input.gamepadManager!.destroy();
+}
+
+// --- a pad lent to the page's own interface -----------------------------------
+{
+    const [a, b] = [pad('Pad A', 0), pad('Pad B', 1)];
+    pads = [a, b, null, null];
+    const sent: string[] = [];
+    const input = new Input(standIn<HTMLElement>(element), (msg) => sent.push(msg), false, 0, false, [1, 2]);
+    input._gamepadConnected(standIn<GamepadEvent>({ gamepad: a }));
+    const said = (): string => {
+        sent.length = 0;
+        input.gamepadManager!._poll();
+        return sent.filter((m) => /^js,[ba]/.test(m)).join(' ');
+    };
+    const lend = (index: number | null, origin = 'http://localhost'): void => {
+        for (const listener of heard) listener({ origin, data: { type: 'gamepadLent', index } });
+    };
+    said();
+    press(a, 16, 1);
+    a.axes[0] = 0.9;
+    const before = said();
+    lend(0, 'http://elsewhere');
+    check('another origin lends no pad', said() === '', sent.join(' '));
+    lend(0);
+    const after = said();
+    check('lent with a button and a stick held, a pad is let go of in the session', before === 'js,b,0,16,1 js,a,0,0,0.9' && after === 'js,b,0,16,0 js,a,0,0,0', `${before} | ${after}`);
+    press(a, 16, 0);
+    press(a, 0, 1);
+    press(b, 0, 1);
+    check('and says nothing more, while the other goes on', said() === 'js,b,1,0,1', sent.join(' '));
+    lend(null);
+    check('back with a button still held, it is at rest yet', said() === '', sent.join(' '));
+    press(a, 0, 0);
+    a.axes[0] = 0;
+    const freed = said();
+    press(a, 0, 1);
+    check('and the session\'s from the next press on', freed === '' && said() === 'js,b,0,0,1', `${freed} | ${sent.join(' ')}`);
     input.gamepadManager!.destroy();
 }
 

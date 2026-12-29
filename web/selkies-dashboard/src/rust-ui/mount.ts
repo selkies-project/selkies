@@ -439,6 +439,16 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   let physicalPadConnected = hasPhysicalGamepad();
   const prevPadButtons = new Map<number, boolean[]>();
   const prevComboActive = new Map<number, boolean>();
+  /**
+   * The pad that walks the interface: the one it was opened or led into with. The session has it at
+   * rest meanwhile (`gamepadLent` in `web/selkies-web-core/lib/gamepad.ts`), and every other one as before.
+   */
+  let leadingPad: number | null = null;
+  const lead = (pad: number | null): void => {
+    if (pad === leadingPad) return;
+    leadingPad = pad;
+    window.postMessage({ type: 'gamepadLent', index: pad }, window.location.origin);
+  };
 
   const dispatchPadButton = (buttonName: WasmPadButton): void => {
     if (!coreBridge) return;
@@ -472,6 +482,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
         if (!pad || !pad.connected) {
           prevPadButtons.delete(p);
           prevComboActive.delete(p);
+          if (leadingPad === p) lead(null);
           continue;
         }
         if (pad.id !== TOUCH_GAMEPAD_ID) {
@@ -496,14 +507,17 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
         prevComboActive.set(p, chordNow);
 
         if (toggleTriggered) {
-          dispatchPadButton('guide');
+          // One that finds it open by other means is led into it, and shuts it from there.
+          if (leadingPad === p || !bridge.isOpen()) dispatchPadButton('guide');
+          else if (!bridge.inputCaptured()) coreBridge.toggle(true);
+          lead(bridge.inputCaptured() ? p : null);
           for (let i = 0; i < pad.buttons.length; i++) {
             prev[i] = pad.buttons[i]?.pressed === true;
           }
           continue;
         }
 
-        if (captured) {
+        if (captured && leadingPad === p) {
           for (const [idx, buttonName] of STANDARD_PAD_MAP) {
             if (idx === 16) continue;
             const pressed = pad.buttons[idx]?.pressed === true;
@@ -598,6 +612,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     },
     onCaptureChange: (captured) => {
       givesBack = false;
+      if (!captured) lead(null);
       onOpen(captured);
       syncGamepadPolling();
     },
@@ -1272,6 +1287,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     update: (session) => { coreBridge?.update(session); },
     dispose(): void {
       disposed = true;
+      lead(null);
       syncCursor(HIT_PASS_THROUGH);
       syncRootTouchAction(false);
       clearMouseSuppression();

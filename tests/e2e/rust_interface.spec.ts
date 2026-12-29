@@ -27,9 +27,10 @@ import { ENGINES, launchBrowser, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { REPO, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { PADS_INIT } from '../lib/pads.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
 import { noisePng } from '../lib/png.ts';
-import { rustIsOpen, rustOpen, rustReach } from '../lib/rust-interface.ts';
+import { rustClose, rustIsOpen, rustOpen, rustReach } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 /** The assembled web bundle, the only one with the interface's module in it (`scripts/ci/build-web.sh`). */
@@ -781,6 +782,7 @@ async function ways(host: Host): Promise<Checks> {
             const { url } = await host.start({ label: `ways-${look}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: look } });
             const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
             await ctx.addInitScript({ content: WIRE_TAP_JS });
+            await ctx.addInitScript({ content: PADS_INIT });
             const page = await ctx.newPage();
             await page.goto(`${url}/`, { waitUntil: 'load' });
             await waitWsVideo(page, 45);
@@ -827,6 +829,36 @@ async function ways(host: Host): Promise<Checks> {
             await sleep(400);
             res.check(`${look}: and the keyboard, Escape for one`, await typed('Escape') === '' && await until(async () => (await ev<string[]>(page, 'window.__answers')).length === 2));
             res.check(`${look}: and the interface stays open under it`, await rustIsOpen(page));
+            await rustClose(page);
+            // A pad has the interface from its Guide on, and the session has it at rest until it is given back.
+            await ev(page, "(() => { const e = new Event('gamepadconnected'); e.gamepad = window.__pads[0]; window.dispatchEvent(e); })()");
+            await sleep(500);
+            const pushed = async (pad: number, button: number): Promise<string> => {
+                await ev(page, 'window.__wireSent = []');
+                for (const value of [1, 0]) {
+                    await ev(page, `window.__padPress(${pad}, ${button}, ${value})`);
+                    await sleep(150);
+                }
+                return (await ev<string[]>(page, 'window.__wireSent')).filter((text) => text.startsWith('js,b,')).join(' ');
+            };
+            const focus = (): Promise<string> => ev(page, 'document.activeElement?.dataset?.id ?? ""');
+            await pushed(0, 0);
+            await pushed(0, 16);
+            res.check(`${look}: a pad's Guide opens it`, await rustIsOpen(page));
+            const [down, from, further, to] = [await pushed(0, 13), await focus(), await pushed(0, 13), await focus()];
+            res.check(`${look}: the pad walks it, and presses nothing in the session`, down + further === '' && from !== to, [down, further, from, to]);
+            const second = await pushed(1, 0);
+            res.check(`${look}: where another pad plays on`, /js,b,\d,0,1 js,b,\d,0,0/.test(second) && await focus() === to, [second, await focus()]);
+            await pushed(0, 16);
+            const again = await pushed(0, 0);
+            res.check(`${look}: shut, the pad is the session's again`, !(await rustIsOpen(page)) && /js,b,\d,0,1 js,b,\d,0,0/.test(again), again);
+            // A notice shut by key gives the keyboard back to the stream, not to the page.
+            await ev(page, "window.postMessage({ type: 'fileUpload', payload: { status: 'error', fileName: 'one.txt', message: 'full' } }, window.location.origin)");
+            const close = page.locator('.selkies-ui-words [data-id="notice:one.txt:close"]');
+            await close.waitFor({ timeout: 5000 });
+            await close.focus();
+            res.check(`${look}: a notice's button takes Enter`, await typed('Enter') === '' && await close.count() === 0);
+            res.check(`${look}: and the stream has the keyboard after it`, await at() === 'overlayInput', await at());
             await ctx.close();
             await host.stop();
         }

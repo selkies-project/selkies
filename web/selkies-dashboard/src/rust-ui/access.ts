@@ -179,10 +179,13 @@ export class SpokenInterface {
       // Only what holds others may: nothing can be in a button.
       if (element instanceof HTMLDivElement) open.push({ depth: node.depth, element, next: element.firstElementChild });
     }
+    const held = this.root.contains(document.activeElement);
     for (const id of left) {
       this.elements.get(id)?.remove();
       this.elements.delete(id);
     }
+    // One that goes with the focus, as a notice does by its button, leaves it on the page, where nothing is composed.
+    if (held && document.activeElement === document.body && !this.bridge.inputCaptured()) focusStream();
     this.focus = words.focus;
     this.takeFocus();
     this.ringed();

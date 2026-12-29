@@ -36,9 +36,13 @@
  * trigger the profile has on an axis goes out as its button. Such pads
  * also carry the D-pad on axes 4 and 5, which is translated to the standard
  * buttons 12 to 15 where the profile names neither axis.
+ *
+ * A page may lend one pad to an interface of its own (a `gamepadLent` window
+ * message with its `index`, or null to have it back). The session has it at
+ * rest meanwhile, and until what was pressed as it came back is let go.
  * @module
  */
-import { fields } from './narrow.ts';
+import { fields, isRecord } from './narrow.ts';
 
 /** SDL control names to standard-layout indices, the target of every remap. */
 const STANDARD_LAYOUT: { buttons: Record<string, number>; axes: Record<string, number> } = {
@@ -151,6 +155,14 @@ export interface RumbleActuator {
   reset?: () => Promise<GamepadHapticsResult>;
 }
 
+/** What of a pad is read on a tick. */
+type PadNow = Pick<Gamepad, 'id' | 'mapping' | 'axes' | 'buttons'>;
+
+/** The pad lent to the page's own interface, or null. The page's, so a manager made anew by a reconnect goes by it too. */
+let lentPad: number | null = null;
+/** The pads that came back with something pressed, which was not pressed for the session. */
+const comingBack = new Set<number>();
+
 /** Called on every button change. */
 export type ButtonCallback = (index: number, button: number, value: number, pressed: boolean) => void;
 /** Called on every axis change. */
@@ -184,6 +196,7 @@ export class GamepadManager {
     _active = true;
     interval: ReturnType<typeof setInterval>;
     _onTouchInput: () => void;
+    _onLent: (event: MessageEvent) => void;
     /** Pads play the rumble relayed to them (the dashboards' toggle). */
     rumbleEnabled = true;
     /** Per target of `rumble` (a pad's index, or `all`), whether an effect plays. */
@@ -211,6 +224,12 @@ export class GamepadManager {
         }, GP_TIMEOUT);
         this._onTouchInput = () => this._poll();
         window.addEventListener('touchgamepadinput', this._onTouchInput);
+        this._onLent = ({ origin, data }) => {
+            if (origin !== window.location.origin || !isRecord(data) || data.type !== 'gamepadLent') return;
+            lentPad = typeof data.index === 'number' ? data.index : null;
+            if (lentPad !== null) comingBack.add(lentPad);
+        };
+        window.addEventListener('message', this._onLent);
     }
 
     /** The pad driving the client's first slot, or null. */
@@ -400,7 +419,7 @@ export class GamepadManager {
      * @param gp
      * @param state The pad's entry in `this.state`.
      */
-    _noteWaiting(gp: Gamepad, state: PadState): void {
+    _noteWaiting(gp: PadNow, state: PadState): void {
         const pressed = new Map<number, number>();
         for (let x = 0; x < gp.buttons.length; x++) {
             const value = gp.buttons[x]?.value;
@@ -427,7 +446,7 @@ export class GamepadManager {
         const gamepads = navigator.getGamepads();
         this._choose(gamepads);
         for (let i = 0; i < MAX_GAMEPADS; i++) {
-            const currentGp = gamepads[i];
+            let currentGp: PadNow | null = gamepads[i];
             if (currentGp) {
                 let gpState = this.state[i];
 
@@ -464,6 +483,7 @@ export class GamepadManager {
                     gpState.profileWait = null;
                 }
                 if (gpState.lateProfile) this._adoptProfile(i, gpState, gpState.lateProfile);
+                if (this._isAway(i, currentGp)) currentGp = this._resting(currentGp, gpState);
 
                 if (gpState.buttons.length !== currentGp.buttons.length) {
                     gpState.buttons = new Array<number>(currentGp.buttons.length).fill(0);
@@ -574,6 +594,35 @@ export class GamepadManager {
                 this.onHeld();
             }
         }
+    }
+
+    /**
+     * Whether the session is to have pad `i` at rest: it is lent, or came back with something still pressed.
+     * @param i
+     * @param gp
+     * @returns
+     */
+    _isAway(i: number, gp: PadNow): boolean {
+        if (lentPad === i) return true;
+        if (!comingBack.has(i)) return false;
+        if (gp.buttons.some((button) => button.value >= TAKE_UP)) return true;
+        comingBack.delete(i);
+        return false;
+    }
+
+    /**
+     * A pad as it is with nothing pressed, for the tick to let go of what it reported.
+     * @param gp
+     * @param state The pad's entry in `this.state`.
+     * @returns
+     */
+    _resting(gp: PadNow, state: PadState): PadNow {
+        return {
+            id: gp.id, mapping: gp.mapping,
+            buttons: gp.buttons.map(() => ({ pressed: false, touched: false, value: 0 })),
+            // A trigger that is on an axis rests at its end.
+            axes: gp.axes.map((_, x) => (state.remapProfile?.triggers[x] === undefined ? 0 : -1)),
+        };
     }
 
     /**
@@ -727,7 +776,7 @@ export class GamepadManager {
      * @param state The pad's entry in `this.state`.
      * @returns
      */
-    _deadzone(gp: Gamepad, state: PadState): number[] {
+    _deadzone(gp: PadNow, state: PadState): number[] {
         const out = state.deadzoned || (state.deadzoned = []);
         out.length = gp.axes.length;
         for (let x = 0; x < gp.axes.length; x++) {
@@ -753,7 +802,7 @@ export class GamepadManager {
      * @param standard
      * @returns
      */
-    _rawAxis(gp: Gamepad, state: PadState, standard: number): number {
+    _rawAxis(gp: PadNow, state: PadState, standard: number): number {
         if (gp.mapping === 'standard') return standard < gp.axes.length ? standard : -1;
         if (!state.remapProfile) return -1;
         for (const raw in state.remapProfile.axes) {
@@ -843,6 +892,7 @@ export class GamepadManager {
         this.stopRumble();
         clearInterval(this.interval);
         window.removeEventListener('touchgamepadinput', this._onTouchInput);
+        window.removeEventListener('message', this._onLent);
         this.state = {};
         console.log("GamepadManager destroyed.");
     }
