@@ -245,3 +245,127 @@ impl Drop for TextureEncoder {
         unsafe { self.session.close() };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webcam::decode::{Decoder as _, VideoDecoder};
+    use crate::windows::adapters::{Gpu, list};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// A picture of `width` x `height` with something to code in it.
+    fn texture(gpu: &Gpu, width: u32, height: u32) -> ID3D11Texture2D {
+        let pixels: Vec<u32> = (0..width * height)
+            .map(|i| 0xff00_0000 | (i % width / 16 * 9 + i / width / 16 * 5) % 256 * 0x0001_0101)
+            .collect();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut made = None;
+        // SAFETY: the pixels are as many as the description tells, and outlive the call.
+        unsafe {
+            gpu.device
+                .CreateTexture2D(&desc, Some(&data), Some(&mut made))
+        }
+        .unwrap();
+        made.unwrap()
+    }
+
+    /// AV1 caps a tile at 4096 pixels of width, which a wide window goes past: with a column more
+    /// the session opens there, and what it codes decodes at its size.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with an AV1 engine"]
+    fn gpu_an_av1_picture_wider_than_a_tile_is_coded() {
+        let listed = list();
+        let nvidia = listed.iter().find(|a| a.adapter.vendor == 0x10de);
+        let gpu = Gpu::open(Some(nvidia.expect("an NVIDIA adapter"))).unwrap();
+        let open = |width: u32, height: u32, tile_columns: Option<u32>| {
+            let settings = CaptureSettings {
+                codec: Codec::Av1,
+                width: i32::try_from(width).unwrap(),
+                height: i32::try_from(height).unwrap(),
+                target_fps: 60.0,
+                video_cbr_mode: true,
+                video_bitrate_kbps: 20_000,
+                omit_stripe_headers: true,
+                ..Default::default()
+            };
+            let tuning = NvencTuning {
+                tile_columns,
+                ..Default::default()
+            };
+            // SAFETY: the device outlives the session, which the struct closes.
+            unsafe {
+                NvencSession::open(
+                    library()?,
+                    NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_DIRECTX,
+                    gpu.device.as_raw(),
+                    String::new(),
+                    &settings,
+                    &tuning,
+                )
+            }
+            .map(|session| TextureEncoder {
+                session,
+                inputs: Vec::new(),
+                _device: gpu.device.clone(),
+            })
+        };
+        let coded = |width: u32, height: u32, tile_columns: Option<u32>| -> Result<_, String> {
+            let picture = texture(&gpu, width, height);
+            let mut session = open(width, height, tile_columns)?;
+            let mut decoder = VideoDecoder::new(Codec::Av1)?;
+            let (mut slowest, mut bytes) = (std::time::Duration::ZERO, 0);
+            for i in 0..10 {
+                let start = std::time::Instant::now();
+                let frame = session.encode(&picture, i, 25, i == 0)?;
+                if i > 0 {
+                    slowest = slowest.max(start.elapsed());
+                }
+                bytes += frame.len();
+                decoder.decode(&frame).map_err(|e| format!("{e:?}"))?;
+            }
+            let shown = decoder.frame().ok_or("no picture")?;
+            let size = [shown.width, shown.height].map(|side| u32::try_from(side).unwrap());
+            assert_eq!(size, [width, height]);
+            Ok((slowest, bytes))
+        };
+        let mut failed = Vec::new();
+        for (width, height) in [
+            (4080, 2318),
+            (4096, 2304),
+            (4112, 1440),
+            (4112, 1984),
+            (4112, 2000),
+            (4112, 2338),
+            (5120, 1440),
+            (5120, 2160),
+            (5120, 2880),
+        ] {
+            let [one, two] = [1, 2].map(|columns| coded(width, height, Some(columns)));
+            let ours = coded(width, height, None);
+            println!("{width}x{height}: one column {one:?}, two {two:?}, ours {ours:?}");
+            if ours.is_err() {
+                failed.push((width, height));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+}

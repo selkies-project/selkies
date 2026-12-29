@@ -1311,6 +1311,9 @@ pub(crate) struct NvencTuning {
     /// A split-frame mode in place of `split_mode`'s, to measure.
     #[cfg(test)]
     pub split: Option<NV_ENC_SPLIT_ENCODE_MODE>,
+    /// AV1 tile columns in place of the driver's choice, to measure.
+    #[cfg(test)]
+    pub tile_columns: Option<u32>,
 }
 
 impl Default for NvencTuning {
@@ -1328,6 +1331,8 @@ impl Default for NvencTuning {
             ref_l0: None,
             #[cfg(test)]
             split: None,
+            #[cfg(test)]
+            tile_columns: None,
         }
     }
 }
@@ -3175,8 +3180,9 @@ impl NvencSession {
     /// restricts reordering in its VUI so no-reorder decoders don't buffer, and codes CABAC.
     /// H.264 frames carry `SLICES_PER_FRAME` slices and HEVC frames one, an HEVC band frame its
     /// own (`set_band_layout`), and an HEVC session filters across no slice boundary, which is
-    /// what keeps a band's slice from softening the rows refined before it; AV1 asks for one tile, since tiles
-    /// cost bitrate and buy no quality, and tier 0, the only tier NVENC takes for it. The driver
+    /// what keeps a band's slice from softening the rows refined before it; AV1 asks for the fewest
+    /// tile columns its width admits (0) and one row, since tiles cost bitrate and buy no quality,
+    /// and tier 0, the only tier NVENC takes for it. The driver
     /// honors a 1x1 request below 1986 pixels of picture height; above that it forces a second
     /// tile row whatever is asked for, in the low-latency presets this one is among but not from
     /// P5 up, so a 4K AV1 session codes two tile rows.
@@ -3248,7 +3254,11 @@ impl NvencSession {
                     c.set_repeatSeqHdr(1);
                     c.set_outputAnnexBFormat(0);
                     c.set_enableBitstreamPadding(0);
-                    c.numTileColumns = 1;
+                    c.numTileColumns = 0;
+                    #[cfg(test)]
+                    if let Some(columns) = tuning.tile_columns {
+                        c.numTileColumns = columns;
+                    }
                     c.numTileRows = 1;
                     c.colorPrimaries = primaries;
                     c.transferCharacteristics = transfer;
