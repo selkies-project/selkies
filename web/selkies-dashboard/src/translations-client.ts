@@ -67,6 +67,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -288,6 +289,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -509,6 +511,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -730,6 +733,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -951,6 +955,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -1172,6 +1177,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -1393,6 +1399,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -1614,6 +1621,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -1835,6 +1843,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -2056,6 +2065,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -2277,6 +2287,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -2498,6 +2509,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -2719,6 +2731,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -2940,6 +2953,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -3161,6 +3175,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -3382,6 +3397,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -3603,6 +3619,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -3824,6 +3841,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",
@@ -4045,6 +4063,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         shell: {
             aura: "Aura",
+            classic: "Classic",
             pulse: "Pulse",
             tactile: "Tactile",
             vector01: "VECTOR-01",

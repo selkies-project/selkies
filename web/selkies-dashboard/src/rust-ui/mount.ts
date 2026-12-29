@@ -147,9 +147,12 @@ function detectDarkMode(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-/** Detects whether the device primarily uses coarse touch pointers. */
+/** Detects whether the device primarily uses coarse touch pointers or iOS/iPadOS WebKit. */
 function detectTouch(): boolean {
   if (isMobileClient) return true;
+  if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-touch-callout', 'none')) {
+    return true;
+  }
   return typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 }
 

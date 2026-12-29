@@ -37,7 +37,7 @@ The apps panel is backed by [proot-apps](https://github.com/linuxserver/proot-ap
 
 ## The native client's interface in the browser
 
-`--ui-rust=true` (`SELKIES_UI_RUST`) shows the page with the interface of the [native client](../client.md) in place of the dashboard. It is off by default. The streaming core under it is the same. It has four looks, `pulse`, `tactile`, `vector01`, and `aura`: `--ui-rust-shell` lists those its user may change between, the first of them to start with, and a single one fixes it.
+`--ui-rust=true` (`SELKIES_UI_RUST`) shows the page with the interface of the [native client](../client.md) in place of the dashboard. It is off by default. The streaming core under it is the same. It has five looks, `pulse`, `tactile`, `vector01`, `aura`, and `classic`: `--ui-rust-shell` lists those its user may change between, the first of them to start with, and a single one fixes it.
 
 Its quality presets come from a file that `--ui-presets-file` names, up to 32 of them. Every field but `id` and `label` may be left out:
 

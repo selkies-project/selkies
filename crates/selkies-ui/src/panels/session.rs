@@ -43,63 +43,7 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
     let r = s.renderable();
     let mut out = Vec::new();
 
-    let mut pads = Vec::new();
-    if r.gamepads && !s.is_secondary_display && !r.host_gamepads {
-        pads.push(Node::text(
-            "gamepad:unavailable",
-            make.t.t("sections.gamepads.unavailable"),
-            Prose::Body,
-        ));
-    } else if r.gamepads && !s.is_secondary_display {
-        // The pad on the screen is the page's.
-        if s.device.browser {
-            pads.push(
-                Node::new(
-                    "gamepad:touch_toggle",
-                    make.words("topMenu.touchGamepad"),
-                    What::Switch {
-                        on: s.touch_gamepad_open,
-                    },
-                )
-                .acting(Act::named("gamepad:touch_toggle"))
-                .sharing(200.0),
-            );
-        }
-        pads.push(
-            Node::new(
-                "gamepad:rumble_toggle",
-                make.words("topMenu.rumble"),
-                What::Switch {
-                    on: s.gamepad_rumble,
-                },
-            )
-            .acting(Act::named("gamepad:rumble_toggle"))
-            .with_hint(make.t.t("sections.gamepads.rumbleTitle"))
-            .sharing(200.0),
-        );
-        for pad in &s.live_gamepads {
-            let number = (pad.index + 1).to_string();
-            let name = if pad.name.is_empty() {
-                make.t
-                    .t_fmt("sections.gamepads.gamepadTitle", &[("index", &number)])
-            } else {
-                clean(&pad.name)
-            };
-            pads.push(Node::new(
-                format!("pad:{}", pad.index),
-                name,
-                What::Pad(Box::new(pad.clone())),
-            ));
-        }
-        if s.live_gamepads.is_empty() {
-            pads.push(Node::text(
-                "pads:none",
-                make.t.t("sections.gamepads.noActivity"),
-                Prose::Body,
-            ));
-        }
-    }
-    out.extend(make.card("gamepads", "sections.gamepads.title", pads));
+    out.extend(make.card("gamepads", "sections.gamepads.title", gamepads_rows(make)));
 
     out.extend(make.tools("midi", "topMenu.midi"));
     out.extend(make.tools("keys", "keyPalette.title"));
@@ -191,28 +135,11 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
     }
     out.extend(make.card("keys", "client.keyboardAndPointer", keys));
 
-    if r.shortcuts {
-        let mut rows: Vec<Node> = make
-            .switch(
-                "keyboard_shortcuts",
-                "sections.shortcuts.enabledLabel",
-                "sections.shortcuts.enabledDetails",
-            )
-            .into_iter()
-            .collect();
-        rows.extend(
-            CHORDS
-                .iter()
-                // A phone's program has the interface's chord alone.
-                .filter(|(name, _)| match (s.device.browser, s.is_phone()) {
-                    (true, _) => true,
-                    (_, true) => *name == "sections.shortcuts.openMenu",
-                    _ => !PAGES.contains(name),
-                })
-                .map(|&(name, chord)| line(make, name, chord.to_owned(), None)),
-        );
-        out.extend(make.card("shortcuts", "sections.shortcuts.title", rows));
-    }
+    out.extend(make.card(
+        "shortcuts",
+        "sections.shortcuts.title",
+        shortcuts_rows(make),
+    ));
     out
 }
 
@@ -452,8 +379,98 @@ fn playing(make: &Make<'_>, player: &MediaPlayerInfo) -> Vec<Node> {
     out
 }
 
+/// The gamepad rows without a surrounding card, shared by the standard and classic views.
+pub(super) fn gamepads_rows(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let r = s.renderable();
+    let mut pads = Vec::new();
+    if r.gamepads && !s.is_secondary_display && !r.host_gamepads {
+        pads.push(Node::text(
+            "gamepad:unavailable",
+            make.t.t("sections.gamepads.unavailable"),
+            Prose::Body,
+        ));
+    } else if r.gamepads && !s.is_secondary_display {
+        if s.device.browser {
+            pads.push(
+                Node::new(
+                    "gamepad:touch_toggle",
+                    make.words("topMenu.touchGamepad"),
+                    What::Switch {
+                        on: s.touch_gamepad_open,
+                    },
+                )
+                .acting(Act::named("gamepad:touch_toggle"))
+                .sharing(200.0),
+            );
+        }
+        pads.push(
+            Node::new(
+                "gamepad:rumble_toggle",
+                make.words("topMenu.rumble"),
+                What::Switch {
+                    on: s.gamepad_rumble,
+                },
+            )
+            .acting(Act::named("gamepad:rumble_toggle"))
+            .with_hint(make.t.t("sections.gamepads.rumbleTitle"))
+            .sharing(200.0),
+        );
+        for pad in &s.live_gamepads {
+            let number = (pad.index + 1).to_string();
+            let name = if pad.name.is_empty() {
+                make.t
+                    .t_fmt("sections.gamepads.gamepadTitle", &[("index", &number)])
+            } else {
+                clean(&pad.name)
+            };
+            pads.push(Node::new(
+                format!("pad:{}", pad.index),
+                name,
+                What::Pad(Box::new(pad.clone())),
+            ));
+        }
+        if s.live_gamepads.is_empty() {
+            pads.push(Node::text(
+                "pads:none",
+                make.t.t("sections.gamepads.noActivity"),
+                Prose::Body,
+            ));
+        }
+    }
+    pads
+}
+
+/// The keyboard shortcut switch and chord rows without a surrounding card.
+pub(super) fn shortcuts_rows(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let r = s.renderable();
+    if !r.shortcuts {
+        return Vec::new();
+    }
+    let mut rows: Vec<Node> = make
+        .switch(
+            "keyboard_shortcuts",
+            "sections.shortcuts.enabledLabel",
+            "sections.shortcuts.enabledDetails",
+        )
+        .into_iter()
+        .collect();
+    rows.extend(
+        CHORDS
+            .iter()
+            .filter(|(name, _)| match (s.device.browser, s.is_phone()) {
+                (true, _) => true,
+                (_, true) => *name == "sections.shortcuts.openMenu",
+                _ => !PAGES.contains(name),
+            })
+            .map(|&(name, chord)| line(make, name, chord.to_owned(), None)),
+    );
+    rows
+}
+
 /// The clipboard the session and the device share.
-fn clipboard(make: &Make<'_>) -> Vec<Node> {
+pub(super) fn clipboard(make: &Make<'_>) -> Vec<Node> {
     let held = &make.s.clipboard;
     let mut out: Vec<Node> = [
         make.switch(
@@ -532,7 +549,7 @@ fn clipboard(make: &Make<'_>) -> Vec<Node> {
 }
 
 /// Whether documents printed in the session come by themselves, and whether this server's do unasked.
-fn printing(make: &Make<'_>) -> Vec<Node> {
+pub(super) fn printing(make: &Make<'_>) -> Vec<Node> {
     let auto = make.switch("print_auto", "sections.printing.automaticLabel", "");
     let always = make.s.prints_always.map(|on| {
         let command = UiCommand::SetSetting {
@@ -551,7 +568,7 @@ fn printing(make: &Make<'_>) -> Vec<Node> {
 }
 
 /// The links that let others in, and what each who came may do.
-fn sharing(make: &Make<'_>) -> Vec<Node> {
+pub(super) fn sharing(make: &Make<'_>) -> Vec<Node> {
     let r = make.s.renderable();
     let slots = [
         ("shared", r.enable_shared),
@@ -604,7 +621,7 @@ fn sharing(make: &Make<'_>) -> Vec<Node> {
 }
 
 /// The virtual machine's keys and buttons. A button that takes the machine down asks first.
-fn machine(make: &Make<'_>) -> Vec<Node> {
+pub(super) fn machine(make: &Make<'_>) -> Vec<Node> {
     if let Some(name) = make.s.asked.strip_prefix("machine:") {
         let (label, question) = match name {
             "power" => ("sections.machine.power", "sections.machine.powerQuestion"),
@@ -650,7 +667,7 @@ fn machine(make: &Make<'_>) -> Vec<Node> {
 }
 
 /// The switch of the recording.
-fn recording(make: &Make<'_>) -> Vec<Node> {
+pub(super) fn recording(make: &Make<'_>) -> Vec<Node> {
     let state = &make.s.recording;
     let name = if state.active {
         "recording.stop"
@@ -769,12 +786,13 @@ pub(super) fn overlay(make: &Make<'_>) -> Option<Node> {
 }
 
 /// What a look is called.
-fn look_name(make: &Make<'_>, shell: UiShellId) -> String {
+pub(super) fn look_name(make: &Make<'_>, shell: UiShellId) -> String {
     make.words(match shell {
         UiShellId::Tactile => "shell.tactile",
         UiShellId::Aura => "shell.aura",
         UiShellId::Vector01 => "shell.vector01",
         UiShellId::Pulse => "shell.pulse",
+        UiShellId::Classic => "shell.classic",
     })
 }
 

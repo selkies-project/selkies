@@ -18,7 +18,7 @@ use crate::icons::prompt;
 use crate::input::DisplayMetrics;
 use crate::layout::{Area, Flow, Ground, Part, Rect, Scene};
 use crate::look::Look;
-use crate::panels::{self, View, dialogs, hub, quick};
+use crate::panels::{self, View, classic, dialogs, hub, quick};
 use crate::state::{ActivatorEdge, ActivatorState, StatsOverlayMode, UiState, Unfinished};
 use crate::tree::{Act, Node, Prose, Tone, What, Width};
 
@@ -42,6 +42,7 @@ struct Rows {
     head: Vec<Node>,
     body: Vec<Node>,
     foot: Vec<Node>,
+    fill_height: bool,
 }
 
 /// The part that says why a control is off, which a screen reader hears from the control.
@@ -116,6 +117,12 @@ pub fn scene(
                     .for_each(|part| stage.slide(part, 1.0 - open));
             }
             out.parts.extend(parts);
+            // In Classic mode on desktop, the slim left-edge toggle handle stays over the drawer's
+            // left margin throughout the slide so clicking it folds the sidebar back without blinking.
+            if state.active_shell == UiShellId::Classic && state.renderable().chrome && !look.touch
+            {
+                out.parts.push(stage.handle());
+            }
         } else if state.renderable().chrome {
             out.parts.push(stage.handle());
         }
@@ -154,8 +161,8 @@ impl Stage<'_> {
         self.safe[2] < self.px(NARROW)
     }
 
-    /// Places a head, a body that scrolls, and a foot on a panel within `room`, no taller than what
-    /// is on it.
+    /// Places a head, a body that scrolls, and a foot on a panel within `room`, shrinking to fit
+    /// unless `rows.fill_height` is set or `ground` is [`Ground::Page`].
     fn panel(
         &self,
         id: &'static str,
@@ -183,7 +190,7 @@ impl Stage<'_> {
             inner -= self.px(10.0);
             body = flow.stack_height(&rows.body, inner);
         }
-        let height = if ground == Ground::Page {
+        let height = if ground == Ground::Page || rows.fill_height {
             room[3]
         } else {
             (around + body).min(room[3])
@@ -325,6 +332,7 @@ impl Stage<'_> {
                         .chain(self.view(true))
                         .collect(),
                     foot: vec![self.tabs()],
+                    ..Rows::default()
                 };
                 vec![self.panel("sheet", "body", Ground::Panel, room, Keep::Bottom, rows)]
             }
@@ -381,13 +389,82 @@ impl Stage<'_> {
                 let rows = Rows {
                     head: vec![self.header(Vec::new()), self.tabs()],
                     body,
-                    foot: Vec::new(),
+                    ..Rows::default()
                 };
                 vec![self.panel("column", "body", Ground::Panel, full, Keep::Top, rows)]
             }
             UiShellId::Vector01 => self.rails(full),
             UiShellId::Pulse => self.wings(full),
+            UiShellId::Classic => self.classic_sidebar(),
         }
+    }
+
+    /// Classic: the 280 px left-edge full-height drawer with header menu, stream toggle tiles,
+    /// display switcher, touch soft keys, collapsible sections, and footer.
+    fn classic_sidebar(&self) -> Vec<Part> {
+        let [x, y, w, h] = self.safe;
+        let state = self.state;
+        let touch = self.look.touch;
+        let drawer_w = self.px(if touch { 312.0 } else { 280.0 }).min(w);
+        let head = vec![classic::header(state, touch, touch)];
+        let mut body = Vec::new();
+        body.extend(classic::streams(state, touch));
+        body.extend(classic::displays(state));
+        body.extend(classic::soft_keys(state));
+        body.extend(classic::sections(state));
+        body.extend(classic::footer(state));
+        // Reserve 18 px on the left margin on desktop so the 8 px edge toggle handle never
+        // overlaps controls inside the drawer.
+        let mut part = self.classic_drawer([x, y, drawer_w, h], head, body);
+        part.ground = Ground::Panel;
+        vec![part]
+    }
+
+    /// Places the classic drawer with exact left/right margins and full safe-area height.
+    fn classic_drawer(&self, room: Rect, head: Vec<Node>, body: Vec<Node>) -> Part {
+        let mut flow = Flow::new(self.look);
+        let left_pad = self.px(18.0);
+        let right_pad = self.px(14.0);
+        let v_pad = self.px(16.0);
+        let gap = self.look.gap() * 1.5;
+        let width = (room[2] - left_pad - right_pad).max(1.0);
+        let head_h = flow.stack_height(&head, width);
+        let around = v_pad * 2.0 + head_h + if head_h > 0.0 { gap } else { 0.0 };
+        let mut inner = width;
+        let mut body_h = flow.stack_height(&body, inner);
+        if around + body_h > room[3] + 1.0 {
+            inner = (inner - self.px(10.0)).max(1.0);
+            body_h = flow.stack_height(&body, inner);
+        }
+        let view_h = (room[3] - around).max(0.0);
+        let mut part = Part::new("left", room, Ground::Panel);
+        let left = room[0] + left_pad;
+        let mut y = room[1] + v_pad;
+        if head_h > 0.0 {
+            flow.stack(head, left, y, width);
+            y += head_h + gap;
+        }
+        let view = [left - 4.0, y - 4.0, width + 8.0, view_h + 8.0];
+        let scrolls = body_h > view_h + 1.0;
+        flow.clip = Some(view);
+        flow.stack(
+            body,
+            left,
+            y - if scrolls {
+                (self.scrolled)("body")
+            } else {
+                0.0
+            },
+            inner,
+        );
+        flow.clip = None;
+        part.areas.push(Area {
+            id: "body",
+            view,
+            height: if scrolls { body_h + 8.0 } else { view[3] },
+        });
+        part.items = flow.out;
+        part
     }
 
     /// A bar along the top or the foot of `full`.
@@ -465,7 +542,7 @@ impl Stage<'_> {
         let left = Rows {
             head: vec![self.tabs()],
             body: shown,
-            foot: Vec::new(),
+            ..Rows::default()
         };
         let mut parts = vec![
             top,
@@ -525,7 +602,7 @@ impl Stage<'_> {
         let views = Rows {
             head: vec![self.tabs()],
             body: shown,
-            foot: Vec::new(),
+            ..Rows::default()
         };
         let mut parts = vec![
             top,
@@ -607,6 +684,7 @@ impl Stage<'_> {
             } else {
                 Vec::new()
             },
+            ..Rows::default()
         };
         self.panel("hub", "body", Ground::Page, self.safe, Keep::Top, rows)
     }
@@ -637,6 +715,46 @@ impl Stage<'_> {
     /// What opens the interface.
     fn handle(&self) -> Part {
         let state = self.state;
+        let [x, y, _w, h] = self.safe;
+        if state.active_shell == UiShellId::Classic {
+            let (_, fy, _) = state.activator.effective_position(UiShellId::Classic);
+            // Touch clients (especially iPadOS/iOS WebKit) need a wide 48 px slop zone so the
+            // centered pill sits 22 px inward, clear of the system left-edge swipe gesture zone.
+            let wide = if self.look.touch { 48.0 } else { 8.0 };
+            let high = self.px(60.0).min(h);
+            let top = (y + fy.clamp(0.0, 1.0) * h - high * 0.5).clamp(y, (y + h - high).max(y));
+            let seen = if state.activator.auto_hide
+                && !state.activator.dragging
+                && !state.dashboard_open
+            {
+                state.activator.visibility
+            } else {
+                1.0
+            };
+            let label = state.translator().t(if state.dashboard_open {
+                "topMenu.hideToolbar"
+            } else {
+                "topMenu.showToolbar"
+            });
+            let node = Node::new(
+                "activator",
+                label,
+                What::Handle {
+                    figure: String::new(),
+                    out: 0.0,
+                    seen,
+                },
+            )
+            .with_hint(state.translator().t("sections.shortcuts.openMenu"))
+            .acting(Act::named("activator"));
+            let rect = [x, top, wide, high];
+            let mut flow = Flow::new(self.look);
+            flow.place(node, rect);
+            return Part {
+                items: flow.out,
+                ..Part::new("handle", rect, Ground::Bare)
+            };
+        }
         let (fx, fy, edge) = state.activator.effective_position(state.active_shell);
         let along = !ActivatorState::is_vertical_edge(edge);
         let telling = state.activator.telling_ms > 0 && !state.activator.dragging;
@@ -711,6 +829,29 @@ impl Stage<'_> {
         let state = self.state;
         let held = &state.stats_overlay;
         let [x, y, w, h] = self.safe;
+        if state.active_shell == UiShellId::Classic && held.mode == StatsOverlayMode::CompactStrip {
+            let (items, total_w) = classic::stream_strip(state);
+            let width = self.px(total_w).min((w - self.px(16.0)).max(80.0));
+            let height = self.px(36.0);
+            let left = x + (w - width) * 0.5;
+            let top = y + self.px(8.0);
+            let pad_x = self.px(8.0);
+            let pad_y = self.px(4.0);
+            let mut flow = Flow::new(self.look);
+            flow.place(
+                Node::bar("classic:strip", items),
+                [
+                    left + pad_x,
+                    top + pad_y,
+                    (width - pad_x * 2.0).max(1.0),
+                    (height - pad_y * 2.0).max(1.0),
+                ],
+            );
+            return Some(Part {
+                items: flow.out,
+                ..Part::new("stats_overlay", [left, top, width, height], Ground::Bare)
+            });
+        }
         let (width, rows) = match held.mode {
             StatsOverlayMode::Off => return None,
             StatsOverlayMode::CompactStrip => (
@@ -744,7 +885,7 @@ impl Stage<'_> {
                             .into_iter()
                             .filter(|card| card.id != "card:overlay")
                             .collect(),
-                        foot: Vec::new(),
+                        ..Rows::default()
                     },
                 )
             }
@@ -787,8 +928,19 @@ impl Stage<'_> {
     fn dialog(&self, open: dialogs::Dialog) -> Part {
         let [x, y, w, h] = self.safe;
         let edge = self.px(if self.is_narrow() { 4.0 } else { 16.0 });
-        let width = self.px(open.size[0]).min(w - edge * 2.0);
-        let height = self.px(open.size[1]).min(h - edge * 2.0);
+        let max_w = (w - edge * 2.0).max(1.0);
+        let max_h = (h - edge * 2.0).max(1.0);
+        let target_w = self.px(open.size[0]).min(max_w);
+        let target_h = self.px(open.size[1]).min(max_h);
+        let motion = &self.state.motion;
+        let (width, height) = if motion.gpu_animated && motion.dialog_w.current > 1.0 {
+            (
+                motion.dialog_w.current.max(120.0).min(max_w),
+                motion.dialog_h.current.max(120.0).min(max_h),
+            )
+        } else {
+            (target_w, target_h)
+        };
         let t = self.state.translator();
         let close = Node::button(
             "modal:close",
@@ -805,7 +957,17 @@ impl Stage<'_> {
         } else {
             vec![Node::group("dialog:foot", open.foot)]
         };
-        let room = [x + (w - width) * 0.5, y + (h - height) * 0.5, width, height];
+        let slide_y = if motion.gpu_animated {
+            (1.0 - motion.dialog_open.current.clamp(0.0, 1.0)) * self.px(18.0)
+        } else {
+            0.0
+        };
+        let room = [
+            x + (w - width) * 0.5,
+            y + (h - height) * 0.5 + slide_y,
+            width,
+            height,
+        ];
         self.panel(
             "dialog",
             "dialog",
@@ -816,6 +978,7 @@ impl Stage<'_> {
                 head,
                 body: open.body,
                 foot,
+                fill_height: open.fill_height,
             },
         )
     }
@@ -836,11 +999,16 @@ impl Stage<'_> {
         let below = y + h - (from.rect[1] + from.rect[3]) - self.px(8.0);
         let above = from.rect[1] - y - self.px(8.0);
         let left = from.rect[0].min(x + w - width).max(x);
+        let pop_away = if self.state.motion.gpu_animated {
+            1.0 - self.state.motion.popup_open.current.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let (room, keep) = if wanted <= below || below >= above {
             (
                 [
                     left,
-                    from.rect[1] + from.rect[3] + self.px(4.0),
+                    from.rect[1] + from.rect[3] + self.px(4.0) - pop_away * self.px(8.0),
                     width,
                     wanted.min(below),
                 ],
@@ -849,7 +1017,12 @@ impl Stage<'_> {
         } else {
             let height = wanted.min(above);
             (
-                [left, from.rect[1] - self.px(4.0) - height, width, height],
+                [
+                    left,
+                    from.rect[1] - self.px(4.0) - height + pop_away * self.px(8.0),
+                    width,
+                    height,
+                ],
                 Keep::Bottom,
             )
         };
@@ -866,15 +1039,18 @@ impl Stage<'_> {
         ))
     }
 
-    /// Why the control that was asked about is off, under it, or above it where there is no room.
+    /// Tooltip explaining why a control is off or what it does, placed below or above it.
     fn why(&self, scene: &Scene) -> Option<Part> {
         let asked = self.state.asked_why.as_ref()?;
-        let mut off = scene.open().filter(|item| item.node.disabled);
-        let from = off.find(|item| item.node.id == *asked)?;
+        let from = scene
+            .open()
+            .find(|item| item.node.id == *asked && !item.node.hint.is_empty())?;
         let node = Node::notice(WHY, from.node.hint.clone(), None);
         let [x, y, w, h] = self.safe;
         let mut flow = Flow::new(self.look);
-        let width = self.px(280.0).min(w);
+        let measured =
+            measure_text(Face::Regular, self.look.body(), &from.node.hint).0 + self.px(54.0);
+        let width = measured.clamp(self.px(120.0), self.px(280.0)).min(w);
         let height = flow.height(&node, width);
         let left = (from.rect[0] + (from.rect[2] - width) * 0.5).clamp(x, x + w - width);
         let gap = self.px(4.0);
@@ -888,7 +1064,7 @@ impl Stage<'_> {
         flow.place(node, rect);
         Some(Part {
             items: flow.out,
-            ..Part::new(WHY, rect, Ground::Popup)
+            ..Part::new(WHY, rect, Ground::Bare)
         })
     }
 

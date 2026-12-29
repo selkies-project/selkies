@@ -149,6 +149,20 @@ pub enum What {
         /// The figure beside the title.
         aside: String,
     },
+    /// A collapsible sidebar section frame: child 0 is its [`What::Disclosure`] header button, and
+    /// any remaining children are its expanded body controls.
+    Section {
+        /// Whether the section is currently expanded.
+        open: bool,
+        /// Smooth accordion expansion progress (`0.0` collapsed to `1.0` expanded).
+        open_t: f32,
+    },
+    /// The clickable header row of a [`What::Section`]: `Some(true)` is expanded, `Some(false)` is
+    /// collapsed, and `None` is a link row that opens a dialog directly.
+    Disclosure {
+        /// Expansion state, or `None` for a dialog link row.
+        open: Option<bool>,
+    },
     /// Nodes laid beside each other without a frame of their own.
     Group,
     /// Nodes on one line: those with a width of their own have it, the others share the rest.
@@ -359,6 +373,59 @@ impl Node {
         }
     }
 
+    /// A collapsible sidebar section containing its clickable header and optional expanded body.
+    pub fn section(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        open: bool,
+        open_t: f32,
+        act: Act,
+        body: Vec<Node>,
+    ) -> Self {
+        let id = id.into();
+        let header = Node::new(
+            format!("{id}:head"),
+            title,
+            What::Disclosure { open: Some(open) },
+        )
+        .acting(act);
+        let open_t = open_t.clamp(0.0, 1.0);
+        let show_body = open || open_t > 0.01;
+        let mut children = Vec::with_capacity(if show_body { 1 + body.len() } else { 1 });
+        children.push(header);
+        if show_body {
+            children.extend(body);
+        }
+        Self {
+            children,
+            ..Self::new(id, "", What::Section { open, open_t })
+        }
+    }
+
+    /// A sidebar section row that opens a dialog directly rather than folding inline.
+    pub fn dialog_row(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        hint: impl Into<String>,
+        act: Act,
+    ) -> Self {
+        let id = id.into();
+        let header = Node::new(id.clone(), title, What::Disclosure { open: None })
+            .with_hint(hint)
+            .acting(act);
+        Self {
+            children: vec![header],
+            ..Self::new(
+                format!("section:{id}"),
+                "",
+                What::Section {
+                    open: false,
+                    open_t: 0.0,
+                },
+            )
+        }
+    }
+
     /// A notice of something that happened, `good`, bad, or neither.
     pub fn notice(id: impl Into<String>, name: impl Into<String>, good: Option<bool>) -> Self {
         let goes_on = false;
@@ -497,6 +564,7 @@ impl Node {
             self.what,
             What::Button { .. }
                 | What::Chip { .. }
+                | What::Disclosure { .. }
                 | What::Switch { .. }
                 | What::Slider { .. }
                 | What::Pick { .. }

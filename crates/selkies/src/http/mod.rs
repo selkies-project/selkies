@@ -256,6 +256,7 @@ impl Default for HttpConfig {
                 "tactile".into(),
                 "vector01".into(),
                 "aura".into(),
+                "classic".into(),
             ],
             ui_presets_file: String::new(),
             ui_title: String::new(),

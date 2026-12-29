@@ -32,7 +32,7 @@ use selkies_ui::state::{
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
 
-const LOOKS: [UiShellId; 4] = UiShellId::ALL;
+const LOOKS: [UiShellId; 5] = UiShellId::ALL;
 const LEFT: MouseButton = MouseButton::Left;
 
 /// An open interface in a look on a window.
@@ -48,6 +48,24 @@ fn open_at(look: UiShellId, metrics: DisplayMetrics, view: usize) -> SelkiesUi {
     let mut ui = open(look, metrics);
     ui.state.active_tab = view;
     ui.state.drawer_open = true;
+    if look == UiShellId::Classic {
+        ui.state.open_sections.clear();
+        let sections: &[&str] = match View::ALL.get(view) {
+            Some(View::Video) => &["video"],
+            Some(View::Display) => &["screen"],
+            Some(View::Audio) => &["audio"],
+            Some(View::Input) => {
+                ui.state.classic_palette_open = true;
+                &["gamepads", "shortcuts"]
+            }
+            Some(View::Session) => &["media", "clipboard", "files", "printing", "sharing"],
+            Some(View::Stats) => &["stats"],
+            None => &[],
+        };
+        for &sec in sections {
+            ui.state.open_sections.insert(sec.to_owned());
+        }
+    }
     ui.rebuild();
     ui
 }
@@ -518,6 +536,9 @@ fn the_sound_is_sent_as_it_is_picked() {
             let mut ui = with_sound(look, preset.metrics());
             assert!(ui.inspect().lints().is_empty(), "{look}");
             let before = figure(&ui, bitrate);
+            if look == UiShellId::Classic {
+                let _ = press(&mut ui, "list:audio_codec");
+            }
             let out = press(&mut ui, "set:audio_codec:pcm");
             assert_eq!(set(&out, "audio_codec"), Some(json!("pcm")));
             ui.rebuild();
@@ -529,6 +550,9 @@ fn the_sound_is_sent_as_it_is_picked() {
                     .is_some_and(|item| item.node.disabled)
             );
             assert!(ui.inspect().lints().is_empty(), "{look}");
+            if look == UiShellId::Classic {
+                let _ = press(&mut ui, "list:audio_codec");
+            }
             let out = press(&mut ui, "set:audio_codec:opus");
             assert_eq!(set(&out, "audio_codec"), Some(json!("opus")));
             ui.rebuild();
@@ -1033,6 +1057,7 @@ fn a_viewer_is_offered_nothing_it_may_not_do() {
         "mode:",
         "modal:diagnostics",
         "drawer:toggle",
+        "classic:menu",
     ];
     for look in LOOKS {
         for view in 0..View::ALL.len() {
@@ -1058,9 +1083,12 @@ fn a_viewer_leaves_a_program_of_its_own_and_turns_its_sound() {
         ui.state.snapshot.capabilities.supports_sealskin_hub = true;
         let mut found = BTreeSet::new();
         for (view, tuned) in (0..View::ALL.len()).flat_map(|view| [(view, false), (view, true)]) {
-            // Aura has the pages behind a button of its overview.
+            // Aura has the pages behind a button of its overview, Classic behind collapsible sections.
             ui.state.active_tab = view;
             ui.state.drawer_open = tuned;
+            if look == UiShellId::Classic {
+                ui.state.open_sections.insert("audio".to_owned());
+            }
             ui.rebuild();
             found.extend(ui.scene().items().map(|item| item.node.id.clone()));
         }
@@ -1108,6 +1136,7 @@ fn the_stream_between_the_parts_of_a_look_with_wings_stays_the_sessions() {
         (UiShellId::Aura, HitResult::BackdropDismiss),
         (UiShellId::Vector01, HitResult::PassThrough),
         (UiShellId::Pulse, HitResult::PassThrough),
+        (UiShellId::Classic, HitResult::PassThrough),
     ] {
         let ui = open(look, metrics);
         assert_eq!(ui.hit_test(450.0, 85.0), between, "{look}");
@@ -1914,7 +1943,14 @@ fn the_tracks_picture_stands_at_the_end_of_its_words_and_makes_no_card_taller() 
                     ..MediaPlayerInfo::default()
                 });
                 ui.rebuild();
-                let card = |ui: &SelkiesUi| ui.scene().find("card:media").expect("card").rect;
+                let card = |ui: &SelkiesUi| {
+                    let id = if look == UiShellId::Classic {
+                        "section:media"
+                    } else {
+                        "card:media"
+                    };
+                    ui.scene().find(id).expect("card").rect
+                };
                 let without = card(&ui);
                 let known = ui.inspect().lints().len();
                 for size in [[2, 2], [4, 2], [1, 3]] {
@@ -1928,7 +1964,14 @@ fn the_tracks_picture_stands_at_the_end_of_its_words_and_makes_no_card_taller() 
                     let title = find("media:title").expect("the title");
                     let last = find("media:by").unwrap_or(title);
                     let near = |a: f32, b: f32| (a - b).abs() < 0.1;
-                    assert!(cover[1] < title[1], "{at}: it begins with the card's name");
+                    if look == UiShellId::Classic {
+                        assert!(
+                            near(cover[1], title[1]),
+                            "{at}: it begins with the track's title"
+                        );
+                    } else {
+                        assert!(cover[1] < title[1], "{at}: it begins with the card's name");
+                    }
                     assert!(
                         near(cover[1] + cover[3], last[1] + last[3]),
                         "{at}: it ends with the last of the words"
@@ -2117,4 +2160,257 @@ fn the_programs_own_switches_are_on_the_page_of_the_hosts() {
         session.rebuild();
         assert!(!there(&session), "{look}: a session");
     }
+}
+
+#[test]
+fn classic_sidebar_folds_sections_and_switches_back_to_standard_themes() {
+    assert_eq!(UiShellId::ALL.last(), Some(&UiShellId::Classic));
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    assert!(ui.state.switch_shell(UiShellId::Classic));
+    ui.rebuild();
+
+    // Drawer is 280 px wide on desktop and leaves the stream to its right interactive.
+    let drawer = ui
+        .scene()
+        .parts
+        .iter()
+        .find(|p| p.id == "left")
+        .expect("drawer");
+    assert!((drawer.rect[2] - 280.0).abs() < 1.0);
+    assert_eq!(ui.hit_test(400.0, 200.0), HitResult::PassThrough);
+
+    // Sections start collapsed, expand on header click, and collapse again.
+    assert!(ui.scene().find("set:framerate").is_none());
+    let _ = press(&mut ui, "section:video:head");
+    assert!(ui.scene().find("set:framerate").is_some());
+    assert!(ui.scene().find("list:encoder").is_some());
+    assert!(ui.scene().find("list:rate_control_mode").is_some());
+    // Resting sliders and handle use Pointer cursor in Classic (never Grab or EwResize).
+    let slider = ui.scene().find("set:framerate").expect("slider").rect;
+    let _ = ui.handle_input(&UiInput::PointerMove {
+        x: slider[0] + slider[2] * 0.5,
+        y: slider[1] + slider[3] * 0.5,
+    });
+    assert_eq!(ui.cursor_kind(), selkies_ui::runtime::CursorKind::Pointer);
+    let _ = press(&mut ui, "section:video:head");
+    assert!(ui.scene().find("set:framerate").is_none());
+
+    // Hovering an enabled Classic icon tile shows its tooltip without blocking clicks.
+    let video_tile = ui.scene().find("stream:video").expect("video tile").rect;
+    let _ = ui.handle_input(&UiInput::PointerMove {
+        x: video_tile[0] + video_tile[2] * 0.5,
+        y: video_tile[1] + video_tile[3] * 0.5,
+    });
+    ui.rebuild();
+    let tip = ui.scene().find("why").expect("hover tooltip");
+    assert!(!tip.node.name.is_empty());
+
+    // Screen settings puts Add Screen first and Audio omits the inline codec paragraph.
+    ui.state.settings.set_server_setting(
+        "second_screen",
+        ServerSettingState {
+            value: json!(true),
+            ..Default::default()
+        },
+    );
+    ui.rebuild();
+    let _ = press(&mut ui, "section:screen:head");
+    let add_rect = ui
+        .scene()
+        .find("display2:open_picker")
+        .expect("add screen")
+        .rect;
+    let res_rect = ui
+        .scene()
+        .find("list:resolution")
+        .expect("resolution preset")
+        .rect;
+    assert!(add_rect[1] < res_rect[1], "Add Screen belongs at the top");
+    let _ = press(&mut ui, "section:screen:head");
+
+    let _ = press(&mut ui, "section:audio:head");
+    assert!(ui.scene().find("audio_codec:says").is_none());
+    let _ = press(&mut ui, "section:audio:head");
+
+    // Stats section includes the top-right Copy button and toggles the pass-through strip.
+    let _ = press(&mut ui, "section:stats:head");
+    assert!(ui.scene().find("stats:copy").is_some());
+    let _ = press(&mut ui, "classic:stats_strip");
+    ui.rebuild();
+    let strip = ui
+        .scene()
+        .parts
+        .iter()
+        .find(|p| p.id == "stats_overlay")
+        .expect("stream strip");
+    assert_eq!(
+        ui.hit_test(strip.rect[0] + strip.rect[2] * 0.5, strip.rect[1] + 10.0),
+        HitResult::PassThrough
+    );
+    let _ = press(&mut ui, "classic:stats_strip");
+    let _ = press(&mut ui, "section:stats:head");
+
+    // Apps row opens the Apps dialog with horizontal category tabs (not a dropdown).
+    ui.state.apps.entries = vec![
+        selkies_ui::state::AppEntry {
+            name: "firefox".to_owned(),
+            full_name: "Firefox".to_owned(),
+            category: "WebBrowser".to_owned(),
+            description: "Web browser".to_owned(),
+            installed: true,
+            ..Default::default()
+        },
+        selkies_ui::state::AppEntry {
+            name: "vlc".to_owned(),
+            full_name: "VLC".to_owned(),
+            category: "AudioVideo".to_owned(),
+            description: "Media player".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let _ = press(&mut ui, "apps:open");
+    assert_eq!(ui.state.modal, ModalKind::Apps);
+    assert!(ui.scene().find("list:apps").is_none());
+    assert!(ui.scene().find("apps:cat:WebBrowser").is_some());
+    assert!(ui.scene().find("apps:cat:AudioVideo").is_some());
+    assert!(ui.scene().find("apps:cat:__all").is_some());
+    let _ = press(&mut ui, "modal:close");
+    assert_eq!(ui.state.modal, ModalKind::None);
+
+    // Header menu opens with translucency, theme toggle, and the standard-theme switcher.
+    let _ = press(&mut ui, "classic:menu");
+    assert!(ui.scene().find("classic:exit").is_some());
+    assert!(ui.scene().find("classic:translucency").is_some());
+    assert!(ui.scene().find("theme:toggle").is_some());
+
+    // Clicking the layout switch button returns to the previous standard theme (Tactile).
+    let out = press(&mut ui, "classic:exit");
+    assert_eq!(ui.state.active_shell, UiShellId::Tactile);
+    assert_eq!(out, vec![UiCommand::SwitchShell(UiShellId::Tactile)]);
+}
+
+#[test]
+fn classic_ipad_touch_handle_escapes_edge_zone_and_files_dialog_keeps_height() {
+    // iPadOS WebKit touch viewport: pill must have a 48x60 slop area shifted inward past the
+    // left-edge gesture zone and report Grab on touch probe so drag gestures work.
+    let ipad = DisplayMetrics {
+        width: 1024,
+        height: 768,
+        scale: 2.0,
+        insets: [0.0; 4],
+        touch: true,
+        dark_mode: true,
+    };
+    let mut ui = open(UiShellId::Classic, ipad);
+    let _ = press(&mut ui, "close_dashboard");
+    let _ = ui.tick(16, false);
+    ui.rebuild();
+    let handle = ui.scene().find("activator").expect("touch handle").rect;
+    assert!(handle[2] >= 48.0, "touch handle slop width: {handle:?}");
+    assert!(handle[3] >= 60.0, "touch handle slop height: {handle:?}");
+    let center_x = handle[0] + handle[2] * 0.5;
+    assert!(
+        center_x >= 20.0,
+        "pill center must shift inward: {center_x}"
+    );
+    let mid_y = handle[1] + handle[3] * 0.5;
+    let _ = ui.handle_input(&UiInput::PointerMove { x: 32.0, y: mid_y });
+    assert_eq!(ui.cursor_kind(), selkies_ui::runtime::CursorKind::Grab);
+    // Hovering an enabled control on touch never spawns a hover tooltip.
+    ui.rebuild();
+    assert!(ui.scene().find("why").is_none());
+    let _ = ui.handle_input(&UiInput::TouchTap { x: 32.0, y: mid_y });
+    assert!(
+        ui.state.dashboard_open,
+        "inward tap must open Classic drawer"
+    );
+    assert!(ui.inspect().lints().is_empty());
+
+    // Empty Files dialog must preserve a full spacious file-list window height rather than
+    // collapsing down around the empty-folder notice, and stay usable on narrow desktop widths.
+    let mut desktop = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    desktop.state.modal = ModalKind::Files;
+    desktop.state.files.loading = false;
+    desktop.state.files.entries.clear();
+    desktop.rebuild();
+    let dialog = desktop
+        .scene()
+        .parts
+        .iter()
+        .find(|p| p.id == "dialog")
+        .expect("files dialog");
+    assert!(
+        dialog.rect[3] >= 500.0,
+        "empty files dialog should keep spacious window height, got {}",
+        dialog.rect[3]
+    );
+    assert!(desktop.inspect().lints().is_empty());
+
+    let narrow_desktop = DisplayMetrics {
+        width: 480,
+        height: 700,
+        scale: 1.0,
+        insets: [0.0; 4],
+        touch: false,
+        dark_mode: true,
+    };
+    let _ = desktop.handle_input(&UiInput::Resize(narrow_desktop));
+    desktop.rebuild();
+    let search_w = desktop
+        .scene()
+        .find("files:find")
+        .expect("files search")
+        .rect[2];
+    assert!(
+        search_w >= 80.0,
+        "files search must not collapse on narrow desktop: {search_w}"
+    );
+}
+
+#[test]
+fn classic_gpu_springs_settle_to_zero_poll_idle_and_respect_roles_and_rtl() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    // GPU mode animates accordion expansion and settles back to zero-poll idle.
+    let _ = ui.tick(16, true);
+    let _ = press(&mut ui, "section:video:head");
+    assert!(ui.tick(16, true), "GPU section expand should animate");
+    for _ in 0..80 {
+        let _ = ui.tick(16, true);
+    }
+    assert_eq!(ui.next_wake_ms(), None, "settled GPU UI must not poll");
+
+    // Reduced motion snaps immediately with zero wake timer and zero follow-up frames.
+    ui.set_reduced_motion(true);
+    let _ = press(&mut ui, "section:video:head");
+    let _ = ui.tick(16, true);
+    let _ = ui.draw_gpu();
+    assert!(!ui.tick(16, true));
+    assert_eq!(ui.next_wake_ms(), None);
+
+    // Closing a dialog snaps dialog_open cleanly without wasting idle GPU frames.
+    ui.set_reduced_motion(false);
+    let _ = press(&mut ui, "apps:open");
+    let _ = ui.tick(16, true);
+    let _ = press(&mut ui, "modal:close");
+    let _ = ui.tick(16, true);
+    assert_eq!(ui.next_wake_ms(), None);
+
+    // Viewer role hides display switcher page tools and controller sections.
+    ui.state.snapshot.role = SessionRole::Viewer;
+    ui.state.page_tools.push(selkies_ui::state::PageTool {
+        id: "disp:1".to_owned(),
+        card: "displays".to_owned(),
+        name: "Display 1".to_owned(),
+        on: Some(true),
+        own: false,
+    });
+    ui.rebuild();
+    assert!(ui.scene().find("classic:displays").is_none());
+    assert!(ui.scene().find("section:stats:head").is_none());
+
+    // RTL Arabic Classic sidebar passes layout lints cleanly.
+    ui.state.snapshot.role = SessionRole::Controller;
+    ui.state.locale = Locale::Ar;
+    ui.rebuild();
+    assert!(ui.inspect().lints().is_empty());
 }

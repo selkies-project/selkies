@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The Selkies interface: one description of its panels, drawn in four looks, for the page in a
+//! The Selkies interface: one description of its panels, drawn in five looks, for the page in a
 //! browser and for the native program alike.
 //!
 //! The host hands in what happened and what the session said, and gets back commands

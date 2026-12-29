@@ -102,6 +102,8 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
     let plain = |role, value: &str| (role, value.to_owned(), None, None);
     match &node.what {
         What::Card { aside } => plain(Role::Group, aside),
+        What::Section { .. } => plain(Role::Group, ""),
+        What::Disclosure { open } => (Role::Button, String::new(), *open, None),
         What::Group | What::Bar => plain(Role::Group, ""),
         What::Button { sub } => plain(Role::Button, sub),
         What::Chip { on, sub } => (Role::Toggle, sub.clone(), Some(*on), None),

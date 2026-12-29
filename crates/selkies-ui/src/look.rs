@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! The four looks, as data: colors, corners, type, spacing, and how the few parts that differ are
+//! The five looks, as data: colors, corners, type, spacing, and how the few parts that differ are
 //! drawn. Where the parts of the interface go is [`crate::arrange`]'s.
 
 use crate::contract::UiShellId;
@@ -183,12 +183,25 @@ impl Look {
                 ribbon: true,
                 ..base
             },
+            UiShellId::Classic => Self {
+                gradient: pair([0xec4899, 0xf472b6], [0xa82a69, 0x8f2359]),
+                figure: palette.accent,
+                corners: [0.0, 12.0, 8.0],
+                faces: [Face::Regular, Face::Bold],
+                picked: Picked::Tinted,
+                track: Track::Line,
+                cards: Cards::Framed,
+                ..base
+            },
         }
     }
 
     /// Whether the open interface has the whole window, so that a press beside it closes it; where
     /// it has not, the stream between its parts stays the session's.
     pub fn takes_window(&self, metrics: &DisplayMetrics) -> bool {
+        if self.shell == UiShellId::Classic {
+            return false;
+        }
         matches!(self.shell, UiShellId::Tactile | UiShellId::Aura)
             || metrics.safe_rect()[2] < self.px(1_000.0)
     }

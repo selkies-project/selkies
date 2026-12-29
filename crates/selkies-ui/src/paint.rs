@@ -48,9 +48,13 @@ fn own_color(name: &str) -> Color {
 /// The role a node is reported with.
 const fn role(what: &What) -> ElementRole {
     match what {
-        What::Card { .. } | What::Group | What::Bar | What::Status { .. } => ElementRole::Card,
+        What::Card { .. }
+        | What::Section { .. }
+        | What::Group
+        | What::Bar
+        | What::Status { .. } => ElementRole::Card,
         What::Handle { .. } => ElementRole::Beacon,
-        What::Button { .. } => ElementRole::Button,
+        What::Button { .. } | What::Disclosure { .. } => ElementRole::Button,
         What::Chip { .. } | What::Pick { .. } => ElementRole::Chip,
         What::Switch { .. } => ElementRole::Toggle,
         What::Slider { .. } => ElementRole::Slider,
@@ -216,7 +220,37 @@ impl Painter<'_> {
     fn ground(&mut self, part: &Part) {
         let look = self.look;
         let p = &look.palette;
-        let corner = look.corners[0].min(part.rect[3] * 0.5);
+        let base_corner =
+            if look.corners[0] == 0.0 && matches!(part.ground, Ground::Dialog | Ground::Popup) {
+                look.corners[1]
+            } else {
+                look.corners[0]
+            };
+        let corner = base_corner.min(part.rect[3] * 0.5);
+        if part.id == crate::arrange::WHY {
+            let corner = look.px(6.0);
+            self.canvas.shadow(
+                part.rect,
+                corner,
+                12.0,
+                4.0,
+                Color::rgba(0, 0, 0, if look.dark { 150 } else { 48 }),
+            );
+            self.canvas
+                .rounded_rect(part.rect, corner, p.surface_1.with_alpha(252));
+            self.canvas.outline(part.rect, corner, 1.0, p.border_strong);
+            return;
+        }
+        if look.shell == crate::contract::UiShellId::Classic && part.id == "stats_overlay" {
+            let alpha = match crate::look::grade_of(self.state.translucency) {
+                crate::theme::Translucency::Airy => 115,
+                crate::theme::Translucency::Balanced => 132,
+                _ => 150,
+            };
+            self.canvas
+                .rounded_rect(part.rect, look.px(6.0), Color::rgba(0, 0, 0, alpha));
+            return;
+        }
         match part.ground {
             Ground::Bare => return,
             Ground::Page => {
@@ -229,6 +263,24 @@ impl Painter<'_> {
                     .fill_rect(all, Color::rgba(0, 0, 0, if look.dark { 150 } else { 96 }));
             }
             _ => {}
+        }
+        if look.shell == crate::contract::UiShellId::Classic && part.id == "left" {
+            self.canvas.shadow(
+                part.rect,
+                0.0,
+                24.0,
+                6.0,
+                Color::rgba(0, 0, 0, if look.dark { 140 } else { 32 }),
+            );
+            self.canvas.fill_rect(part.rect, p.surface_1);
+            let edge_x = if self.is_rtl() {
+                part.rect[0]
+            } else {
+                part.rect[0] + part.rect[2] - 1.0
+            };
+            self.canvas
+                .hairline_v(edge_x, part.rect[1], part.rect[3], p.border_subtle);
+            return;
         }
         let solid = matches!(part.ground, Ground::Dialog | Ground::Popup);
         let surface = if solid {
@@ -289,6 +341,113 @@ impl Painter<'_> {
         let (node, rect) = (&item.node, item.rect);
         let corner = look.corners[2];
         let warm = self.warmth(node);
+        if look.shell == crate::contract::UiShellId::Classic {
+            if node.id == "classic:menu" {
+                let open = self.state.open_list == "classic:menu";
+                let show = if open { 1.0 } else { warm };
+                let under = self.under();
+                let ground = if show > 0.01 {
+                    let g = p.surface_2.lerp(p.surface_3, show).blend_over(under);
+                    self.fill(rect, corner, g);
+                    self.edge(rect, corner, 1.0, p.border_subtle);
+                    g
+                } else {
+                    under
+                };
+                self.ring(node, rect, corner);
+                let ink = if open {
+                    look.legible(p.accent, ground)
+                } else {
+                    p.text_primary
+                };
+                return if node.disabled {
+                    ink.lerp(ground, 0.5)
+                } else {
+                    ink
+                };
+            }
+            if node.id == "stats:copy" {
+                let ground = p.bg_canvas.lerp(p.surface_3, warm * 0.6);
+                let edge = if warm > 0.01 {
+                    p.border_subtle.lerp(p.accent, warm)
+                } else {
+                    p.border_subtle
+                };
+                self.fill(rect, look.px(6.0), ground);
+                self.edge(rect, look.px(6.0), 1.0, edge);
+                self.ring(node, rect, look.px(6.0));
+                return if warm > 0.2 {
+                    look.legible(p.accent, ground)
+                } else {
+                    p.text_secondary
+                };
+            }
+            let is_stream_tile = node.id.starts_with("stream:") || node.id == "tool:stream:midi";
+            if is_stream_tile {
+                let base = p.surface_2.blend_over(self.under());
+                let ground = if on > 0.5 {
+                    base.lerp(p.accent, 0.22 + warm * 0.08)
+                } else {
+                    base.lerp(p.surface_3, warm)
+                };
+                let edge = if on > 0.5 {
+                    p.accent
+                } else {
+                    p.border_strong.lerp(p.accent, warm)
+                };
+                self.fill(rect, corner, ground);
+                self.edge(rect, corner, if on > 0.5 { 1.5 } else { 1.0 }, edge);
+                self.ring(node, rect, corner);
+                let wanted = if on > 0.5 {
+                    p.accent
+                } else if warm > 0.2 {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                let ink = look.legible(wanted, ground);
+                return if node.disabled {
+                    ink.lerp(ground, 0.5)
+                } else {
+                    ink
+                };
+            }
+            let primary = node.tone == Tone::Primary;
+            let (ground, edge, ink) = if primary {
+                let hover_fill = if look.dark {
+                    Color::hex(0xf9a8d4)
+                } else {
+                    Color::hex(0x8f2359)
+                };
+                let g = p.accent.lerp(hover_fill, warm);
+                (g, g, look.ink_on(g))
+            } else if node.tone == Tone::Danger {
+                let g = p.bg_canvas.lerp(p.danger, 0.20 + warm * 0.12);
+                (g, p.danger, look.legible(p.danger, g))
+            } else if on > 0.5 {
+                let base = p.surface_2.blend_over(self.under());
+                let g = base.lerp(p.accent, 0.22 + warm * 0.08);
+                (g, p.accent, look.legible(p.accent, g))
+            } else {
+                let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
+                let g = inset.lerp(p.surface_3, warm * 0.65);
+                let e = p.border_strong.lerp(p.accent, warm);
+                (g, e, look.legible(p.text_primary, g))
+            };
+            self.fill(rect, corner, ground);
+            self.edge(
+                rect,
+                corner,
+                if on > 0.5 && !primary { 1.5 } else { 1.0 },
+                edge,
+            );
+            self.ring(node, rect, corner);
+            return if node.disabled {
+                ink.lerp(ground, 0.5)
+            } else {
+                ink
+            };
+        }
         let primary = node.tone == Tone::Primary;
         let filled = primary || (on > 0.5 && look.picked == Picked::Filled);
         let mut ground = p.surface_2.lerp(p.surface_3, warm).blend_over(self.under());
@@ -393,6 +552,46 @@ impl Painter<'_> {
             }
             What::Handle { figure, out, seen } => self.handle(item, figure, *out, *seen),
             What::Card { aside } => self.card(item, aside),
+            What::Section { .. } => {
+                self.fill(rect, look.corners[1], p.surface_2);
+                self.edge(rect, look.corners[1], 1.0, p.border_subtle);
+            }
+            What::Disclosure { open } => {
+                let warm = self.warmth(node);
+                if warm > 0.01 {
+                    let hover_bg = p.surface_2.lerp(p.surface_3, warm);
+                    self.fill(rect, look.corners[1], hover_bg);
+                }
+                self.ring(node, rect, look.corners[1]);
+                let pad = look.px(14.0);
+                let mark_w = look.px(18.0);
+                let words = self.cut(rect, pad, rect[2] - pad * 2.0 - mark_w - look.px(6.0));
+                let title = node.name.to_uppercase();
+                let ink = if *open == Some(true) {
+                    look.legible(p.accent, p.surface_2.blend_over(self.under()))
+                } else {
+                    p.text_primary
+                };
+                self.write(
+                    words,
+                    look.px(12.5),
+                    Face::Bold,
+                    ink,
+                    TextAlign::Left,
+                    &title,
+                );
+                let mark_rect = self.cut(rect, rect[2] - pad - mark_w, mark_w);
+                let mark_color = if warm > 0.2 {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                };
+                match open {
+                    Some(true) => draw_chevron(self.canvas, mark_rect, true, mark_color),
+                    Some(false) => draw_chevron(self.canvas, mark_rect, false, mark_color),
+                    None => draw_arrow_up_right(self.canvas, mark_rect, mark_color),
+                }
+            }
             What::Choice => {
                 if !node.name.is_empty() {
                     let line = [rect[0], rect[1], rect[2], look.px(16.0)];
@@ -414,6 +613,34 @@ impl Painter<'_> {
             What::Tab { on } => self.tab(item, *on),
             What::Switch { on } => {
                 let slid = self.slid(node, *on);
+                if look.shell == crate::contract::UiShellId::Classic {
+                    let warm = self.warmth(node);
+                    let (w, h) = (look.px(40.0), look.px(22.0));
+                    let at = self.cut(rect, rect[2] - w, w);
+                    let track = [at[0], rect[1] + (rect[3] - h) * 0.5, w, h];
+                    let off_bg = if look.dark { p.bg_canvas } else { Color::WHITE };
+                    let track_bg = off_bg.lerp(p.accent, slid);
+                    let track_edge = p.border_strong.lerp(p.accent, slid.max(warm));
+                    self.canvas.rounded_rect(track, h * 0.5, track_bg);
+                    self.canvas.outline(track, h * 0.5, 1.0, track_edge);
+                    let thumb_d = look.px(16.0);
+                    let travel = (w - thumb_d - look.px(6.0)).max(0.0);
+                    let shown = if self.is_rtl() { 1.0 - slid } else { slid };
+                    let cx = track[0] + look.px(3.0) + thumb_d * 0.5 + travel * shown;
+                    let cy = track[1] + h * 0.5;
+                    let thumb_color = p.text_muted.lerp(Color::WHITE, slid);
+                    self.canvas.circle([cx, cy], thumb_d * 0.5, thumb_color);
+                    self.ring(node, rect, look.corners[2]);
+                    let ink = if node.disabled {
+                        p.text_muted
+                    } else {
+                        p.text_primary
+                    };
+                    let room = self.cut(rect, 0.0, rect[2] - w - look.px(10.0));
+                    let words = lines(look.faces[0], body, &node.name, room[2], 2);
+                    self.paragraph(room, body, look.faces[0], ink, &words);
+                    return;
+                }
                 self.row(item, p.accent, *on);
                 let (w, h) = (look.px(38.0), look.px(20.0));
                 let at = self.cut(rect, rect[2] - w - look.px(12.0), w);
@@ -464,6 +691,56 @@ impl Painter<'_> {
             }
             What::Slider { at, value, .. } => self.slider(item, *at, value),
             What::Select { value } => {
+                if look.shell == crate::contract::UiShellId::Classic {
+                    let warm = self.warmth(node);
+                    let has_label = !node.name.is_empty();
+                    let box_rect = if has_label {
+                        let label_rect = [rect[0], rect[1], rect[2], look.px(18.0)];
+                        self.write(
+                            label_rect,
+                            body,
+                            Face::Bold,
+                            if node.disabled {
+                                p.text_muted
+                            } else {
+                                p.text_primary
+                            },
+                            TextAlign::Left,
+                            &node.name,
+                        );
+                        [
+                            rect[0],
+                            rect[1] + look.px(22.0),
+                            rect[2],
+                            (rect[3] - look.px(22.0)).max(1.0),
+                        ]
+                    } else {
+                        rect
+                    };
+                    let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
+                    let ground = inset.lerp(p.surface_3, warm * 0.4);
+                    let edge = p.border_strong.lerp(p.accent, warm);
+                    self.fill(box_rect, look.corners[2], ground);
+                    self.edge(box_rect, look.corners[2], 1.0, edge);
+                    self.ring(node, box_rect, look.corners[2]);
+                    let ink = if node.disabled {
+                        p.text_muted
+                    } else {
+                        p.text_primary
+                    };
+                    let mut left = look.px(10.0);
+                    if !node.icon.is_empty() {
+                        let icon_rect = self.cut(box_rect, left, look.px(16.0));
+                        self.canvas
+                            .icon(icon_rect, look.px(15.0), node.icon, p.text_secondary);
+                        left += look.px(22.0);
+                    }
+                    let val_rect = self.cut(box_rect, left, box_rect[2] - left - look.px(28.0));
+                    self.write(val_rect, body, Face::Regular, ink, TextAlign::Left, value);
+                    let chev_rect = self.cut(box_rect, box_rect[2] - look.px(24.0), look.px(14.0));
+                    draw_chevron(self.canvas, chev_rect, false, p.text_muted);
+                    return;
+                }
                 let _ = self.shape(item, 0.0);
                 let ink = if node.disabled {
                     p.text_muted
@@ -509,6 +786,75 @@ impl Painter<'_> {
                 self.picture(rect, &Picture::Texture(*texture, *size), "");
             }
             What::Figure { value, bad } => {
+                if node.id.starts_with("cstrip:") {
+                    let top = [rect[0], rect[1], rect[2], look.px(16.0)];
+                    let foot = [rect[0], rect[1] + look.px(15.0), rect[2], look.px(13.0)];
+                    let val_ink = if *bad {
+                        Color::hex(0xf5b942)
+                    } else {
+                        Color::WHITE
+                    };
+                    self.write(
+                        top,
+                        look.px(12.5),
+                        Face::MonoBold,
+                        val_ink,
+                        TextAlign::Center,
+                        value,
+                    );
+                    self.write(
+                        foot,
+                        look.px(9.5),
+                        Face::Regular,
+                        Color::rgba(255, 255, 255, 195),
+                        TextAlign::Center,
+                        &node.name,
+                    );
+                    return;
+                }
+                if look.shell == crate::contract::UiShellId::Classic {
+                    let ground = if look.dark { p.bg_canvas } else { Color::WHITE };
+                    let edge = if *bad { p.warning } else { p.border_subtle };
+                    self.fill(rect, look.px(6.0), ground);
+                    self.edge(rect, look.px(6.0), 1.0, edge);
+                    let inner = self.cut(rect, look.px(7.0), rect[2] - look.px(14.0));
+                    let top = [inner[0], rect[1] + look.px(5.0), inner[2], look.px(18.0)];
+                    let foot = [inner[0], rect[1] + look.px(24.0), inner[2], look.px(15.0)];
+                    let mut val_rect = top;
+                    if *bad {
+                        let mark = self.cut(top, 0.0, look.px(12.0));
+                        draw_status_mark(
+                            self.canvas,
+                            [mark[0] + mark[2] * 0.5, mark[1] + mark[3] * 0.5],
+                            look.px(5.0),
+                            Some(false),
+                            &p,
+                        );
+                        val_rect = self.cut(top, look.px(14.0), (top[2] - look.px(14.0)).max(1.0));
+                    }
+                    let ink = if *bad {
+                        look.legible(p.warning, ground)
+                    } else {
+                        p.text_primary
+                    };
+                    self.write(
+                        val_rect,
+                        look.px(13.0),
+                        Face::MonoBold,
+                        ink,
+                        TextAlign::Left,
+                        value,
+                    );
+                    self.write(
+                        foot,
+                        look.px(11.0),
+                        Face::Regular,
+                        p.text_muted,
+                        TextAlign::Left,
+                        &node.name,
+                    );
+                    return;
+                }
                 self.fill(rect, look.corners[2], p.surface_2);
                 self.edge(rect, look.corners[2], 1.0, p.border_subtle);
                 let inner = self.cut(rect, look.px(9.0), rect[2] - look.px(18.0));
@@ -526,6 +872,146 @@ impl Painter<'_> {
                 self.write(foot, body, Face::MonoBold, ink, TextAlign::Left, value);
             }
             What::Line { value, good } => {
+                if node.id == "classic:strip_marks" {
+                    let count = value.chars().count().max(1);
+                    let step = look.px(15.0);
+                    let total = count as f32 * step;
+                    let mut cx = rect[0] + (rect[2] - total) * 0.5 + step * 0.5;
+                    let cy = rect[1] + rect[3] * 0.5;
+                    for ch in value.chars() {
+                        let st = match ch {
+                            'g' => Some(true),
+                            'w' => Some(false),
+                            _ => None,
+                        };
+                        draw_status_mark(self.canvas, [cx, cy], look.px(5.0), st, &p);
+                        cx += step;
+                    }
+                    return;
+                }
+                if look.shell == crate::contract::UiShellId::Classic
+                    && node.id.starts_with("line:sections.shortcuts.")
+                {
+                    let tokens: Vec<&str> = value.split(" + ").collect();
+                    let mut kbd_size = look.px(11.0);
+                    let mut pad_x = look.px(6.0);
+                    let measure_row = |sz: f32, px: f32| {
+                        let plus = font::measure_text(Face::Regular, sz, "+").0 + px;
+                        let ws: Vec<f32> = tokens
+                            .iter()
+                            .map(|tok| font::measure_text(Face::Mono, sz, tok).0 + px * 2.0)
+                            .collect();
+                        let sum: f32 =
+                            ws.iter().sum::<f32>() + plus * tokens.len().saturating_sub(1) as f32;
+                        (plus, ws, sum)
+                    };
+                    let (mut plus_w, mut widths, mut total_w) = measure_row(kbd_size, pad_x);
+                    if total_w > rect[2] && rect[2] > 1.0 {
+                        let ratio = (rect[2] / total_w).clamp(0.75, 1.0);
+                        kbd_size = (kbd_size * ratio).max(look.px(9.0));
+                        pad_x = (pad_x * ratio).max(look.px(3.0));
+                        (plus_w, widths, total_w) = measure_row(kbd_size, pad_x);
+                    }
+                    let kbd_h = look.px(20.0);
+                    let mut x = rect[0] + ((rect[2] - total_w) * 0.5).max(0.0);
+                    let top_y = rect[1] + look.px(4.0);
+                    let kbd_bg = if look.dark { p.bg_canvas } else { Color::WHITE };
+                    let right_edge = rect[0] + rect[2];
+                    for (idx, (tok, w)) in tokens.iter().zip(widths).enumerate() {
+                        if idx > 0 {
+                            self.write(
+                                [x, top_y, plus_w.min((right_edge - x).max(0.0)), kbd_h],
+                                kbd_size,
+                                Face::Regular,
+                                p.text_muted,
+                                TextAlign::Center,
+                                "+",
+                            );
+                            x += plus_w;
+                        }
+                        let avail = (right_edge - x).max(1.0);
+                        let pill = [x, top_y, w.min(avail), kbd_h];
+                        self.canvas.rounded_rect(pill, look.px(4.0), kbd_bg);
+                        self.canvas
+                            .outline(pill, look.px(4.0), 1.0, p.border_subtle);
+                        self.write(
+                            pill,
+                            kbd_size,
+                            Face::Mono,
+                            p.text_primary,
+                            TextAlign::Center,
+                            tok,
+                        );
+                        x += w;
+                    }
+                    let label_rect = [rect[0], rect[1] + look.px(28.0), rect[2], look.px(20.0)];
+                    self.write(
+                        label_rect,
+                        look.px(13.0),
+                        Face::Regular,
+                        p.text_primary,
+                        TextAlign::Center,
+                        &node.name,
+                    );
+                    return;
+                }
+                if look.shell == crate::contract::UiShellId::Classic
+                    && node.id.starts_with("line:sections.stats.")
+                {
+                    let mark_w = look.px(16.0);
+                    let line_h = look.px(18.0);
+                    let mark_rect = self.cut(rect, 0.0, mark_w);
+                    draw_status_mark(
+                        self.canvas,
+                        [mark_rect[0] + mark_w * 0.45, rect[1] + line_h * 0.5],
+                        look.px(5.0),
+                        *good,
+                        &p,
+                    );
+                    let body_rect =
+                        self.cut(rect, mark_w + look.px(4.0), rect[2] - mark_w - look.px(4.0));
+                    let label_up = node.name.to_uppercase();
+                    let label_w = font::measure_text(Face::Regular, look.px(10.5), &label_up).0
+                        + look.px(5.0);
+                    let l_rect = self.cut(
+                        [body_rect[0], rect[1], body_rect[2], line_h],
+                        0.0,
+                        label_w.min(body_rect[2] * 0.55),
+                    );
+                    self.write(
+                        l_rect,
+                        look.px(10.5),
+                        Face::Regular,
+                        p.text_muted,
+                        TextAlign::Left,
+                        &label_up,
+                    );
+                    let v_rect = self.cut(
+                        [body_rect[0], rect[1], body_rect[2], line_h],
+                        l_rect[2],
+                        (body_rect[2] - l_rect[2]).max(1.0),
+                    );
+                    self.write(
+                        v_rect,
+                        look.px(12.5),
+                        Face::Bold,
+                        p.text_primary,
+                        TextAlign::Left,
+                        value,
+                    );
+                    if !node.hint.is_empty() {
+                        let d_rect = [body_rect[0], rect[1] + line_h, body_rect[2], look.px(15.0)];
+                        self.write(
+                            d_rect,
+                            look.px(11.0),
+                            Face::Regular,
+                            p.text_muted,
+                            TextAlign::Left,
+                            &node.hint,
+                        );
+                    }
+                    return;
+                }
                 let folded = Flow::is_folded(look, node, rect[2]);
                 let whole = rect;
                 let half = [rect[0], rect[1], rect[2], rect[3] * 0.5];
@@ -571,6 +1057,45 @@ impl Painter<'_> {
                 }
             }
             What::Meter { at, value } => {
+                if look.shell == crate::contract::UiShellId::Classic {
+                    let label_w = look.px(44.0);
+                    let val_w = look.px(38.0);
+                    let gap = look.px(6.0);
+                    let left = self.cut(rect, 0.0, label_w);
+                    let right = self.cut(rect, rect[2] - val_w, val_w);
+                    let mid = self.cut(
+                        rect,
+                        label_w + gap,
+                        (rect[2] - label_w - val_w - gap * 2.0).max(12.0),
+                    );
+                    self.write(
+                        left,
+                        look.px(11.0),
+                        Face::Regular,
+                        p.text_muted,
+                        TextAlign::Left,
+                        &node.name.to_uppercase(),
+                    );
+                    let bar_h = look.px(6.0);
+                    let track = [mid[0], rect[1] + (rect[3] - bar_h) * 0.5, mid[2], bar_h];
+                    let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
+                    self.canvas.rounded_rect(track, bar_h * 0.5, inset);
+                    self.canvas
+                        .outline(track, bar_h * 0.5, 1.0, p.border_subtle);
+                    let filled = self.cut(track, 0.0, track[2] * at.clamp(0.0, 1.0));
+                    if filled[2] > 1.0 {
+                        self.canvas.rounded_rect(filled, bar_h * 0.5, p.accent);
+                    }
+                    self.write(
+                        right,
+                        look.px(11.5),
+                        Face::Mono,
+                        p.text_muted,
+                        TextAlign::Right,
+                        value,
+                    );
+                    return;
+                }
                 let top = [rect[0], rect[1], rect[2], look.px(20.0)];
                 self.write(
                     top,
@@ -592,6 +1117,65 @@ impl Painter<'_> {
                 self.bar(bar, *at);
             }
             What::Graph { series, value } => {
+                if look.shell == crate::contract::UiShellId::Classic {
+                    let top = [rect[0], rect[1], rect[2], look.px(18.0)];
+                    self.write(
+                        top,
+                        look.px(11.0),
+                        Face::Regular,
+                        p.text_muted,
+                        TextAlign::Left,
+                        &node.name.to_uppercase(),
+                    );
+                    self.write(
+                        top,
+                        look.px(13.0),
+                        Face::MonoBold,
+                        p.text_primary,
+                        TextAlign::Right,
+                        value,
+                    );
+                    let plot = [
+                        rect[0],
+                        rect[1] + look.px(21.0),
+                        rect[2],
+                        (rect[3] - look.px(21.0)).max(12.0),
+                    ];
+                    let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
+                    self.canvas.rounded_rect(plot, look.px(6.0), inset);
+                    self.canvas.hairline_h(
+                        plot[0],
+                        plot[1] + plot[3] * 0.5,
+                        plot[2],
+                        p.border_subtle,
+                    );
+                    let most = series.iter().copied().fold(1.0, f32::max) * 1.15;
+                    self.canvas.area_sparkline(
+                        plot,
+                        series,
+                        most,
+                        p.accent,
+                        p.accent.with_alpha(38),
+                    );
+                    let max_text = format!("{:.0}", most.ceil());
+                    let max_w = (font::measure_text(Face::Mono, look.px(10.0), &max_text).0
+                        + look.px(6.0))
+                    .min((plot[2] - look.px(4.0)).max(1.0));
+                    let max_x =
+                        (plot[0] + plot[2] - max_w - look.px(3.0)).max(plot[0] + look.px(2.0));
+                    let max_rect = [max_x, plot[1] + look.px(2.0), max_w, look.px(13.0)];
+                    self.canvas
+                        .rounded_rect(max_rect, look.px(3.0), inset.with_alpha(220));
+                    self.write(
+                        max_rect,
+                        look.px(10.0),
+                        Face::Mono,
+                        p.text_muted,
+                        TextAlign::Center,
+                        &max_text,
+                    );
+                    return;
+                }
                 self.fill(rect, look.corners[2], p.surface_2);
                 self.edge(rect, look.corners[2], 1.0, p.border_subtle);
                 let inner = self.cut(rect, look.px(9.0), rect[2] - look.px(18.0));
@@ -666,6 +1250,38 @@ impl Painter<'_> {
             }
             What::Pad(pad) => ui_kit::live_gamepad_visualizer(self.canvas, rect, pad, &p),
             What::Brand { sub, good } => {
+                if look.shell == crate::contract::UiShellId::Classic && sub.is_empty() {
+                    let show_logo = self.state.show_logo();
+                    let side = rect[3].min(look.px(30.0));
+                    let left = if show_logo {
+                        let mark = self.cut(rect, 0.0, side);
+                        let mark = [mark[0], rect[1] + (rect[3] - side) * 0.5, side, side];
+                        let [from, to] = if look.dark {
+                            [Color::hex(0xf4a6cf), Color::hex(0xc3b1f7)]
+                        } else {
+                            [Color::hex(0xb93a82), Color::hex(0x7b52b0)]
+                        };
+                        ui_kit::draw_selkies_mark(self.canvas, mark, from, to, look.ink_on(from));
+                        side + look.px(8.0)
+                    } else {
+                        0.0
+                    };
+                    let words = self.cut(rect, left, rect[2] - left);
+                    let ink = if look.dark {
+                        Color::hex(0xf4a6cf)
+                    } else {
+                        Color::hex(0xa82a69)
+                    };
+                    self.write(
+                        words,
+                        look.px(18.0),
+                        Face::Bold,
+                        look.legible(ink, self.under()),
+                        TextAlign::Left,
+                        &node.name,
+                    );
+                    return;
+                }
                 let side = rect[3].min(look.px(34.0));
                 let mark = self.cut(rect, 0.0, side);
                 let mark = [mark[0], rect[1] + (rect[3] - side) * 0.5, side, side];
@@ -739,7 +1355,8 @@ impl Painter<'_> {
                     _ => rect[2] - look.px(48.0),
                 };
                 let room = self.cut(rect, look.px(BESIDE_BAR), wide);
-                let words = lines(Face::Regular, body, &node.name, room[2], 4);
+                let max_lines = if node.id == crate::arrange::WHY { 6 } else { 4 };
+                let words = lines(Face::Regular, body, &node.name, room[2], max_lines);
                 let high = words.len() as f32 * body * 1.4;
                 self.paragraph(
                     [room[0], rect[1] + look.px(10.0), room[2], high],
@@ -780,6 +1397,42 @@ impl Painter<'_> {
             return;
         }
         let fade = |color: Color| color.with_alpha((f32::from(color.a) * seen) as u8);
+        if look.shell == crate::contract::UiShellId::Classic {
+            let rect = item.rect;
+            let warm = self
+                .warmth(&item.node)
+                .max(self.state.motion.activator_hover.current.clamp(0.0, 1.0));
+            let bar_w = look.px(4.0 + warm * 2.5).min(rect[2]);
+            let bar_h = (rect[3] - look.px(16.0 - warm * 6.0)).max(look.px(24.0));
+            let bar = [
+                rect[0] + (rect[2] - bar_w) * 0.5,
+                rect[1] + (rect[3] - bar_h) * 0.5,
+                bar_w,
+                bar_h,
+            ];
+            let alpha = ((0.72 + warm * 0.28) * seen * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let base = if self.state.recording.active {
+                p.danger
+            } else {
+                let bright = if look.dark {
+                    Color::hex(0xf9a8d4)
+                } else {
+                    Color::hex(0x8f2359)
+                };
+                p.accent.lerp(bright, warm)
+            };
+            if warm > 0.05 {
+                let glow_alpha = (warm * seen * 110.0).round().clamp(0.0, 255.0) as u8;
+                self.canvas
+                    .focus_glow(bar, bar_w * 0.5, look.px(5.0), base.with_alpha(glow_alpha));
+            }
+            self.canvas
+                .rounded_rect(bar, bar_w * 0.5, base.with_alpha(alpha));
+            self.ring(&item.node, rect, look.px(4.0));
+            return;
+        }
         let mut rect = item.rect;
         if look.touch && out < 0.25 {
             // A finger's target is larger than what is drawn of it.
@@ -929,8 +1582,74 @@ impl Painter<'_> {
     /// A button, a chip, or a pick, `on` from 0 to 1.
     fn button(&mut self, item: &Placed, on: f32, sub: &str) {
         let look = self.look;
-        let ink = self.shape(item, on);
         let (node, rect) = (&item.node, item.rect);
+        if look.shell == crate::contract::UiShellId::Classic && node.id == "theme:toggle" {
+            let p = look.palette;
+            let warm = self.warmth(node);
+            let w = look.px(40.0).min(rect[2]);
+            let h = look.px(22.0).min(rect[3]);
+            let track = [
+                rect[0] + (rect[2] - w) * 0.5,
+                rect[1] + (rect[3] - h) * 0.5,
+                w,
+                h,
+            ];
+            let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
+            let edge = p.border_strong.lerp(p.accent, warm);
+            self.canvas.rounded_rect(track, h * 0.5, inset);
+            self.canvas.outline(track, h * 0.5, 1.0, edge);
+            let thumb_d = (h - look.px(6.0)).max(2.0);
+            let travel = (w - thumb_d - look.px(6.0)).max(0.0);
+            let shown = if self.is_rtl() { 1.0 - on } else { on };
+            let cx = track[0] + look.px(3.0) + thumb_d * 0.5 + travel * shown;
+            let cy = track[1] + h * 0.5;
+            self.canvas.circle(
+                [cx, cy],
+                thumb_d * 0.5,
+                if look.dark {
+                    Color::hex(0x283244)
+                } else {
+                    Color::hex(0xfff3d1)
+                },
+            );
+            let glyph_rect = [cx - thumb_d * 0.5, cy - thumb_d * 0.5, thumb_d, thumb_d];
+            let icon_color = if look.dark {
+                Color::hex(0xf1c40f)
+            } else {
+                Color::hex(0xd97706)
+            };
+            self.canvas
+                .icon(glyph_rect, look.px(12.0), node.icon, icon_color);
+            self.ring(node, track, h * 0.5);
+            return;
+        }
+        if look.shell == crate::contract::UiShellId::Classic && node.id.starts_with("tool:about:") {
+            let p = look.palette;
+            let warm = self.warmth(node);
+            let link_color = if look.dark {
+                Color::hex(0xc4b5fd)
+            } else {
+                Color::hex(0x6d28d9)
+            };
+            let ink = look.legible(if warm > 0.1 { p.accent } else { link_color }, self.under());
+            self.write(
+                rect,
+                look.px(12.0),
+                Face::Bold,
+                ink,
+                TextAlign::Center,
+                &node.name,
+            );
+            let tw = font::measure_text(Face::Bold, look.px(12.0), &node.name)
+                .0
+                .min(rect[2]);
+            let ux = rect[0] + (rect[2] - tw) * 0.5;
+            let uy = rect[1] + rect[3] * 0.5 + look.px(7.0);
+            self.canvas.hairline_h(ux, uy, tw, ink.with_alpha(180));
+            self.ring(node, rect, look.px(4.0));
+            return;
+        }
+        let ink = self.shape(item, on);
         let name = look.case(&node.name);
         let face = if on > 0.5 || node.tone == Tone::Primary {
             Face::Bold
@@ -972,7 +1691,43 @@ impl Painter<'_> {
         }
         if node.icon.is_empty() {
             let inner = self.cut(rect, pad * 0.6, rect[2] - pad * 1.2);
+            if look.shell == crate::contract::UiShellId::Classic
+                && matches!(node.id.as_str(), "size:apply" | "size:reset")
+                && font::measure_text(face, size, &name).0 > inner[2]
+            {
+                let small_size = look.px(11.5);
+                let wrapped = lines(face, small_size, &name, inner[2], 2);
+                let line_h = small_size * 1.25;
+                let mut top = rect[1] + ((rect[3] - line_h * wrapped.len() as f32) * 0.5).max(0.0);
+                for text in &wrapped {
+                    self.write(
+                        [inner[0], top, inner[2], line_h],
+                        small_size,
+                        face,
+                        ink,
+                        TextAlign::Center,
+                        text,
+                    );
+                    top += line_h;
+                }
+                return;
+            }
             self.write(inner, size, face, ink, TextAlign::Center, &name);
+            return;
+        }
+        let icon_only = look.shell == crate::contract::UiShellId::Classic
+            && (node.id.starts_with("stream:")
+                || node.id == "tool:stream:midi"
+                || matches!(
+                    node.id.as_str(),
+                    "classic:menu"
+                        | "classic:exit"
+                        | "classic:translucency"
+                        | "theme:toggle"
+                        | "stats:copy"
+                ));
+        if icon_only {
+            self.canvas.icon(rect, look.px(18.0), node.icon, ink);
             return;
         }
         let wide = font::measure_text(face, size, &name).0;
@@ -1100,6 +1855,64 @@ impl Painter<'_> {
         let look = self.look;
         let p = look.palette;
         let (node, rect) = (&item.node, item.rect);
+        if look.shell == crate::contract::UiShellId::Classic {
+            let warm = self.warmth(node);
+            self.ring(node, rect, look.corners[2]);
+            let line = [rect[0], rect[1] + look.px(2.0), rect[2], look.px(18.0)];
+            let figure = font::measure_text(Face::MonoBold, look.body(), value).0;
+            let left = self.cut(line, 0.0, (line[2] - figure - look.gap()).max(1.0));
+            self.write(
+                left,
+                look.body(),
+                Face::Bold,
+                if node.disabled {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                TextAlign::Left,
+                &node.name,
+            );
+            self.write(
+                line,
+                look.body(),
+                Face::MonoBold,
+                if node.disabled {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                },
+                TextAlign::Right,
+                value,
+            );
+            let track = track_of(look, rect);
+            let shown = if self.is_rtl() { 1.0 - at } else { at };
+            let high = look.px(6.0);
+            let y = track[1] + track[3] * 0.5;
+            let groove = [track[0], y - high * 0.5, track[2], high];
+            self.canvas
+                .rounded_rect(groove, high * 0.5, p.border_strong);
+            let filled = self.cut(groove, 0.0, groove[2] * at.clamp(0.0, 1.0));
+            if filled[2] > 1.0 {
+                self.canvas.rounded_rect(filled, high * 0.5, p.accent);
+            }
+            let x = track[0] + track[2] * shown;
+            let r = look.px(if look.touch { 10.0 } else { 7.5 });
+            if warm > 0.05 && !node.disabled {
+                let halo_a = (warm * 65.0).round().clamp(0.0, 255.0) as u8;
+                self.canvas
+                    .circle([x, y], r + look.px(4.0), p.accent.with_alpha(halo_a));
+            }
+            let thumb_color = if node.disabled {
+                p.text_muted
+            } else {
+                p.accent
+            };
+            self.canvas.circle([x, y], r, thumb_color);
+            self.canvas
+                .outline([x - r, y - r, r * 2.0, r * 2.0], r, 2.0, p.surface_2);
+            return;
+        }
         let framed = look.track == Track::Line;
         if framed {
             self.row(item, p.accent, true);
@@ -1537,6 +2350,16 @@ pub fn whole_parts(line: &str, size: f32, width: f32) -> &str {
 
 /// The track of a slider that is `rect`: where a pointer's place is read against.
 pub fn track_of(look: &Look, rect: Rect) -> Rect {
+    if look.shell == crate::contract::UiShellId::Classic {
+        let inset = look.px(8.0);
+        let high = look.px(18.0);
+        return [
+            rect[0] + inset,
+            rect[1] + rect[3] - high - look.px(2.0),
+            (rect[2] - inset * 2.0).max(1.0),
+            high,
+        ];
+    }
     let framed = look.track == Track::Line;
     let inset = look.px(if framed { 18.0 } else { 0.0 });
     let high = look.px(16.0);
@@ -1546,6 +2369,68 @@ pub fn track_of(look: &Look, rect: Rect) -> Rect {
         rect[2] - inset * 2.0,
         high,
     ]
+}
+
+/// Draws a geometric chevron pointing up (`up = true`) or down (`up = false`) centered in `rect`.
+fn draw_chevron(canvas: &mut Canvas, rect: Rect, up: bool, color: Color) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let dx = (rect[2].min(rect[3]) * 0.24).clamp(3.0, 5.5);
+    let dy = dx * 0.62;
+    let (y_edge, y_tip) = if up {
+        (cy + dy * 0.6, cy - dy * 0.6)
+    } else {
+        (cy - dy * 0.6, cy + dy * 0.6)
+    };
+    canvas.stroke_segment([cx - dx, y_edge], [cx, y_tip], 1.75, color);
+    canvas.stroke_segment([cx, y_tip], [cx + dx, y_edge], 1.75, color);
+}
+
+/// Draws a diagonal up-right arrow (`↗`) centered in `rect` for Classic dialog link rows.
+fn draw_arrow_up_right(canvas: &mut Canvas, rect: Rect, color: Color) {
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    let r = (rect[2].min(rect[3]) * 0.26).clamp(3.5, 5.5);
+    let bl = [cx - r, cy + r];
+    let tr = [cx + r, cy - r];
+    canvas.stroke_segment(bl, tr, 1.75, color);
+    canvas.stroke_segment([tr[0] - r * 1.15, tr[1]], tr, 1.75, color);
+    canvas.stroke_segment(tr, [tr[0], tr[1] + r * 1.15], 1.75, color);
+}
+
+/// Draws a compact geometric pipeline status icon: green checkmark, amber warning triangle, or
+/// muted dot.
+fn draw_status_mark(
+    canvas: &mut Canvas,
+    center: [f32; 2],
+    radius: f32,
+    good: Option<bool>,
+    palette: &crate::theme::ShellPalette,
+) {
+    let [cx, cy] = center;
+    match good {
+        Some(true) => {
+            let color = palette.success;
+            let p1 = [cx - radius * 0.85, cy + radius * 0.05];
+            let p2 = [cx - radius * 0.15, cy + radius * 0.72];
+            let p3 = [cx + radius * 0.95, cy - radius * 0.68];
+            canvas.stroke_segment(p1, p2, 1.8, color);
+            canvas.stroke_segment(p2, p3, 1.8, color);
+        }
+        Some(false) => {
+            let color = palette.warning;
+            let top = [cx, cy - radius * 0.85];
+            let bl = [cx - radius * 0.9, cy + radius * 0.75];
+            let br = [cx + radius * 0.9, cy + radius * 0.75];
+            canvas.stroke_segment(top, bl, 1.5, color);
+            canvas.stroke_segment(bl, br, 1.5, color);
+            canvas.stroke_segment(br, top, 1.5, color);
+            canvas.circle([cx, cy + radius * 0.25], 1.2, color);
+        }
+        None => {
+            canvas.circle([cx, cy], radius * 0.48, palette.text_muted);
+        }
+    }
 }
 
 /// The box of a field without the name over it.

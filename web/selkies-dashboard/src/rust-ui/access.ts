@@ -37,7 +37,7 @@ const ELEMENTS: Readonly<Record<string, readonly [keyof HTMLElementTagNameMap, s
 };
 
 /** The roles whose state is not `aria-checked`, by the attribute it is. */
-const STATES: Readonly<Record<string, string>> = { toggle: 'aria-pressed', tab: 'aria-current' };
+const STATES: Readonly<Record<string, string>> = { button: 'aria-expanded', toggle: 'aria-pressed', tab: 'aria-current' };
 
 /** What a slider's track is divided in. */
 const STEPS = 100;

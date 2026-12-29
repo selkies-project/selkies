@@ -22,12 +22,56 @@ pub struct Dialog {
     pub title: String,
     /// The widest and tallest it gets.
     pub size: [f32; 2],
+    /// Whether the dialog keeps its full window height instead of shrinking around an empty body.
+    pub fill_height: bool,
     /// The rows that stay above what scrolls.
     pub head: Vec<Node>,
     /// What scrolls.
     pub body: Vec<Node>,
     /// The buttons that stay below it.
     pub foot: Vec<Node>,
+}
+
+/// The target size of the currently open dialog, if any, without allocating its node tree.
+pub fn dialog_size(state: &UiState) -> Option<[f32; 2]> {
+    if state.certificate.is_some() {
+        return Some([480.0, 560.0]);
+    }
+    if state.link.is_some() {
+        return Some([480.0, 480.0]);
+    }
+    if state.home_ask.is_some() {
+        return Some([480.0, 380.0]);
+    }
+    if state.screen_placement.open {
+        return Some([380.0, 260.0]);
+    }
+    if let Some(asked) = state.file_prompts.first() {
+        return Some(if asked.in_session {
+            [640.0, 560.0]
+        } else {
+            [520.0, 280.0]
+        });
+    }
+    match state.modal {
+        ModalKind::None => None,
+        ModalKind::Files => Some([820.0, 620.0]),
+        ModalKind::Apps => {
+            if state.apps.selected_app.is_some() {
+                Some(
+                    if state.active_shell == crate::contract::UiShellId::Classic {
+                        [580.0, 580.0]
+                    } else {
+                        [640.0, 640.0]
+                    },
+                )
+            } else {
+                Some([920.0, 720.0])
+            }
+        }
+        ModalKind::CommandPalette => Some([560.0, 620.0]),
+        ModalKind::Diagnostics => Some([640.0, 640.0]),
+    }
 }
 
 /// The dialog that is open, if one is.
@@ -91,6 +135,7 @@ fn find(make: &Make<'_>) -> Dialog {
     Dialog {
         title: make.words("client.search"),
         size: [560.0, 620.0],
+        fill_height: false,
         head: vec![field],
         body,
         foot: Vec::new(),
@@ -119,6 +164,7 @@ fn sides(make: &Make<'_>) -> Dialog {
     Dialog {
         title: make.words("sections.screen.addScreenTitle"),
         size: [380.0, 260.0],
+        fill_height: false,
         head: Vec::new(),
         body,
         foot: Vec::new(),
@@ -197,6 +243,7 @@ fn certificate(make: &Make<'_>, asked: &CertificateAsk) -> Dialog {
     Dialog {
         title: make.words(title),
         size: [480.0, 560.0],
+        fill_height: false,
         head: Vec::new(),
         body,
         foot: vec![
@@ -244,6 +291,7 @@ fn link(make: &Make<'_>, asked: &LinkAsk) -> Dialog {
     Dialog {
         title: make.words("link.title"),
         size: [480.0, 480.0],
+        fill_height: false,
         head: Vec::new(),
         body,
         foot: vec![
@@ -298,6 +346,7 @@ fn home(make: &Make<'_>, asked: &HomeAsk) -> Dialog {
     Dialog {
         title: make.words(title),
         size: [480.0, 380.0],
+        fill_height: false,
         head: Vec::new(),
         body: vec![
             Node::text("home_ask:name", clean(name), Prose::Heading),
@@ -343,6 +392,7 @@ fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
     Dialog {
         title: make.words(title),
         size: [520.0, 280.0],
+        fill_height: false,
         head: Vec::new(),
         body: vec![Node::text("prompt:says", says, Prose::Body)],
         foot: [
@@ -455,6 +505,7 @@ fn session_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
     Dialog {
         title: make.words(title),
         size: [640.0, 560.0],
+        fill_height: true,
         head,
         body,
         foot: vec![
@@ -491,6 +542,33 @@ fn none_listed(make: &Make<'_>, empty: &str) -> Node {
 /// The way to the folder that is listed, each part of which leads there.
 fn crumbs(make: &Make<'_>) -> Node {
     let cwd = &make.s.files.cwd;
+    let classic = make.s.active_shell == crate::contract::UiShellId::Classic;
+    if classic && !make.s.device.touch {
+        let mut path = vec![
+            Node::button(
+                "files:up",
+                make.words("files.goBack"),
+                Act::named("files:up"),
+            )
+            .with_icon(back(make))
+            .with_hint(make.t.t("files.goBack"))
+            .disabled_if(cwd.trim_matches('/').is_empty())
+            .wide(Width::Own(38.0)),
+            Node::button(
+                "files:cd:",
+                make.words("files.rootLabel"),
+                Act::named("files:cd:"),
+            )
+            .wide(Width::Words),
+        ];
+        let parts: Vec<&str> = cwd.split('/').filter(|part| !part.is_empty()).collect();
+        for (at, part) in parts.iter().enumerate().skip(parts.len().saturating_sub(3)) {
+            let to = format!("files:cd:{}", parts[..=at].join("/"));
+            path.push(Node::button(to.clone(), clean(part), Act::Named(to)).wide(Width::Words));
+        }
+        path.push(Node::group("files:crumb_pad", Vec::new()));
+        return Node::bar("files:path", path);
+    }
     let mut path = vec![
         Node::button(
             "files:up",
@@ -545,6 +623,7 @@ fn diagnostics(make: &Make<'_>) -> Dialog {
     Dialog {
         title: make.words("sections.stats.diagnosticsTitle"),
         size: [640.0, 640.0],
+        fill_height: false,
         head: Vec::new(),
         body,
         foot: vec![
@@ -598,37 +677,72 @@ fn files(make: &Make<'_>) -> Dialog {
         Node::button(id, make.words(name), Act::named(id)).with_icon(mark)
     };
 
-    let mut tools = vec![
-        Node::field(
-            "files:find",
-            make.words("client.search"),
-            s.text("files:find"),
-            Act::None,
-        )
-        .saying_while_empty(make.t.t("client.search"))
-        .sharing(120.0),
-    ];
-    if r.file_upload {
-        tools.push(
-            named("files:upload", "files.upload", icon::UPLOAD)
-                .with_tone(Tone::Primary)
-                .sharing(120.0),
+    let classic = s.active_shell == crate::contract::UiShellId::Classic;
+    let tools_row = if classic && !s.device.touch {
+        let mut bar = vec![
+            Node::field("files:find", "", s.text("files:find"), Act::None)
+                .saying_while_empty(make.t.t("client.search"))
+                .wide(Width::Full),
+        ];
+        if r.file_upload {
+            bar.push(
+                named("files:upload", "files.upload", icon::UPLOAD)
+                    .with_tone(Tone::Primary)
+                    .with_hint(make.t.t("files.upload"))
+                    .wide(Width::Words),
+            );
+            bar.push(
+                named("files:mkdir_open", "files.newFolder", icon::FOLDER)
+                    .with_hint(make.t.t("files.newFolder"))
+                    .wide(Width::Words),
+            );
+        }
+        bar.push(
+            Node::chip(
+                "files:toggle_hidden",
+                make.words("files.showHidden"),
+                held.show_hidden,
+                Act::named("files:toggle_hidden"),
+            )
+            .with_icon(icon::EYE)
+            .with_hint(make.t.t("files.showHidden"))
+            .wide(Width::Words),
         );
-    }
-    if r.file_upload {
-        tools.push(named("files:mkdir_open", "files.newFolder", icon::FOLDER).sharing(120.0));
-    }
-    tools.push(
-        Node::chip(
-            "files:toggle_hidden",
-            make.words("files.showHidden"),
-            held.show_hidden,
-            Act::named("files:toggle_hidden"),
-        )
-        .with_icon(icon::EYE)
-        .sharing(120.0),
-    );
-    let mut head = vec![crumbs(make), Node::group("files:tools", tools)];
+        Node::bar("files:tools", bar)
+    } else {
+        let mut tools = vec![
+            Node::field(
+                "files:find",
+                make.words("client.search"),
+                s.text("files:find"),
+                Act::None,
+            )
+            .saying_while_empty(make.t.t("client.search"))
+            .sharing(120.0),
+        ];
+        if r.file_upload {
+            tools.push(
+                named("files:upload", "files.upload", icon::UPLOAD)
+                    .with_tone(Tone::Primary)
+                    .sharing(120.0),
+            );
+        }
+        if r.file_upload {
+            tools.push(named("files:mkdir_open", "files.newFolder", icon::FOLDER).sharing(120.0));
+        }
+        tools.push(
+            Node::chip(
+                "files:toggle_hidden",
+                make.words("files.showHidden"),
+                held.show_hidden,
+                Act::named("files:toggle_hidden"),
+            )
+            .with_icon(icon::EYE)
+            .sharing(120.0),
+        );
+        Node::group("files:tools", tools)
+    };
+    let mut head = vec![crumbs(make), tools_row];
     if s.files_refused {
         let again = Act::Run(UiCommand::AllowFilePrompts);
         let mut says = Node::notice("files:refused", make.words("fileDialog.refused"), None);
@@ -679,7 +793,8 @@ fn files(make: &Make<'_>) -> Dialog {
     };
     Dialog {
         title: make.words("sections.files.title"),
-        size: [820.0, 680.0],
+        size: [820.0, 620.0],
+        fill_height: true,
         head,
         body,
         foot: vec![
@@ -816,6 +931,36 @@ fn job_words(make: &Make<'_>, job: &AppJobInfo) -> String {
     }
 }
 
+/// Formats a camel-cased catalog category name with spaces (e.g. `AudioVideo` -> `Audio Video`).
+fn category_label(category: &str) -> String {
+    let mut out = String::with_capacity(category.len() + 4);
+    let mut prev_lower = false;
+    for ch in category.chars() {
+        if prev_lower && ch.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_lowercase();
+    }
+    clean(&out)
+}
+
+/// The icon glyph for a catalog category tab.
+fn category_icon(category: &str) -> &'static str {
+    match category {
+        "WebBrowser" => icon::MONITOR,
+        "Network" => icon::WIFI,
+        "Game" => icon::GAMEPAD,
+        "AudioVideo" => icon::PLAY,
+        "Office" => icon::FILE,
+        "Development" => icon::TERMINAL,
+        "Utility" => icon::WRENCH,
+        "AI" | "Creative" => icon::SPARKLE,
+        "System" => icon::CPU,
+        _ => icon::GRID,
+    }
+}
+
 /// The apps that can be put into the session.
 fn apps(make: &Make<'_>) -> Dialog {
     let s = make.s;
@@ -836,46 +981,107 @@ fn apps(make: &Make<'_>) -> Dialog {
     categories.sort_unstable();
     categories.dedup();
     let every = make.words("client.all");
-    let mut picks = vec![make.pick(
-        "apps:cat:__all".to_owned(),
-        every.clone(),
-        held.category_filter.is_empty(),
-    )];
-    picks.extend(categories.iter().map(|c| {
-        make.pick(
-            format!("apps:cat:{c}"),
-            clean(c),
-            held.category_filter == *c,
+    let head = if s.active_shell == crate::contract::UiShellId::Classic {
+        let search = Node::field(
+            "apps:find",
+            if s.device.touch {
+                make.words("client.search")
+            } else {
+                String::new()
+            },
+            s.text("apps:find"),
+            Act::None,
         )
-    }));
-    let now = if held.category_filter.is_empty() {
-        every
+        .saying_while_empty(make.t.t("client.search"));
+        let installed = Node::chip(
+            "apps:installed_only",
+            make.words("client.installed"),
+            held.installed_only,
+            Act::named("apps:installed_only"),
+        )
+        .with_icon(icon::CHECK_CIRCLE);
+        let top = if s.device.touch {
+            Node::group(
+                "apps:tools",
+                vec![search.sharing(150.0), installed.sharing(130.0)],
+            )
+        } else {
+            Node::bar(
+                "apps:tools",
+                vec![search.wide(Width::Full), installed.wide(Width::Words)],
+            )
+        };
+        let mut head = vec![top];
+        let searching = !s.text("apps:find").trim().is_empty();
+        if !searching && !held.installed_only && !categories.is_empty() {
+            let mut tabs: Vec<Node> = categories
+                .iter()
+                .map(|c| {
+                    Node::chip(
+                        format!("apps:cat:{c}"),
+                        category_label(c),
+                        held.category_filter == *c,
+                        Act::Named(format!("apps:cat:{c}")),
+                    )
+                    .with_icon(category_icon(c))
+                    .sharing(84.0)
+                })
+                .collect();
+            tabs.push(
+                Node::chip(
+                    "apps:cat:__all",
+                    every,
+                    held.category_filter.is_empty(),
+                    Act::named("apps:cat:__all"),
+                )
+                .with_icon(icon::GRID)
+                .sharing(84.0),
+            );
+            head.push(Node::group("apps:categories", tabs));
+        }
+        head
     } else {
-        clean(&held.category_filter)
-    };
-    let head = vec![Node::group(
-        "apps:tools",
-        vec![
-            Node::field(
-                "apps:find",
-                make.words("client.search"),
-                s.text("apps:find"),
-                Act::None,
+        let mut picks = vec![make.pick(
+            "apps:cat:__all".to_owned(),
+            every.clone(),
+            held.category_filter.is_empty(),
+        )];
+        picks.extend(categories.iter().map(|c| {
+            make.pick(
+                format!("apps:cat:{c}"),
+                clean(c),
+                held.category_filter == *c,
             )
-            .saying_while_empty(make.t.t("client.search"))
-            .sharing(150.0),
-            make.list("list:apps", make.words("client.category"), now, picks)
+        }));
+        let now = if held.category_filter.is_empty() {
+            every
+        } else {
+            clean(&held.category_filter)
+        };
+        vec![Node::group(
+            "apps:tools",
+            vec![
+                Node::field(
+                    "apps:find",
+                    make.words("client.search"),
+                    s.text("apps:find"),
+                    Act::None,
+                )
+                .saying_while_empty(make.t.t("client.search"))
                 .sharing(150.0),
-            Node::chip(
-                "apps:installed_only",
-                make.words("client.installed"),
-                held.installed_only,
-                Act::named("apps:installed_only"),
-            )
-            .with_icon(icon::CHECK_CIRCLE)
-            .sharing(150.0),
-        ],
-    )];
+                make.list("list:apps", make.words("client.category"), now, picks)
+                    .sharing(150.0),
+                Node::chip(
+                    "apps:installed_only",
+                    make.words("client.installed"),
+                    held.installed_only,
+                    Act::named("apps:installed_only"),
+                )
+                .with_icon(icon::CHECK_CIRCLE)
+                .sharing(150.0),
+            ],
+        )]
+    };
 
     let mut body = Vec::new();
     if !held.command_enabled {
@@ -943,6 +1149,7 @@ fn apps(make: &Make<'_>) -> Dialog {
     Dialog {
         title: make.words("sections.apps.title"),
         size: [920.0, 720.0],
+        fill_height: false,
         head,
         body,
         foot: Vec::new(),
@@ -1020,7 +1227,12 @@ fn one_app(make: &Make<'_>, app: &AppEntry) -> Dialog {
     }
     Dialog {
         title: make.words("sections.apps.title"),
-        size: [640.0, 640.0],
+        size: if make.s.active_shell == crate::contract::UiShellId::Classic {
+            [580.0, 580.0]
+        } else {
+            [640.0, 640.0]
+        },
+        fill_height: false,
         head: vec![Node::group(
             "apps:head",
             vec![

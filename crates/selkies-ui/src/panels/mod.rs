@@ -10,6 +10,7 @@
 //! beside them, [`dialogs`] what opens over them, and [`hub`] what there is before a session. A panel lists only what does something here and now ([`crate::rules`]), and a card
 //! with nothing in it is left out.
 
+pub mod classic;
 pub mod dialogs;
 pub mod hub;
 pub mod quick;
@@ -155,7 +156,7 @@ impl<'a> Make<'a> {
     }
 
     /// The string `key` names, without the colon a form's label ends in.
-    fn words(&self, key: &str) -> String {
+    pub(super) fn words(&self, key: &str) -> String {
         self.t.tl(key)
     }
 
@@ -166,6 +167,12 @@ impl<'a> Make<'a> {
 
     /// The page's own tools that belong to a card, the ones with a short name by themselves.
     fn tools(&self, card: &str, title: &str) -> Option<Node> {
+        let rows = self.tool_rows(card);
+        self.card(card, title, rows)
+    }
+
+    /// The rows of the page's own tools for `card`, without a surrounding card.
+    pub(super) fn tool_rows(&self, card: &str) -> Vec<Node> {
         let tool = |tool: &PageTool, least| {
             let id = format!("tool:{}", tool.id);
             let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
@@ -201,11 +208,11 @@ impl<'a> Make<'a> {
         if card == "keys" && !rows.is_empty() {
             rows.extend(self.new_chord());
         }
-        self.card(card, title, rows)
+        rows
     }
 
     /// Where a chord of the user's own is written.
-    fn new_chord(&self) -> Vec<Node> {
+    pub(super) fn new_chord(&self) -> Vec<Node> {
         let written = self.s.text("chord:new");
         let asks = self.t.t("keyPalette.addPlaceholder");
         let add = Act::named("chord:add");
@@ -222,7 +229,7 @@ impl<'a> Make<'a> {
     }
 
     /// The switch of a setting, where it shows.
-    fn switch(&self, key: &'static str, name: &str, hint: &str) -> Option<Node> {
+    pub(super) fn switch(&self, key: &'static str, name: &str, hint: &str) -> Option<Node> {
         if !self.s.shown(key) {
             return None;
         }
@@ -242,7 +249,7 @@ impl<'a> Make<'a> {
     }
 
     /// The slider of a setting, where it shows.
-    fn slider(&self, key: &'static str, name: &str) -> Option<Node> {
+    pub(super) fn slider(&self, key: &'static str, name: &str) -> Option<Node> {
         if !self.s.shown(key) {
             return None;
         }
@@ -289,7 +296,7 @@ impl<'a> Make<'a> {
     }
 
     /// A setting picked from a few, all in sight.
-    fn choice(
+    pub(super) fn choice(
         &self,
         key: &'static str,
         name: &str,
@@ -304,7 +311,7 @@ impl<'a> Make<'a> {
     }
 
     /// A setting picked from a list that opens.
-    fn select(
+    pub(super) fn select(
         &self,
         key: &'static str,
         name: &str,
@@ -333,7 +340,7 @@ impl<'a> Make<'a> {
     }
 
     /// One of many, whose list opens on a press.
-    fn list(
+    pub(super) fn list(
         &self,
         id: &str,
         name: impl Into<String>,
@@ -360,7 +367,7 @@ impl<'a> Make<'a> {
     }
 
     /// One pick of a choice that is not a setting's, by the shared dispatcher's name for it.
-    fn pick(&self, id: String, name: impl Into<String>, on: bool) -> Node {
+    pub(super) fn pick(&self, id: String, name: impl Into<String>, on: bool) -> Node {
         let act = Act::named(id.clone());
         Node::new(
             id,
@@ -375,7 +382,12 @@ impl<'a> Make<'a> {
     }
 
     /// A choice of `picks`, or nothing where there is nothing to choose.
-    fn choose(&self, id: &str, name: impl Into<String>, picks: Vec<Node>) -> Option<Node> {
+    pub(super) fn choose(
+        &self,
+        id: &str,
+        name: impl Into<String>,
+        picks: Vec<Node>,
+    ) -> Option<Node> {
         (picks.len() > 1).then(|| Node {
             children: picks,
             ..Node::new(format!("choice:{id}"), name, What::Choice)

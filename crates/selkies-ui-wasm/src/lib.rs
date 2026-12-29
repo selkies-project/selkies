@@ -8,7 +8,7 @@
 //!
 //! This crate exports a compact, zero-`wasm-bindgen` C-ABI surface over linear memory so
 //! `web/selkies-web-core` can mount any allowed pure-Rust UI shell (`tactile`, `aura`,
-//! `vector01`, or `pulse`) above a WebGL 2 or 2D software canvas. Control-plane updates from
+//! `vector01`, `pulse`, or `classic`) above a WebGL 2 or 2D software canvas. Control-plane updates from
 //! `selkies-web-core` cross into Rust as JSON [`CoreEvent`] payloads, normalized input arrives as
 //! [`selkies_ui::input::UiInput`] JSON, outbound [`UiCommand`]s are drained as a JSON array via
 //! [`selkies_ui_take_commands`], and GPU display lists are exposed directly as a flat `i32`
@@ -54,7 +54,7 @@ const DEFAULT_TOAST_TTL_MS: u32 = 3500;
 /// Configuration payload parsed by [`selkies_ui_init`] when mounting the WebAssembly UI engine.
 #[derive(Clone, Debug, Deserialize)]
 pub struct InitConfig {
-    /// Requested default shell identifier (`"tactile"`, `"aura"`, `"vector01"`, or `"pulse"`).
+    /// Requested default shell identifier (`"tactile"`, `"aura"`, `"vector01"`, `"pulse"`, or `"classic"`).
     pub shell: String,
     /// Ordered allow-list of shell identifiers permitted for live switching in this session.
     #[serde(default)]

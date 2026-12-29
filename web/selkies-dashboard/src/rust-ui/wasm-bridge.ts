@@ -53,10 +53,10 @@ export const CURSOR_TEXT = 6;
 export type CursorKind = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
 /** Built-in pure-Rust UI shell identifiers. */
-export type RustShellId = 'pulse' | 'tactile' | 'vector01' | 'aura';
+export type RustShellId = 'pulse' | 'tactile' | 'vector01' | 'aura' | 'classic';
 
 /** All built-in Rust shell IDs in canonical display order. */
-export const RUST_SHELL_IDS: readonly RustShellId[] = ['pulse', 'tactile', 'vector01', 'aura'] as const;
+export const RUST_SHELL_IDS: readonly RustShellId[] = ['pulse', 'tactile', 'vector01', 'aura', 'classic'] as const;
 
 /** Active transport protocol shared with `selkies-ui`. */
 export type WasmTransportKind = 'websockets' | 'webrtc';
@@ -741,6 +741,7 @@ export class WasmUiBridge {
     if (code === CURSOR_GRABBING) return CURSOR_GRABBING;
     if (code === CURSOR_EW_RESIZE) return CURSOR_EW_RESIZE;
     if (code === CURSOR_NS_RESIZE) return CURSOR_NS_RESIZE;
+    if (code === CURSOR_TEXT) return CURSOR_TEXT;
     return CURSOR_DEFAULT;
   }
 

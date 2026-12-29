@@ -103,6 +103,15 @@ pub fn contains(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect[0] && y >= rect[1] && x < rect[0] + rect[2] && y < rect[1] + rect[3]
 }
 
+/// The overlap of two rectangles, or an empty rectangle when they do not meet.
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let left = a[0].max(b[0]);
+    let top = a[1].max(b[1]);
+    let right = (a[0] + a[2]).min(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
+    [left, top, (right - left).max(0.0), (bottom - top).max(0.0)]
+}
+
 /// Where the words of a notice begin, and its buttons under them, beside the bar at its edge.
 pub(crate) const BESIDE_BAR: f32 = 22.0;
 
@@ -171,7 +180,9 @@ impl Scene {
     pub fn part_at(&self, x: f32, y: f32) -> Option<&Part> {
         self.parts[self.covered..].iter().rev().find(|part| {
             if part.ground == Ground::Bare {
-                part.items.iter().any(|item| item.is_at(x, y))
+                part.items
+                    .iter()
+                    .any(|item| item.node.is_control() && item.is_at(x, y))
             } else {
                 contains(part.rect, x, y)
             }
@@ -326,8 +337,13 @@ impl<'a> Flow<'a> {
                 name + font::measure_text(Face::MonoBold, small, value).0 + self.look.gap()
             }
             What::Figure { .. } => {
-                let name = self.look.case(&node.name);
-                font::measure_text(Face::Regular, self.look.small(), &name).0 + self.look.px(20.0)
+                if self.look.shell == crate::contract::UiShellId::Classic {
+                    0.0
+                } else {
+                    let name = self.look.case(&node.name);
+                    font::measure_text(Face::Regular, self.look.small(), &name).0
+                        + self.look.px(20.0)
+                }
             }
             _ => 0.0,
         };
@@ -554,12 +570,23 @@ impl<'a> Flow<'a> {
             _ => None,
         };
         let widths: Vec<Option<f32>> = nodes.iter().map(own).collect();
-        let taken: f32 =
-            widths.iter().flatten().sum::<f32>() + gap * nodes.len().saturating_sub(1) as f32;
-        let sharing = widths.iter().filter(|wide| wide.is_none()).count().max(1) as f32;
-        let rest = ((width - taken) / sharing).max(0.0);
-        // Where they do not fit, those with a width give way together.
-        let less = if taken > width { width / taken } else { 1.0 };
+        let gaps = gap * nodes.len().saturating_sub(1) as f32;
+        let fixed: f32 = widths.iter().flatten().sum();
+        let sharing_count = widths.iter().filter(|wide| wide.is_none()).count();
+        let reserve =
+            if sharing_count > 0 && nodes.iter().any(|n| matches!(n.what, What::Field { .. })) {
+                self.look.px(110.0).min((width - gaps).max(0.0) * 0.4)
+            } else {
+                0.0
+            };
+        let avail_fixed = (width - gaps - reserve).max(0.0);
+        let less = if fixed > avail_fixed && fixed > 0.0 {
+            avail_fixed / fixed
+        } else {
+            1.0
+        };
+        let taken = fixed * less + gaps;
+        let rest = ((width - taken) / sharing_count.max(1) as f32).max(0.0);
         widths
             .into_iter()
             .map(|wide| wide.map_or(rest, |wide| wide * less))
@@ -577,6 +604,11 @@ impl<'a> Flow<'a> {
 
     /// The width left of a row's name by the switch or list button at its end.
     fn name_width(&self, node: &Node, width: f32) -> f32 {
+        if self.look.shell == crate::contract::UiShellId::Classic
+            && matches!(node.what, What::Switch { .. })
+        {
+            return (width - self.look.px(52.0)).max(20.0);
+        }
         let end = match node.what {
             What::Switch { .. } => 62.0,
             _ => 0.0,
@@ -602,6 +634,25 @@ impl<'a> Flow<'a> {
                 };
                 look.pad() * 2.0 + title + self.stack_height(rows, width - look.pad() * 2.0)
             }
+            What::Section { open, open_t } => {
+                let head = node
+                    .children
+                    .first()
+                    .map_or(control, |head| self.height(head, width));
+                let t = open_t.clamp(0.0, 1.0);
+                if (!open && t <= 0.01) || node.children.len() <= 1 {
+                    head
+                } else {
+                    let inset = look.px(14.0);
+                    let body_nodes = match &node.children[1..] {
+                        [cover, rest @ ..] if matches!(cover.what, What::Cover(..)) => rest,
+                        all => all,
+                    };
+                    let body = self.stack_height(body_nodes, (width - inset * 2.0).max(1.0));
+                    head + (look.px(4.0) + body + inset) * t
+                }
+            }
+            What::Disclosure { .. } => look.px(if look.touch { 48.0 } else { 42.0 }),
             // Its card places it beside what is there without it.
             What::Cover(..) => 0.0,
             What::Group => self.stack_height(&node.children, width),
@@ -616,7 +667,15 @@ impl<'a> Flow<'a> {
             What::Prompt(_) => look.px(26.0),
             What::Handle { .. } => control,
             What::Button { sub } | What::Chip { sub, .. } => {
-                if sub.is_empty() {
+                if look.shell == crate::contract::UiShellId::Classic
+                    && node.id.starts_with("tool:about:")
+                {
+                    look.px(24.0)
+                } else if look.shell == crate::contract::UiShellId::Classic
+                    && matches!(node.id.as_str(), "size:apply" | "size:reset")
+                {
+                    control.max(look.px(44.0))
+                } else if sub.is_empty() {
                     control
                 } else {
                     control.max(look.px(46.0))
@@ -646,6 +705,7 @@ impl<'a> Flow<'a> {
                 label + self.stack_height(&node.children, width)
             }
             What::Switch { .. } => {
+                let classic = look.shell == crate::contract::UiShellId::Classic;
                 let lines = lines(
                     look.faces[0],
                     look.body(),
@@ -654,23 +714,77 @@ impl<'a> Flow<'a> {
                     2,
                 )
                 .len();
-                control.max(look.body() * 1.35 * lines as f32 + look.px(12.0))
+                let min_h = if classic && !look.touch {
+                    look.px(28.0)
+                } else {
+                    control
+                };
+                min_h.max(
+                    look.body() * 1.35 * lines as f32 + look.px(if classic { 6.0 } else { 12.0 }),
+                )
             }
             What::Slider { .. } => {
-                let track = if look.track == Track::Bar { 46.0 } else { 50.0 };
-                look.px(track)
-                    .max(if look.touch { look.px(58.0) } else { 0.0 })
+                if look.shell == crate::contract::UiShellId::Classic {
+                    look.px(if look.touch { 56.0 } else { 44.0 })
+                } else {
+                    let track = if look.track == Track::Bar { 46.0 } else { 50.0 };
+                    look.px(track)
+                        .max(if look.touch { look.px(58.0) } else { 0.0 })
+                }
             }
-            What::Select { .. } => control,
+            What::Select { .. } => {
+                if look.shell == crate::contract::UiShellId::Classic && !node.name.is_empty() {
+                    look.px(22.0) + control
+                } else {
+                    control
+                }
+            }
             What::Text(prose) => {
                 let (face, size) = self.prose(*prose);
                 lines(face, size, &node.name, width, prose.lines()).len() as f32 * size * 1.4
             }
-            What::Figure { .. } => look.px(48.0),
+            What::Figure { .. } => {
+                if node.id.starts_with("cstrip:") {
+                    look.px(28.0)
+                } else if look.shell == crate::contract::UiShellId::Classic {
+                    look.px(46.0)
+                } else {
+                    look.px(48.0)
+                }
+            }
+            What::Line { .. } if node.id == "classic:strip_marks" => look.px(24.0),
+            What::Line { .. }
+                if look.shell == crate::contract::UiShellId::Classic
+                    && node.id.starts_with("line:sections.shortcuts.") =>
+            {
+                look.px(52.0)
+            }
+            What::Line { .. }
+                if look.shell == crate::contract::UiShellId::Classic
+                    && node.id.starts_with("line:sections.stats.") =>
+            {
+                if node.hint.is_empty() {
+                    look.px(20.0)
+                } else {
+                    look.px(34.0)
+                }
+            }
             What::Line { .. } if Self::is_folded(look, node, width) => look.px(46.0),
             What::Line { .. } => look.px(26.0),
-            What::Meter { .. } => look.px(38.0),
-            What::Graph { .. } => look.px(76.0),
+            What::Meter { .. } => {
+                if look.shell == crate::contract::UiShellId::Classic {
+                    look.px(22.0)
+                } else {
+                    look.px(38.0)
+                }
+            }
+            What::Graph { .. } => {
+                if look.shell == crate::contract::UiShellId::Classic {
+                    look.px(66.0)
+                } else {
+                    look.px(76.0)
+                }
+            }
             What::Parts(parts) => {
                 let each = (width / look.px(110.0)).floor().max(1.0);
                 look.px(40.0) + (parts.len() as f32 / each).ceil() * look.px(18.0)
@@ -709,7 +823,8 @@ impl<'a> Flow<'a> {
                 } else {
                     control + look.px(4.0)
                 };
-                let lines = lines(Face::Regular, look.body(), &node.name, room, 4).len();
+                let max_lines = if node.id == crate::arrange::WHY { 6 } else { 4 };
+                let lines = lines(Face::Regular, look.body(), &node.name, room, max_lines).len();
                 let own = if below.is_empty() {
                     0.0
                 } else {
@@ -768,7 +883,8 @@ impl<'a> Flow<'a> {
         let look = self.look;
         let [x, y, w, h] = rect;
         // A list's picks are placed where the list opens.
-        let keep = matches!(node.what, What::Select { .. });
+        let keep = matches!(node.what, What::Select { .. })
+            || matches!(node.act, crate::tree::Act::List(_));
         if matches!(node.what, What::Status { .. }) {
             // The painter does not see what stands beside the words.
             node.width = Width::Own(self.room_for_words(&node, w));
@@ -806,6 +922,48 @@ impl<'a> Flow<'a> {
         });
         self.depth += 1;
         match what {
+            What::Section { open, open_t } => {
+                let mut iter = children.into_iter();
+                if let Some(head) = iter.next() {
+                    let head_h = self.height(&head, w).min(h);
+                    self.place(head, [x, y, w, head_h]);
+                    let t = open_t.clamp(0.0, 1.0);
+                    if open || t > 0.01 {
+                        let mut body: Vec<Node> = iter.collect();
+                        if !body.is_empty() {
+                            let prev_clip = self.clip;
+                            if t < 0.999 {
+                                let reveal = [x, y + head_h, w, (h - head_h).max(0.0)];
+                                self.clip = Some(match prev_clip {
+                                    Some(c) => intersect_rect(c, reveal),
+                                    None => reveal,
+                                });
+                            }
+                            let inset = look.px(14.0);
+                            let left = x + inset;
+                            let room = (w - inset * 2.0).max(1.0);
+                            let mut top = y + head_h + look.px(4.0);
+                            if let Some([wide, high]) = self.cover_size(&body, 0.0, room) {
+                                let mut rest = body.split_off(1);
+                                let below = rest.split_off(words_first(&rest));
+                                let at = [left + room - wide, top, wide, high];
+                                body.into_iter().for_each(|node| self.place(node, at));
+                                for words in rest {
+                                    let height = self.height(&words, room);
+                                    self.place(
+                                        words,
+                                        [left, top, (room - wide - look.gap()).max(1.0), height],
+                                    );
+                                    top += height + look.gap();
+                                }
+                                body = below;
+                            }
+                            self.stack(body, left, top, room);
+                            self.clip = prev_clip;
+                        }
+                    }
+                }
+            }
             What::Card { .. } => {
                 let (left, room) = (x + look.pad(), w - look.pad() * 2.0);
                 let mut top = y + look.pad() + title;

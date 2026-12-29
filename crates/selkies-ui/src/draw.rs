@@ -1489,6 +1489,49 @@ impl Canvas {
         }
     }
 
+    /// Draws a straight antialiased stroke segment from `from` to `to` with pixel thickness `width`.
+    pub fn stroke_segment(&mut self, from: [f32; 2], to: [f32; 2], width: f32, color: Color) {
+        if color.a == 0
+            || !width.is_finite()
+            || width <= 0.0
+            || !from[0].is_finite()
+            || !from[1].is_finite()
+            || !to[0].is_finite()
+            || !to[1].is_finite()
+        {
+            return;
+        }
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let dx = to[0] - from[0];
+                let dy = to[1] - from[1];
+                let dist = dx.hypot(dy);
+                let steps = ((dist / (width * 0.45).max(0.65)).ceil().max(1.0) as usize).min(256);
+                let r = width * 0.5;
+                let rgba = rgba_bytes(color);
+                for i in 0..=steps {
+                    let t = (i as f32) / (steps as f32);
+                    let x = from[0] + dx * t;
+                    let y = from[1] + dy * t;
+                    frame.push_rect(
+                        [x - r, y - r, width, width],
+                        r,
+                        0.0,
+                        0.0,
+                        UiGrad::Solid,
+                        rgba,
+                        rgba,
+                    );
+                }
+            }
+            CanvasTarget::Cpu(surface) => {
+                surface.draw_line(from, to, width, color, clip);
+            }
+            CanvasTarget::Inspect => {}
+        }
+    }
+
     /// Draws a live telemetry sparkline across `rect` normalized against `max_val`.
     pub fn sparkline(&mut self, rect: [f32; 4], values: &[f32], max_val: f32, color: Color) {
         self.area_sparkline(rect, values, max_val, color, scale_alpha(color, 0.35));

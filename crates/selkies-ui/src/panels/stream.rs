@@ -273,7 +273,7 @@ pub(super) fn display(make: &Make<'_>) -> Vec<Node> {
 }
 
 /// The sizes the desktop can be set to.
-fn resolution(make: &Make<'_>) -> Node {
+pub(super) fn resolution(make: &Make<'_>) -> Node {
     let context = make.s.context();
     let now = if context.manual_resolution {
         format!("{}x{}", context.width, context.height)
@@ -449,10 +449,17 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     let on = |key: &str| make.s.on(key);
     let taken = |key: &str| native && on(key);
     let mut out = Vec::new();
-    let mut add = |shown: bool, id: &str, name: &str, on: bool, mark: &'static str, act: Act| {
+    let mut add = |shown: bool,
+                   id: &str,
+                   name: &str,
+                   hint_key: &str,
+                   on: bool,
+                   mark: &'static str,
+                   act: Act| {
         if shown {
             let mut chip = Node::chip(id, make.words(name), on, act)
                 .with_icon(mark)
+                .with_hint(make.t.t(hint_key))
                 .sharing(76.0);
             // It can still be turned off.
             if id == "stream:webcam" && !r.host_webcam {
@@ -468,6 +475,11 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
         all && r.video_toggle,
         "stream:video",
         "settingsTabs.video",
+        if video {
+            "buttons.videoStreamDisableTitle"
+        } else {
+            "buttons.videoStreamEnableTitle"
+        },
         video,
         icon::VIDEO,
         Act::Stream(Video, !video),
@@ -477,6 +489,11 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
         all && r.audio_toggle,
         "stream:audio",
         "settingsTabs.audio",
+        if audio {
+            "buttons.audioStreamDisableTitle"
+        } else {
+            "buttons.audioStreamEnableTitle"
+        },
         audio,
         icon::SPEAKER,
         Act::Stream(Audio, !audio),
@@ -486,16 +503,27 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
         (all && r.microphone_toggle) || taken("microphone_enabled"),
         "stream:microphone",
         "client.microphone",
+        if mic {
+            "buttons.microphoneDisableTitle"
+        } else {
+            "buttons.microphoneEnableTitle"
+        },
         mic,
         icon::MIC,
         Act::Stream(Microphone, !mic),
     );
     let webcam = all && r.webcam_toggle && make.s.device.webcam;
+    let webcam_on = on("webcam_enabled");
     add(
         webcam || taken("webcam_enabled"),
         "stream:webcam",
         "topMenu.webcam",
-        on("webcam_enabled"),
+        if webcam_on {
+            "buttons.webcamDisableTitle"
+        } else {
+            "buttons.webcamEnableTitle"
+        },
+        webcam_on,
         icon::CAMERA,
         Act::Flip("webcam_enabled"),
     );
@@ -504,6 +532,11 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
         all && r.gamepad_toggle,
         "stream:gamepad",
         "client.gamepad",
+        if pad {
+            "buttons.gamepadDisableTitle"
+        } else {
+            "buttons.gamepadEnableTitle"
+        },
         pad,
         icon::GAMEPAD,
         Act::Stream(Gamepad, !pad),
@@ -515,7 +548,24 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     out.extend(own.map(|tool| {
         let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
         let on = tool.on == Some(true);
-        Node::chip(format!("tool:{}", tool.id), clean(&tool.name), on, act).sharing(76.0)
+        let mark = if tool.id == "stream:midi" {
+            icon::SLIDERS
+        } else {
+            ""
+        };
+        let hint = if tool.id == "stream:midi" {
+            make.t.t(if on {
+                "buttons.midiDisableTitle"
+            } else {
+                "buttons.midiEnableTitle"
+            })
+        } else {
+            ""
+        };
+        Node::chip(format!("tool:{}", tool.id), clean(&tool.name), on, act)
+            .with_icon(mark)
+            .with_hint(hint)
+            .sharing(76.0)
     }));
     out
 }

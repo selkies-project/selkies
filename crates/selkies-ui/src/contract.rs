@@ -38,15 +38,18 @@ pub enum UiShellId {
     Vector01,
     /// Translucent, ambient floating overlay shell.
     Aura,
+    /// Classic left-edge collapsible sidebar shell matching the legacy web dashboard.
+    Classic,
 }
 
 impl UiShellId {
     /// Every built-in Rust UI shell in canonical display order.
-    pub const ALL: [UiShellId; 4] = [
+    pub const ALL: [UiShellId; 5] = [
         UiShellId::Pulse,
         UiShellId::Tactile,
         UiShellId::Vector01,
         UiShellId::Aura,
+        UiShellId::Classic,
     ];
 
     /// Canonical lowercase identifier used in configuration and wire messages.
@@ -56,6 +59,7 @@ impl UiShellId {
             UiShellId::Tactile => "tactile",
             UiShellId::Vector01 => "vector01",
             UiShellId::Aura => "aura",
+            UiShellId::Classic => "classic",
         }
     }
 
@@ -70,6 +74,8 @@ impl UiShellId {
             Some(UiShellId::Vector01)
         } else if trimmed.eq_ignore_ascii_case("aura") {
             Some(UiShellId::Aura)
+        } else if trimmed.eq_ignore_ascii_case("classic") {
+            Some(UiShellId::Classic)
         } else {
             None
         }

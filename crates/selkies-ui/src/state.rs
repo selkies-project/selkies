@@ -12,7 +12,7 @@
 //! modals, toasts, and active [`Locale`]. State transitions enforce deployment invariants such as
 //! [`ShellPolicy`] locking and [`crate::contract::ClientCapabilities::allows_display_mode`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1388,8 +1388,11 @@ impl ActivatorState {
     /// It is the same in every look: a desktop has its bars along the top and the foot, a window's
     /// buttons in the corners, and scroll bars on the right, so the side text starts from is what is
     /// left. The picture's mirror image has it on the right.
-    pub const fn anchor_for_shell(_shell: UiShellId) -> (f32, f32, ActivatorEdge) {
-        (0.0, 0.4, ActivatorEdge::Left)
+    pub const fn anchor_for_shell(shell: UiShellId) -> (f32, f32, ActivatorEdge) {
+        match shell {
+            UiShellId::Classic => (0.0, 0.5, ActivatorEdge::Left),
+            _ => (0.0, 0.4, ActivatorEdge::Left),
+        }
     }
 
     /// Returns the effective `(x_frac, y_frac, edge)` anchor, preserving user placement across
@@ -1849,7 +1852,7 @@ impl Default for ScreenPlacementState {
 /// returns `false` so software mode strictly obeys the zero-poll idle invariant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiMotion {
-    /// Dashboard open (`1.0`) / closed (`0.0`) spring (stiffness 240, damping 24).
+    /// Dashboard open (`1.0`) / closed (`0.0`) spring (stiffness 220, damping 28).
     pub open_spring: Spring,
     /// Activator hover glow (`0.0` resting -> `1.0` hovered; stiffness 320, damping 26).
     pub activator_hover: Spring,
@@ -1857,6 +1860,18 @@ pub struct UiMotion {
     pub toggle_springs: BTreeMap<String, Spring>,
     /// Per-element hover glow springs (`0.0` resting -> `1.0` hovered).
     pub hover_springs: BTreeMap<String, Spring>,
+    /// Per-section accordion expansion springs (`0.0` collapsed -> `1.0` expanded).
+    pub section_springs: BTreeMap<String, Spring>,
+    /// Active popup menu reveal spring (`0.0` closed -> `1.0` open).
+    pub popup_open: Spring,
+    /// Active modal dialog reveal spring (`0.0` closed -> `1.0` open).
+    pub dialog_open: Spring,
+    /// Active modal dialog width spring for smooth Apps grid <-> detail transitions.
+    pub dialog_w: Spring,
+    /// Active modal dialog height spring for smooth Apps grid <-> detail transitions.
+    pub dialog_h: Spring,
+    /// Whether the last tick ran on an animated GPU renderer (false on CPU or reduced motion).
+    pub gpu_animated: bool,
     /// Monotonic pulse phase in seconds; advances on GPU only while recording or actively moving.
     pub pulse_secs: f32,
 }
@@ -1864,16 +1879,50 @@ pub struct UiMotion {
 impl Default for UiMotion {
     fn default() -> Self {
         Self {
-            open_spring: Spring::with_tuning(0.0, 240.0, 24.0),
+            open_spring: Spring::with_tuning(0.0, 220.0, 28.0),
             activator_hover: Spring::with_tuning(0.0, 320.0, 26.0),
             toggle_springs: BTreeMap::new(),
             hover_springs: BTreeMap::new(),
+            section_springs: BTreeMap::new(),
+            popup_open: Spring::with_tuning(0.0, 340.0, 30.0),
+            dialog_open: Spring::with_tuning(0.0, 280.0, 28.0),
+            dialog_w: Spring::with_tuning(0.0, 240.0, 28.0),
+            dialog_h: Spring::with_tuning(0.0, 240.0, 28.0),
+            gpu_animated: false,
             pulse_secs: 0.0,
         }
     }
 }
 
 impl UiMotion {
+    /// Returns the smooth accordion expansion factor (`0.0..=1.0`) for `section_id`.
+    pub fn section_value(&self, section_id: &str, open: bool) -> f32 {
+        if !self.gpu_animated {
+            return if open { 1.0 } else { 0.0 };
+        }
+        self.section_springs
+            .get(section_id)
+            .map_or(if open { 1.0 } else { 0.0 }, |spring| {
+                clamp_f32(spring.current, 0.0, 1.0)
+            })
+    }
+
+    /// Starts or redirects an accordion section expansion spring toward `open`.
+    pub fn set_section_target(&mut self, section_id: &str, open: bool) {
+        let target = if open { 1.0 } else { 0.0 };
+        if !self.gpu_animated {
+            self.section_springs
+                .entry(section_id.to_owned())
+                .or_insert_with(|| Spring::with_tuning(target, 280.0, 30.0))
+                .snap(target);
+            return;
+        }
+        let initial = if open { 0.0 } else { 1.0 };
+        self.section_springs
+            .entry(section_id.to_owned())
+            .or_insert_with(|| Spring::with_tuning(initial, 280.0, 30.0))
+            .set_target(target);
+    }
     /// Returns the smooth thumb slide position (`0.0..=1.0`) for toggle `key`, falling back to
     /// `target_on` when no spring has been animated yet.
     pub fn toggle_value(&self, key: &str, target_on: bool) -> f32 {
@@ -1923,11 +1972,16 @@ impl UiMotion {
     /// Advances all active springs by `dt_ms` milliseconds and returns `true` iff any spring is
     /// still moving or a visible GPU recording pulse requires another frame.
     pub fn tick(&mut self, dt_ms: u32, is_gpu: bool, recording_pulse: bool) -> bool {
+        self.gpu_animated = is_gpu;
         let dt = dt_ms as f32;
         let mut moving = false;
 
         moving |= self.open_spring.tick(dt, is_gpu);
         moving |= self.activator_hover.tick(dt, is_gpu);
+        moving |= self.popup_open.tick(dt, is_gpu);
+        moving |= self.dialog_open.tick(dt, is_gpu);
+        moving |= self.dialog_w.tick(dt, is_gpu);
+        moving |= self.dialog_h.tick(dt, is_gpu);
 
         for spring in self.toggle_springs.values_mut() {
             moving |= spring.tick(dt, is_gpu);
@@ -1935,9 +1989,14 @@ impl UiMotion {
         for spring in self.hover_springs.values_mut() {
             moving |= spring.tick(dt, is_gpu);
         }
+        for spring in self.section_springs.values_mut() {
+            moving |= spring.tick(dt, is_gpu);
+        }
 
-        // Drop fully settled zeroed hover springs so the table stays bounded.
+        // Drop fully settled zeroed hover and section springs so the tables stay bounded.
         self.hover_springs
+            .retain(|_, spring| !(spring.is_settled() && spring.target == 0.0));
+        self.section_springs
             .retain(|_, spring| !(spring.is_settled() && spring.target == 0.0));
 
         if is_gpu && (recording_pulse || moving) {
@@ -2080,6 +2139,15 @@ pub struct UiState {
     pub drawer_open: bool,
     /// Currently selected category tab index.
     pub active_tab: usize,
+    /// Collapsible sidebar section ids currently expanded in [`UiShellId::Classic`].
+    #[serde(default)]
+    pub open_sections: BTreeSet<String>,
+    /// Last non-classic shell active before switching to [`UiShellId::Classic`].
+    #[serde(default)]
+    pub previous_standard_shell: Option<UiShellId>,
+    /// Whether the inline touch key palette is expanded in [`UiShellId::Classic`].
+    #[serde(default)]
+    pub classic_palette_open: bool,
     /// Native Session Hub state.
     pub hub: HubState,
     /// Currently open modal dialog, if any.
@@ -2268,6 +2336,9 @@ impl UiState {
             dashboard_open: false,
             drawer_open: false,
             active_tab: 0,
+            open_sections: BTreeSet::new(),
+            previous_standard_shell: None,
+            classic_palette_open: false,
             hub: HubState::default(),
             modal: ModalKind::None,
             toasts: Vec::new(),
@@ -2618,6 +2689,14 @@ impl UiState {
             .unwrap_or("Selkies")
     }
 
+    /// Returns whether the brand logo should be shown in the sidebar header (`ui_show_logo`).
+    pub fn show_logo(&self) -> bool {
+        self.settings
+            .server_setting("ui_show_logo")
+            .and_then(|s| s.value.as_bool())
+            .unwrap_or(true)
+    }
+
     /// Returns `true` when `key` is unlocked and exposes more than one selectable value.
     pub fn is_setting_visible(&self, key: &str) -> bool {
         self.settings
@@ -2778,9 +2857,28 @@ impl UiState {
         if admitted != id {
             return false;
         }
+        if admitted == UiShellId::Classic && self.active_shell != UiShellId::Classic {
+            self.previous_standard_shell = Some(self.active_shell);
+        }
         self.active_shell = admitted;
         self.snapshot.active_shell = admitted;
         true
+    }
+
+    /// Returns the standard shell to switch back to when leaving [`UiShellId::Classic`],
+    /// preferring the last non-classic shell used before entering Classic.
+    pub fn exit_classic_target(&self) -> Option<UiShellId> {
+        if !self.shell_policy.can_switch() {
+            return None;
+        }
+        let allowed = self.shell_policy.normalized().allowed;
+        if let Some(prev) = self.previous_standard_shell
+            && prev != UiShellId::Classic
+            && allowed.contains(&prev)
+        {
+            return Some(prev);
+        }
+        allowed.into_iter().find(|&s| s != UiShellId::Classic)
     }
 
     /// Applies a quality preset from [`UiState::presets`] and returns the [`UiCommand`]s to send.

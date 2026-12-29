@@ -95,7 +95,7 @@ fn usage_text() -> String {
          \x20 --app-key <key>           SealSkin Application Key for --sealskin\n\
          \x20 --key-file <path>         SealSkin Key-File E2EE v2 path for --sealskin\n\
          \x20 --launch <app_id>         SealSkin app ID to launch immediately\n\
-         \x20 --shell <pulse|tactile|vector01|aura>\n\
+         \x20 --shell <pulse|tactile|vector01|aura|classic>\n\
          \x20 --fullscreen              Start directly in borderless fullscreen\n\
          \x20 --seamless                Show the session's windows as windows of this desktop\n\
          \x20 --grab-shortcut <spec>    Keyboard grab/fullscreen release chord (default: Ctrl+Alt+G)\n\
@@ -233,7 +233,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
                 let val = next_value(&mut args, "--shell")?;
                 let parsed = UiShellId::parse(&val).ok_or_else(|| {
                     format!(
-                        "invalid --shell value {val:?} (expected pulse, tactile, vector01, or aura)"
+                        "invalid --shell value {val:?} (expected pulse, tactile, vector01, aura, or classic)"
                     )
                 })?;
                 shell = Some(parsed);

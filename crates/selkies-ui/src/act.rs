@@ -58,11 +58,18 @@ pub fn press(node: &Node, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand>
             }]
         }
         Act::List(id) => {
-            state.open_list = if state.open_list == *id {
-                String::new()
+            if state.open_list == *id {
+                state.open_list.clear();
+                state.motion.popup_open.snap(0.0);
             } else {
-                id.clone()
-            };
+                state.open_list.clone_from(id);
+                if state.motion.gpu_animated {
+                    state.motion.popup_open.snap(0.0);
+                    state.motion.popup_open.set_target(1.0);
+                } else {
+                    state.motion.popup_open.snap(1.0);
+                }
+            }
             Vec::new()
         }
         Act::Ask(question) => {
@@ -284,8 +291,18 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         "modal:palette" => {
             state.modal = ModalKind::CommandPalette;
             state.set_text("find", "");
+            if state.motion.gpu_animated {
+                state.motion.dialog_open.snap(0.0);
+                state.motion.dialog_open.set_target(1.0);
+            }
         }
-        "modal:diagnostics" => state.modal = ModalKind::Diagnostics,
+        "modal:diagnostics" => {
+            state.modal = ModalKind::Diagnostics;
+            if state.motion.gpu_animated {
+                state.motion.dialog_open.snap(0.0);
+                state.motion.dialog_open.set_target(1.0);
+            }
+        }
         "certificate:sure" => {
             if let Some(asked) = &mut state.certificate {
                 asked.sure = !asked.sure;
@@ -306,6 +323,10 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         }
         "files:open" => {
             state.modal = ModalKind::Files;
+            if state.motion.gpu_animated {
+                state.motion.dialog_open.snap(0.0);
+                state.motion.dialog_open.set_target(1.0);
+            }
             return browse(state, &state.files.cwd.clone());
         }
         "prompt:session" => {
@@ -367,6 +388,10 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             state.apps.selected_app = None;
             state.apps.error = None;
             state.apps.loading = state.apps.entries.is_empty();
+            if state.motion.gpu_animated {
+                state.motion.dialog_open.snap(0.0);
+                state.motion.dialog_open.set_target(1.0);
+            }
             return on_app("refresh", None, None);
         }
         "apps:installed_only" => state.apps.installed_only = !state.apps.installed_only,
@@ -382,6 +407,36 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         "size:apply" => {
             let size = state.typed_size();
             return size.map_or_else(Vec::new, |size| state.set_resolution(Some(size)));
+        }
+        "size:reset" => return state.set_resolution(None),
+        "classic:exit" => {
+            if let Some(target) = state.exit_classic_target()
+                && state.switch_shell(target)
+            {
+                return vec![UiCommand::SwitchShell(target)];
+            }
+        }
+        "classic:translucency" => {
+            let cur = crate::look::grade_of(state.translucency).level();
+            let next = (cur + 1) % 4;
+            state.translucency = crate::look::clear_percent(next);
+            return vec![UiCommand::SetSetting {
+                key: "translucency".to_owned(),
+                value: json!(state.translucency),
+            }];
+        }
+        "classic:stats_strip" => {
+            let next = if state.stats_overlay.mode == StatsOverlayMode::Off {
+                state.stats_overlay.x_frac = 0.5;
+                state.stats_overlay.y_frac = 0.0;
+                StatsOverlayMode::CompactStrip
+            } else {
+                StatsOverlayMode::Off
+            };
+            return figures(state, next);
+        }
+        "classic:soft_keys_more" => {
+            state.classic_palette_open = !state.classic_palette_open;
         }
         "clipboard:copy_local" => return vec![UiCommand::CopyClipboardSecret],
         "session:return_hub" => {
@@ -454,10 +509,13 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
                 .collect();
         }
         "mode:fullscreen" => {
-            return state
-                .set_display_mode(DisplayMode::Fullscreen)
-                .into_iter()
-                .collect();
+            let mut out = if state.active_shell == UiShellId::Classic && state.dashboard_open {
+                open_interface(state, false)
+            } else {
+                Vec::new()
+            };
+            out.extend(state.set_display_mode(DisplayMode::Fullscreen));
+            return out;
         }
         "mode:seamless" => {
             return state
@@ -581,6 +639,16 @@ fn named_with(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand>
         return vec![UiCommand::CopyShareLink {
             slot: slot.to_owned(),
         }];
+    }
+    if let Some(section) = after("section:") {
+        let now_open = if state.open_sections.remove(section) {
+            false
+        } else {
+            state.open_sections.insert(section.to_owned());
+            true
+        };
+        state.motion.set_section_target(section, now_open);
+        return Vec::new();
     }
     if let Some(at) = after("tab:").and_then(|at| at.parse().ok()) {
         state.active_tab = at;

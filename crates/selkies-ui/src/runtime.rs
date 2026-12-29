@@ -368,7 +368,7 @@ impl SelkiesUi {
             return HitResult::UiControl;
         }
         let state = &self.state;
-        // Tactile and Aura have the whole window while they are open; the other two leave the
+        // Tactile and Aura have the whole window while they are open; the other looks leave the
         // stream between their parts to its session.
         let whole =
             state.dashboard_open && !state.is_in_hub() && self.look.takes_window(&self.metrics);
@@ -381,8 +381,14 @@ impl SelkiesUi {
 
     /// The pointer to show where it is now.
     pub fn cursor_kind(&self) -> CursorKind {
+        let classic_desktop =
+            self.state.active_shell == crate::contract::UiShellId::Classic && !self.metrics.touch;
         match self.drag {
-            Drag::Figures(_) | Drag::Handle(_) => return CursorKind::Grabbing,
+            Drag::Figures(_) => return CursorKind::Grabbing,
+            Drag::Handle(_) if self.state.activator.dragging => return CursorKind::Grabbing,
+            Drag::Handle(_) if classic_desktop => return CursorKind::Pointer,
+            Drag::Handle(_) => return CursorKind::Grab,
+            Drag::Slider(_) if classic_desktop => return CursorKind::Pointer,
             Drag::Slider(_) => return CursorKind::EwResize,
             Drag::Bar(_) => return CursorKind::NsResize,
             Drag::None => {}
@@ -397,7 +403,9 @@ impl SelkiesUi {
         };
         match item.node.what {
             _ if item.node.disabled => CursorKind::Default,
+            What::Handle { .. } if classic_desktop => CursorKind::Pointer,
             What::Handle { .. } => CursorKind::Grab,
+            What::Slider { .. } if classic_desktop => CursorKind::Pointer,
             What::Slider { .. } => CursorKind::EwResize,
             What::Field { .. } => CursorKind::Text,
             _ => CursorKind::Pointer,
@@ -564,6 +572,31 @@ impl SelkiesUi {
             .motion
             .open_spring
             .set_target(f32::from(u8::from(state.dashboard_open)));
+        if state.open_list.is_empty() {
+            state.motion.popup_open.snap(0.0);
+        } else {
+            state.motion.popup_open.set_target(1.0);
+        }
+        if let Some(size) = crate::panels::dialogs::dialog_size(state) {
+            state.motion.dialog_open.set_target(1.0);
+            let [_, _, sw, sh] = self.metrics.safe_rect();
+            let edge = self
+                .look
+                .px(if sw < self.look.px(760.0) { 4.0 } else { 16.0 });
+            let tw = self.look.px(size[0]).min((sw - edge * 2.0).max(1.0));
+            let th = self.look.px(size[1]).min((sh - edge * 2.0).max(1.0));
+            if state.motion.dialog_w.current <= 1.0 || state.motion.dialog_open.current < 0.05 {
+                state.motion.dialog_w.snap(tw);
+                state.motion.dialog_h.snap(th);
+            } else {
+                state.motion.dialog_w.set_target(tw);
+                state.motion.dialog_h.set_target(th);
+            }
+        } else {
+            state.motion.dialog_open.snap(0.0);
+            state.motion.dialog_w.snap(0.0);
+            state.motion.dialog_h.snap(0.0);
+        }
         state
             .hub_transition
             .set_target(f32::from(u8::from(state.is_in_hub())));
@@ -923,6 +956,20 @@ impl SelkiesUi {
         control.is_some_and(|item| item.node.disabled && !item.node.hint.is_empty())
     }
 
+    /// Whether a hovered control should display a tooltip explaining what it does or why it is off.
+    fn has_tooltip(&self, id: &str) -> bool {
+        let Some(item) = self.scene.find(id) else {
+            return false;
+        };
+        if item.node.disabled {
+            return !item.node.hint.is_empty();
+        }
+        if self.state.active_shell != crate::contract::UiShellId::Classic || self.metrics.touch {
+            return false;
+        }
+        !item.node.hint.is_empty()
+    }
+
     /// Notes which control the pointer is over.
     fn hover(&mut self, id: Option<String>) {
         if self.state.hovered_id == id {
@@ -937,7 +984,7 @@ impl SelkiesUi {
             .activator_hover
             .set_target(f32::from(u8::from(on_handle && !self.metrics.touch)));
         self.state.motion.set_hovered(id.as_deref());
-        self.state.asked_why = id.clone().filter(|id| self.is_off(id));
+        self.state.asked_why = id.clone().filter(|id| self.has_tooltip(id));
         self.state.hovered_id = id;
         self.clock.mark_active();
         self.dirty = true;
@@ -992,7 +1039,11 @@ impl SelkiesUi {
                 self.hover(None);
                 let [_, _, w, h] = self.metrics.safe_rect();
                 let [fx, fy] = self.share_of(x, y);
-                let edge = ActivatorState::snap_edge_in_safe(fx, fy, w, h);
+                let edge = if self.state.active_shell == crate::contract::UiShellId::Classic {
+                    ActivatorEdge::Left
+                } else {
+                    ActivatorState::snap_edge_in_safe(fx, fy, w, h)
+                };
                 let held = &mut self.state.activator;
                 held.dragging = true;
                 held.user_positioned = true;
