@@ -76,9 +76,15 @@ function Close-Notices {
     $element = [Windows.Automation.AutomationElement]
     $notice = [Windows.Automation.PropertyCondition]::new($element::NameProperty, 'System Properties')
     $ok = [Windows.Automation.PropertyCondition]::new($element::NameProperty, 'OK')
-    foreach ($window in $element::RootElement.FindAll('Children', $notice)) {
-        # It may go meanwhile
-        try { $window.FindFirst('Descendants', $ok).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+    # The button answers before its window has gone
+    foreach ($try in 1..20) {
+        $windows = $element::RootElement.FindAll('Children', $notice)
+        if ($windows.Count -eq 0) { break }
+        foreach ($window in $windows) {
+            # It may go meanwhile
+            try { $window.FindFirst('Descendants', $ok).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+        }
+        Start-Sleep -Milliseconds 100
     }
 }
 # Start a program as a double click does, and give back its process
@@ -422,7 +428,8 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
         # Its log then has a line for each frame it draws
         Invoke-Seat "`$env:SELKIES_LOG = 'debug'; Start-Process `"`$env:LOCALAPPDATA\Programs\Selkies Client\selkies-client.exe`" '$words'"
         # The desktop may take the size of the client's window a moment after its first picture, so
-        # the fields are looked at until they stand still
+        # the fields are looked at until they stand still, and meet: what lies over the middle would
+        # have them clicked beside theirs
         $script:last = ''
         $script:seen = Wait-For "the desktop is in the client's picture" 60 {
             $now = Get-Seen 'client'
@@ -431,8 +438,8 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
             $still = $lines -eq $script:last
             $script:last = $lines
             if ($still -and $now.Count -eq 4 -and
-                $now.red.Right -le $now.green.Left + 16 -and $now.blue.Right -le $now.yellow.Left + 16 -and
-                $now.red.Bottom -le $now.blue.Top + 16 -and $now.green.Bottom -le $now.yellow.Top + 16) { $now }
+                [Math]::Abs($now.red.Right - $now.green.Left) -le 16 -and [Math]::Abs($now.blue.Right - $now.yellow.Left) -le 16 -and
+                [Math]::Abs($now.red.Bottom - $now.blue.Top) -le 16 -and [Math]::Abs($now.green.Bottom - $now.yellow.Top) -le 16) { $now }
         }
         "ok: the desktop is in the client's picture: $(($seen.Values.Line | Sort-Object) -join '; ')"
         $script:streams = $true
