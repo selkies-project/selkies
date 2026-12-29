@@ -2071,14 +2071,16 @@ impl X11Backend {
                 self.push_keysym(surface, e.detail, modifiers_of(e.state), false);
             }
             XEvent::FocusIn(e) => {
-                if e.detail != xproto::NotifyDetail::POINTER
+                if e.mode == xproto::NotifyMode::NORMAL
+                    && e.detail != xproto::NotifyDetail::POINTER
                     && let surface @ SurfaceId::Window(_) = self.surface_of(e.event)
                 {
                     self.events.push(Event::KeyboardEnter { surface });
                 }
             }
             XEvent::FocusOut(e) => {
-                if e.detail != xproto::NotifyDetail::POINTER
+                if e.mode == xproto::NotifyMode::NORMAL
+                    && e.detail != xproto::NotifyDetail::POINTER
                     && let surface @ SurfaceId::Window(_) = self.surface_of(e.event)
                 {
                     self.events.push(Event::KeyboardLeave { surface });
@@ -3009,5 +3011,49 @@ mod tests {
         let (win_serial, _, _) = cursor_at(backend.windows[0].surface.window, 50, 50);
         assert_eq!(desktop_serial_after, root_serial);
         assert_eq!(win_serial, root_serial);
+    }
+
+    #[test]
+    fn grab_keyboard_on_focused_window_emits_no_keyboard_focus_events() {
+        let (_server, display) = xvfb();
+        let mut backend = X11Backend::connect_display(Some(&display)).expect("backend connect");
+
+        backend.perform(&Request::OpenWindow {
+            id: 1,
+            title: "Settings".to_string(),
+            width: 300,
+            height: 200,
+            app_id: "settings",
+            icon_name: "settings",
+            icon: None,
+        });
+        let win = backend.windows[0].surface.window;
+        backend
+            .conn
+            .set_input_focus(xproto::InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME)
+            .expect("focus")
+            .check()
+            .expect("focus");
+        let _ = backend.dispatch(true).expect("drain initial focus events");
+
+        backend.perform(&Request::GrabKeyboard { id: 1, grab: true });
+        backend.conn.sync().expect("sync grab");
+        let grab_events = backend.dispatch(true).expect("dispatch grab");
+        assert!(
+            !grab_events
+                .iter()
+                .any(|e| matches!(e, Event::KeyboardLeave { .. } | Event::KeyboardEnter { .. })),
+            "grabbing keyboard emitted focus events: {grab_events:?}"
+        );
+
+        backend.perform(&Request::GrabKeyboard { id: 1, grab: false });
+        backend.conn.sync().expect("sync ungrab");
+        let ungrab_events = backend.dispatch(true).expect("dispatch ungrab");
+        assert!(
+            !ungrab_events
+                .iter()
+                .any(|e| matches!(e, Event::KeyboardLeave { .. } | Event::KeyboardEnter { .. })),
+            "ungrabbing keyboard emitted focus events: {ungrab_events:?}"
+        );
     }
 }
