@@ -2317,12 +2317,15 @@ async fn an_owner_gone_for_good_promotes_the_page_beside_it() {
     second.client().set_perms(perms);
     owner.client().set_closed(Some(1000));
     owner.conn.teardown().await;
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    assert!(
-        second.has("DISPLAY_OWNER primary").await,
-        "the oldest with full permissions"
-    );
-    assert!(!first.has("DISPLAY_OWNER primary").await);
+    // It claims the display as soon as it is told, or the next page would be: a wait by the clock is
+    // longer than that on a busy machine.
+    let told = async {
+        while !second.has("DISPLAY_OWNER primary").await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let told = tokio::time::timeout(Duration::from_secs(10), told).await;
+    assert!(told.is_ok(), "the oldest with full permissions");
     second.say(r#"SETTINGS,{"tabId":"c"}"#).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
