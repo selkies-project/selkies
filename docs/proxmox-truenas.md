@@ -264,11 +264,12 @@ in the file. Docker starts both again with TrueNAS.
   page shows the shutdown, the firmware, and the boot. When the host stops and
   starts the machine, the page waits and returns by itself.
 - **New devices:** what the page offers (sound, uploads, the webcam) is what the
-  machine had when Selkies first connected. After adding devices to it, restart
-  Selkies once: `systemctl restart selkies-vm@100`, or
-  `docker compose restart selkies`.
-- **Webcam on TrueNAS:** add this to the machine's arguments, and restart Selkies
-  once:
+  machine had when Selkies first connected. After adding devices to it, first
+  stop and start the machine from the host, since a restart from inside the guest
+  keeps the old QEMU. Then restart Selkies once:
+  `systemctl restart selkies-vm@100`, or `docker compose restart selkies`.
+- **Webcam on TrueNAS:** add this to the machine's arguments, stop and start the
+  machine, and then restart Selkies once:
 
   ```text
   -chardev dbus,id=selkies_cam,name=org.qemu.usbredir.webcam -device usb-redir,chardev=selkies_cam,bus=selkies_usb.0
@@ -310,7 +311,8 @@ whatever else looks at it finds a normal screen and not the shape of a phone.
 `SELKIES_RUN_AFTER_CONNECT` and `SELKIES_RUN_AFTER_DISCONNECT` run beside
 Selkies, not in the guest, and Selkies may not reach the guest's system. So a
 third process does, through the QEMU guest agent (`qemu-guest-agent` in the
-guest, and on Proxmox `qm set 100 --agent 1`), and Selkies only tells it whether
+guest, and on Proxmox `qm set 100 --agent 1`, which takes effect when the machine
+is next stopped and started), and Selkies only tells it whether
 somebody is there. Both commands are needed: a window that returns with its old
 size is no change to the guest.
 
