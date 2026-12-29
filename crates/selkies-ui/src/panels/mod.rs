@@ -19,7 +19,7 @@ pub mod stream;
 
 use serde_json::json;
 
-use crate::contract::{SessionRole, UiCommand};
+use crate::contract::{SessionRole, UiCommand, UiShellId};
 use crate::i18n::Translator;
 use crate::icons::ui as icon;
 use crate::state::{PageTool, UiState};
@@ -286,13 +286,38 @@ impl<'a> Make<'a> {
                     sub: String::new(),
                 };
                 let why = self.s.barred(key, word).map_or("", |why| self.t.t(why));
-                Node::new(format!("set:{key}:{word}"), label(word), what)
-                    .acting(Act::Set(key, value))
-                    .disabled_if(!why.is_empty() && word != now)
-                    .with_hint(why)
-                    .sharing(58.0)
+                Node::new(
+                    format!("set:{key}:{word}"),
+                    self.with(label(word), &[why]),
+                    what,
+                )
+                .acting(Act::Set(key, value))
+                .disabled_if(!why.is_empty())
+                .with_hint(why)
+                .sharing(58.0)
             })
             .collect()
+    }
+
+    /// `name`, and what is to be said of it in brackets, as the sidebar's lists have it. The other
+    /// looks have small buttons in their place, which say it as they are pointed at.
+    pub(super) fn with(&self, name: String, says: &[&str]) -> String {
+        let says: Vec<&str> = says.iter().copied().filter(|one| !one.is_empty()).collect();
+        if says.is_empty() || self.s.active_shell != UiShellId::Classic {
+            return name;
+        }
+        format!("{name} ({})", says.join(", "))
+    }
+
+    /// What there is to say of a transport: that it is a trial, and why it cannot be used here.
+    pub(super) fn of_transport(&self, mode: &str) -> [&str; 2] {
+        let trial = if mode == "webtransport" {
+            self.t.t("streamingModes.experimental")
+        } else {
+            ""
+        };
+        let why = self.s.device.barred.get(mode);
+        [trial, why.map_or("", |key| self.t.t(key))]
     }
 
     /// A setting picked from a few, all in sight.

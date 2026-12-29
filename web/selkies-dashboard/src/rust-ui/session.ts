@@ -18,8 +18,9 @@
 import type { DisplayChoice } from '@/panels/tools';
 import type { Translucency } from '@/layouts/actions';
 import type { DashboardState } from '@/state/dashboard';
-import type { StreamSettings } from '@/state/settings';
+import { canPlayEncoder, type StreamSettings } from '@/state/settings';
 import { setHideOnBlur } from '@/state/hide-on-blur';
+import { t } from '@/i18n';
 import { getPrefixedKey, isMobileClient, storeItem, storedBool, type ServerSettings } from '@/utils';
 import type { PlayerChoice, PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { numberOr, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
@@ -171,6 +172,8 @@ export function deviceOf({ dashboard: d, settings: s }: Session): WasmDevice {
     touch: d.isTouch,
     mobile: isMobileClient,
     address: shareablePageURL(),
+    unplayable: s.encoderOptions.filter((encoder) => !canPlayEncoder(encoder, s.isWebrtc)),
+    transport_note: s.webTransportMissing === null ? '' : t(`streamingModes.missing.${s.webTransportMissing}`),
   };
 }
 

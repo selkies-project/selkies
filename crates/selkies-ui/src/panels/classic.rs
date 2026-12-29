@@ -15,7 +15,7 @@ use crate::contract::{DisplayMode, SessionRole, UiCommand};
 use crate::icons::ui as icon;
 use crate::state::{PageTool, StatsOverlayMode, Told, UiState};
 use crate::theme::Translucency;
-use crate::tree::{Act, Node, Tone, What, Width, clean};
+use crate::tree::{Act, Node, Prose, Tone, What, Width, clean};
 
 /// The sidebar header: brand wordmark on the left, header menu button on the right, and an
 /// explicit close button when a narrow touch screen leaves no room for a handle beside the drawer.
@@ -386,37 +386,21 @@ fn transport_select(make: &Make<'_>) -> Option<Node> {
         .modes
         .iter()
         .map(|mode| {
-            let why = make
-                .s
-                .device
-                .barred
-                .get(mode)
-                .map_or("", |key| make.t.t(key));
+            let says = make.of_transport(mode);
+            let why = says[1];
             make.pick(
                 format!("set:transport:{mode}"),
-                known_as(mode),
+                make.with(known_as(mode), &says),
                 *mode == now,
             )
             .acting(Act::Set("transport", json!(mode)))
-            .disabled_if(!why.is_empty() && *mode != now)
-            .with_hint(why)
+            .disabled_if(!why.is_empty())
+            .with_hint(if why.is_empty() { says[0] } else { why })
         })
         .collect();
     if picks.len() <= 1 {
         return None;
     }
-    let hint = match in_use {
-        Some(now_use) if now_use.fell_back => make.t.t("transport.fellBack").to_owned(),
-        Some(now_use) if now_use.is_not_offered() => {
-            let names = [known_as(&now_use.picked), known_as(&now_use.carries)];
-            let vars = [
-                ("picked", names[0].as_str()),
-                ("carries", names[1].as_str()),
-            ];
-            make.t.t_fmt("client.notOffered", &vars)
-        }
-        _ => make.t.t("transport.everybody").to_owned(),
-    };
     Some(
         make.list(
             "list:transport",
@@ -424,7 +408,7 @@ fn transport_select(make: &Make<'_>) -> Option<Node> {
             known_as(&now),
             picks,
         )
-        .with_hint(hint)
+        .with_hint(make.t.t("transport.everybody"))
         .wide(Width::Full),
     )
 }
@@ -434,6 +418,7 @@ fn transport_select(make: &Make<'_>) -> Option<Node> {
 fn video_rows(make: &Make<'_>) -> Vec<Node> {
     let rows = [
         transport_select(make),
+        stream::other_transport(make).map(|says| Node::text("transport:note", says, Prose::Body)),
         make.select("encoder", "sections.video.encoderLabel", known_as)
             .map(|n| n.wide(Width::Full)),
         make.select("webcam_encoder", "sections.video.webcamEncoderLabel", |w| {

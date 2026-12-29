@@ -624,7 +624,13 @@ impl UiState {
 
     /// The key of the string that says why a word of a choice cannot be picked on this device.
     pub fn barred(&self, key: &str, word: &str) -> Option<&'static str> {
-        (key == "encoder" && !self.plays(word)).then_some("client.noDecoderHere")
+        if key != "encoder" {
+            return None;
+        }
+        if self.device.unplayable.iter().any(|one| one == word) {
+            return Some("sections.video.encoderUnsupported");
+        }
+        (!self.plays(word)).then_some("client.noDecoderHere")
     }
 
     /// The words a setting is picked from.

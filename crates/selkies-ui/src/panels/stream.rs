@@ -14,26 +14,31 @@ use crate::presets::QualityPreset;
 use crate::rules::RESOLUTIONS;
 use crate::tree::{Act, Node, Prose, What, clean};
 
+/// Why the session runs over another transport than the one that was picked, where it does.
+pub(super) fn other_transport(make: &Make<'_>) -> Option<String> {
+    if !make.s.device.transport_note.is_empty() {
+        return Some(clean(&make.s.device.transport_note));
+    }
+    let now = make.s.transport_in_use.as_ref()?;
+    if now.fell_back {
+        return Some(make.t.t("transport.fellBack").to_owned());
+    }
+    let names = [known_as(&now.picked), known_as(&now.carries)];
+    let vars = [("picked", &*names[0]), ("carries", &*names[1])];
+    now.is_not_offered()
+        .then(|| make.t.t_fmt("client.notOffered", &vars))
+}
+
 /// The picture: presets, its format, and what it costs.
 pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
     let format = [
         transport(make),
-        transport(make).map(|_| {
-            let in_use = make.s.transport_in_use.as_ref();
-            let says = match in_use {
-                Some(now) if now.fell_back => make.t.t("transport.fellBack").to_owned(),
-                Some(now) if now.is_not_offered() => {
-                    let names = [known_as(&now.picked), known_as(&now.carries)];
-                    let vars = [
-                        ("picked", names[0].as_str()),
-                        ("carries", names[1].as_str()),
-                    ];
-                    make.t.t_fmt("client.notOffered", &vars)
-                }
-                _ => make.t.t("transport.everybody").to_owned(),
-            };
-            Node::text("transport:says", says, Prose::Body)
-        }),
+        other_transport(make)
+            .or_else(|| {
+                let everybody = make.t.t("transport.everybody");
+                transport(make).map(|_| everybody.to_owned())
+            })
+            .map(|says| Node::text("transport:says", says, Prose::Body)),
         make.choice("encoder", "sections.video.encoderLabel", known_as),
         make.select(
             "webcam_encoder",
@@ -128,20 +133,16 @@ fn transport(make: &Make<'_>) -> Option<Node> {
         .modes
         .iter()
         .map(|mode| {
-            let why = make
-                .s
-                .device
-                .barred
-                .get(mode)
-                .map_or("", |key| make.t.t(key));
+            let says = make.of_transport(mode);
+            let why = says[1];
             make.pick(
                 format!("set:transport:{mode}"),
-                known_as(mode),
+                make.with(known_as(mode), &says),
                 *mode == now,
             )
             .acting(Act::Set("transport", json!(mode)))
-            .disabled_if(!why.is_empty() && *mode != now)
-            .with_hint(why)
+            .disabled_if(!why.is_empty())
+            .with_hint(if why.is_empty() { says[0] } else { why })
             .sharing(96.0)
         })
         .collect();

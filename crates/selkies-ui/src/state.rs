@@ -2108,6 +2108,10 @@ pub struct Device {
     pub mobile: bool,
     /// The page's address as it is handed to others, or empty where the host is none.
     pub address: String,
+    /// The encoders a page's browser does not play.
+    pub unplayable: Vec<String>,
+    /// Why the page does without the WebTransport its server is in, or empty where it does not.
+    pub transport_note: String,
 }
 
 impl Default for Device {
@@ -2128,6 +2132,8 @@ impl Default for Device {
             touch: false,
             mobile: false,
             address: String::new(),
+            unplayable: Vec::new(),
+            transport_note: String::new(),
         }
     }
 }

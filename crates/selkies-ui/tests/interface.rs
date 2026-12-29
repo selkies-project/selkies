@@ -3205,3 +3205,64 @@ fn a_phone_is_told_of_the_pad_on_its_screen() {
     let drawn = said(true, true);
     assert!(phone != desktop && drawn != phone && drawn != desktop);
 }
+
+#[test]
+fn a_session_over_another_transport_than_the_picked_one_says_why() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 0);
+        let why = ui.state.translator().t("transport.fellBack").to_owned();
+        let says = |ui: &SelkiesUi| ui.scene().items().any(|item| item.node.name == why);
+        assert!(!says(&ui), "{look}");
+        ui.state.transport_in_use = Some(TransportUse {
+            picked: "webtransport".to_owned(),
+            carries: "websockets".to_owned(),
+            fell_back: true,
+            ..TransportUse::default()
+        });
+        ui.mark_dirty();
+        ui.rebuild();
+        assert!(says(&ui), "{look}");
+    }
+}
+
+#[test]
+fn an_encoder_the_browser_does_not_play_cannot_be_picked() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 0);
+        ui.state.device.unplayable = vec!["h265enc".to_owned()];
+        ui.state.device.modes.push("webtransport".to_owned());
+        ui.mark_dirty();
+        ui.rebuild();
+        let says = |ui: &SelkiesUi, id: &str| {
+            let node = &ui
+                .scene()
+                .find(id)
+                .unwrap_or_else(|| panic!("{look}: {id}"))
+                .node;
+            (node.disabled, format!("{} {}", node.name, node.hint))
+        };
+        if look == UiShellId::Classic {
+            let _ = press(&mut ui, "list:encoder");
+        }
+        let (off, words) = says(&ui, "set:encoder:h265enc");
+        assert!(
+            off && words.contains("Unsupported Browser"),
+            "{look}: {words}"
+        );
+        assert!(!says(&ui, "set:encoder:h264enc").0, "{look}");
+        if look == UiShellId::Classic {
+            ui.state.open_list = "list:transport".to_owned();
+            ui.mark_dirty();
+            ui.rebuild();
+        }
+        let (off, words) = says(&ui, "set:transport:webtransport");
+        assert!(!off && words.contains("experimental"), "{look}: {words}");
+        // Not the one the server starts with either, where the browser has none.
+        let why = "transport.noWebTransport".to_owned();
+        ui.state.device.barred = [("webtransport".to_owned(), why)].into();
+        let _ = ui.state.set("transport", json!("webtransport"));
+        ui.mark_dirty();
+        ui.rebuild();
+        assert!(says(&ui, "set:transport:webtransport").0, "{look}");
+    }
+}

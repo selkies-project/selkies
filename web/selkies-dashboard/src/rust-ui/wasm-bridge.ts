@@ -338,6 +338,10 @@ export interface WasmDevice {
   touch: boolean;
   /** The page's address as it is handed to others. */
   address: string;
+  /** The encoders this browser does not play. */
+  unplayable: string[];
+  /** Why the page does without the WebTransport its server is in, or empty where it does not. */
+  transport_note: string;
 }
 
 /** A figure, a row, or a meter as the page words it. */
