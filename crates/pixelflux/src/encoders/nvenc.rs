@@ -2181,6 +2181,22 @@ fn nvenc_level(
     }
 }
 
+/// The decoded picture buffer, in frames, `level` admits for a `width` x `height` stream of
+/// `codec`. An HEVC picture is counted in whole coding tree blocks, as [`nvenc_level`] counts it:
+/// 3300x2000 is under three quarters of 5.x's MaxLumaPs by its own samples and over them by its
+/// blocks, and the driver refuses the larger buffer as an invalid level.
+fn nvenc_dpb_frames(codec: Codec, level: u32, width: u32, height: u32) -> u32 {
+    match codec {
+        Codec::H265 => h265_dpb_frames(
+            level,
+            width.next_multiple_of(32),
+            height.next_multiple_of(32),
+        ),
+        Codec::Av1 => AV1_REFERENCES,
+        _ => h264_dpb_frames(level, width, height),
+    }
+}
+
 impl NvencEncoder {
     /// Resolve EGL at runtime rather than link against it, so one binary boots even on hosts
     /// without EGL — it is needed only by the zero-copy dmabuf path — and reach the
@@ -2886,11 +2902,7 @@ impl NvencSession {
         };
         let level = level_at(NVENC_AV1_WEIGHTED.load(Ordering::Relaxed));
         let weighted_level = level_at(true);
-        let dpb = match codec {
-            Codec::H265 => h265_dpb_frames(level, width, height),
-            Codec::Av1 => AV1_REFERENCES,
-            _ => h264_dpb_frames(level, width, height),
-        };
+        let dpb = nvenc_dpb_frames(codec, level, width, height);
         let dpb = if codec == Codec::Av1 {
             dpb
         } else {
@@ -3312,11 +3324,7 @@ impl NvencSession {
     /// takes admits for this codec.
     fn dpb_frames_at(&self, width: u32, height: u32, fps: u32) -> u32 {
         let level = self.level_for(width, height, fps);
-        match self.codec {
-            Codec::H265 => h265_dpb_frames(level, width, height),
-            Codec::Av1 => AV1_REFERENCES,
-            _ => h264_dpb_frames(level, width, height),
-        }
+        nvenc_dpb_frames(self.codec, level, width, height)
     }
 
     /// The frame the last encoded frame predicted from.
@@ -7398,6 +7406,50 @@ pub(crate) mod gpu_tests {
         assert_eq!(wire_dims(&pkt), (1920, 1080));
     }
 
+    /// The driver takes the decoded picture buffer declared for an HEVC picture whose coding tree
+    /// blocks pass three quarters of a level's MaxLumaPs where its own samples do not, at a
+    /// session's start and at a resize in place. Ignored by default.
+    #[test]
+    #[ignore]
+    fn gpu_hevc_opens_where_the_blocks_pass_a_buffer_step() {
+        for (w, h) in [(1600, 1040), (3300, 2000), (3302, 2000), (2560, 2600)] {
+            let mut s = settings(w, h, 60.0);
+            s.codec = Codec::H265;
+            let mut enc = host_session(&s).unwrap_or_else(|e| panic!("open {w}x{h}: {e}"));
+            enc.encode_cpu_argb(
+                &frame(w as usize, h as usize, 10),
+                w as usize * 4,
+                0,
+                25,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("encode {w}x{h}: {e}"));
+
+            // A session holds its first size's buffer at most, so it starts at a small one.
+            let mut s = settings(1280, 720, 60.0);
+            s.codec = Codec::H265;
+            let mut enc = host_session(&s).expect("NVENC init");
+            enc.encode_cpu_argb(&frame(1280, 720, 10), 1280 * 4, 0, 25, true)
+                .expect("encode 720p");
+            if w as u32 > enc.init_params.maxEncodeWidth
+                || h as u32 > enc.init_params.maxEncodeHeight
+            {
+                continue;
+            }
+            (s.width, s.height) = (w, h);
+            enc.reconfigure_resolution(&s)
+                .unwrap_or_else(|e| panic!("resize to {w}x{h}: {e}"));
+            enc.encode_cpu_argb(
+                &frame(w as usize, h as usize, 40),
+                w as usize * 4,
+                1,
+                25,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("encode {w}x{h} after the resize: {e}"));
+        }
+    }
+
     /// A session told to keep one reference frame (`video_reference_frames`) declares a decoded
     /// picture buffer of one, H.264 and H.265 alike, and keeps no anchor; AV1 keeps its eight.
     /// Ignored by default.
@@ -11207,6 +11259,26 @@ mod decision_tests {
         assert_eq!(nvenc_headroom(6000, 4096, Some(8192)), 6000);
         assert_eq!(nvenc_headroom(1920, 4096, None), 4096);
         assert_eq!(nvenc_headroom(1920, 4096, Some(2048)), 2048);
+    }
+
+    /// The HEVC buffer follows the picture's coding tree blocks, as its level does: a step below
+    /// by the samples and above by the blocks takes the smaller buffer.
+    #[test]
+    fn nvenc_hevc_buffer_counts_whole_blocks() {
+        for (w, h, frames) in [
+            (1600, 1040, 5),
+            (3300, 1970, 7),
+            (3300, 2000, 5),
+            (2560, 2600, 5),
+            (3840, 2160, 5),
+        ] {
+            let level = nvenc_level(Codec::H265, w, h, 60, 0, true);
+            assert_eq!(
+                nvenc_dpb_frames(Codec::H265, level, w, h),
+                frames,
+                "{w}x{h} at {level}"
+            );
+        }
     }
 
     /// H.264 and HEVC advertise the current geometry's level, so a decoder that gates on the
