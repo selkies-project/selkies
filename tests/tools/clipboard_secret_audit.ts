@@ -243,7 +243,7 @@ const letGo = async (incoming: IncomingClipboard): Promise<void> => {
     await settle();
     const landed = local.text === lines;
     // Chromium on Windows keeps text with CRLF line ends.
-    local.text = lines.replace('\n', '\r\n');
+    local.text = lines.replaceAll('\n', '\r\n');
     await letGo(incoming);
     check('and so is one of several lines that Windows keeps with CRLF line ends', landed && local.text === '', JSON.stringify(local.text));
 
