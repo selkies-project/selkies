@@ -29,6 +29,7 @@ import { REPO, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
 import { noisePng } from '../lib/png.ts';
+import { rustIsOpen, rustOpen, rustReach } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 /** The assembled web bundle, the only one with the interface's module in it (`scripts/ci/build-web.sh`). */
@@ -771,6 +772,71 @@ async function beside(host: Host, engine: Engine): Promise<Checks> {
     return res;
 }
 
+/** The ways in and out by key, and a dialog of the page's own over a look that has the whole window. */
+async function ways(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-ways');
+    const browser = await launchBrowser('chromium');
+    try {
+        for (const look of ['classic', 'tactile']) {
+            const { url } = await host.start({ label: `ways-${look}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: look } });
+            const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            const page = await ctx.newPage();
+            await page.goto(`${url}/`, { waitUntil: 'load' });
+            await waitWsVideo(page, 45);
+            await shows(page, 'activator');
+            const at = (): Promise<string> => ev(page, 'document.activeElement?.id ?? ""');
+            /** The keys that reach the session while `act` runs. */
+            const typed = async (...presses: string[]): Promise<string> => {
+                await ev(page, 'window.__wireSent = []');
+                for (const key of presses) await page.keyboard.press(key);
+                await sleep(500);
+                return (await ev<string[]>(page, 'window.__wireSent')).filter((text) => text.startsWith('kd,')).join(' ');
+            };
+            const opened = (): Promise<boolean> => shows(page, 'close_dashboard').then(async (there) => there || await find(page, 'classic:menu') !== undefined);
+            await ev(page, "document.getElementById('overlayInput').focus()");
+            await page.keyboard.press('Control+Alt+Shift+M');
+            res.check(`${look}: the hotkey with Alt opens it`, await opened());
+            res.check(`${look}: and leads the keyboard in, which the session does not have then`, await typed('Tab', 'Tab') === '' && await at() !== 'overlayInput');
+            await page.keyboard.press('Control+Alt+Shift+M');
+            const back = await typed('a');
+            res.check(`${look}: pressed again it gives it back`, back === 'kd,97', back);
+            // Whatever shuts it, what was typed in the clipboard's box is sent.
+            await ev(page, "window.__texts = []; window.addEventListener('message', (e) => { if (e.data?.type === 'clipboardUpdateFromUI') window.__texts.push(e.data.text); })");
+            for (const key of ['Escape', 'Control+Shift+M']) {
+                const box = await rustReach(page, 'clipboard:box');
+                await box?.fill(`typed before ${key}`);
+                await page.keyboard.press(key);
+                await sleep(600);
+                const texts = await ev<string[]>(page, 'window.__texts');
+                res.check(`${look}: ${key} sends what was typed in the clipboard's box`, texts.at(-1) === `typed before ${key}`, texts);
+            }
+            // An application of the session asks for a file while the interface is open.
+            await ev(page, "window.__answers = []; window.addEventListener('message', (e) => { if (e.data?.type === 'fileDialogAnswer') window.__answers.push(e.data.action); })");
+            const ask = (id: string): Promise<void> => ev(page, `window.postMessage({ type: 'fileDialog', request: { id: '${id}', mode: 'open', title: 'Open', accept_label: 'Open', name: '', multiple: false, directory: false, accept: [] } }, window.location.origin)`);
+            const dialog = page.locator('[data-slot="dialog-content"]');
+            await rustOpen(page);
+            await ask('clicked');
+            await dialog.waitFor({ timeout: 5000 });
+            await sleep(400);
+            const button = await dialog.locator('button:has-text("Cancel")').boundingBox();
+            if (button) await page.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+            res.check(`${look}: the page's dialog over it takes the pointer`, await until(async () => (await ev<string[]>(page, 'window.__answers')).join() === 'cancel'), await ev(page, 'window.__answers'));
+            await ask('escaped');
+            await dialog.waitFor({ timeout: 5000 });
+            await sleep(400);
+            res.check(`${look}: and the keyboard, Escape for one`, await typed('Escape') === '' && await until(async () => (await ev<string[]>(page, 'window.__answers')).length === 2));
+            res.check(`${look}: and the interface stays open under it`, await rustIsOpen(page));
+            await ctx.close();
+            await host.stop();
+        }
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** Without its module the page has the usual dashboard, and says so. */
 async function missing(host: Host): Promise<Checks> {
     const res = new Checks('rust-interface-missing');
@@ -803,6 +869,29 @@ async function viewer(host: Host): Promise<Checks> {
         const page = await ctx.newPage();
         await page.goto(`${url}/?view=1`, { waitUntil: 'load' });
         await video(page, 'websockets');
+        await shows(page, 'activator');
+        await sleep(500);
+        // A viewer's stream takes no key, so Tab leaves it.
+        const walked = async (): Promise<string> => {
+            await page.keyboard.press('Tab');
+            await sleep(300);
+            return ev(page, "document.activeElement?.dataset?.id ?? ''");
+        };
+        const reached = await walked() || await walked() || await walked();
+        const ring = await ev<boolean>(page, `(() => {
+            const handle = document.activeElement.getBoundingClientRect();
+            return [...document.querySelectorAll('#dashboard-root div')].some((el) => {
+                const [r, style] = [el.getBoundingClientRect(), getComputedStyle(el)];
+                return style.outlineStyle === 'solid' && r.width > 0 && Math.abs(r.x - handle.x) < 2 && Math.abs(r.y - handle.y) < 2;
+            });
+        })()`);
+        res.check('which shows that it has the focus', ring);
+        await page.keyboard.press('Enter');
+        res.check('Tab finds its handle, and Enter opens it', reached === 'activator' && await shows(page, 'close_dashboard'), reached);
+        const inside = [await walked(), await walked()];
+        res.check('where Tab goes on', inside.every((id) => id !== '' && id !== 'activator') && inside[0] !== inside[1], inside);
+        await page.keyboard.press('Escape');
+        res.check('Escape shuts it', await shows(page, 'close_dashboard', true));
         res.check('it opens', await open(page));
         const ids = (await controls(page)).map((c) => c.id);
         const session = ids.filter((id) => /^(stream:|preset:|files:|apps:|set:(video|audio_bit|encoder|framerate|transport))/.test(id));
@@ -990,6 +1079,15 @@ for (const engine of ENGINES) {
         }
     });
 }
+
+test('ways', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await ways(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
 
 test('missing', async () => {
     const host = new Host(suiteOf(import.meta.filename));

@@ -24,7 +24,7 @@ import { getPrefixedKey, storeItem, storedBool, type ServerSettings } from '@/ut
 import type { PlayerChoice, PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { numberOr, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
-import { isMacDesktop } from '../../../selkies-web-core/lib/util.ts';
+import { isApplePlatform, isMacDesktop } from '../../../selkies-web-core/lib/util.ts';
 import type { PageNotices } from './page-notices';
 import type { WasmDevice } from './wasm-bridge';
 
@@ -159,6 +159,7 @@ export function deviceOf({ dashboard: d, settings: s }: Session): WasmDevice {
   return {
     browser: true,
     macos: isMacDesktop(),
+    apple: isApplePlatform(),
     density: window.devicePixelRatio || 1,
     refresh: s.displayFramerate,
     modes: s.streamModeOptions.map((mode) => mode.value),

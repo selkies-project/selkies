@@ -955,6 +955,10 @@ impl SelkiesUi {
             }
             UiInput::KeyPress { key, mods } => self.key(*key, *mods),
             UiInput::PadPress(button) => self.pad(*button),
+            // Who opens it by key or by voice goes on in it.
+            UiInput::Use { id } if id == "activator" && !self.state.dashboard_open => {
+                self.lead_keyboard()
+            }
             UiInput::Use { id } => self.use_by_name(id, None),
             UiInput::SlideTo { id, at } => self.use_by_name(id, Some(*at)),
             UiInput::FocusOn { id } => {

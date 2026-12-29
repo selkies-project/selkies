@@ -40,6 +40,9 @@ const ELEMENTS: Readonly<Record<string, readonly [keyof HTMLElementTagNameMap, s
 /** The roles whose state is not `aria-checked`, by the attribute it is. */
 const STATES: Readonly<Record<string, string>> = { button: 'aria-expanded', toggle: 'aria-pressed', tab: 'aria-current' };
 
+/** What the interface is opened by: the one element Tab finds, for who is not in the stream, which takes every key. */
+const HANDLE = 'activator';
+
 /** What a slider's track is divided in. */
 const STEPS = 100;
 
@@ -61,6 +64,8 @@ export class SpokenInterface {
   private readonly root: HTMLDivElement;
   /** What is said at once. It is there all along: a screen reader does not say what a region holds as it comes up. */
   private readonly live: HTMLDivElement;
+  /** Shows where the focus is while the handle has it, which the interface draws only for a control it has the keyboard for. */
+  private readonly ring: HTMLDivElement;
   private readonly elements = new Map<string, HTMLElement>();
   private timer: number | null = null;
 
@@ -86,7 +91,15 @@ export class SpokenInterface {
     this.live = document.createElement('div');
     this.live.setAttribute('role', 'status');
     Object.assign(this.live.style, { position: 'fixed', width: '1px', height: '1px', overflow: 'clip', opacity: '0', pointerEvents: 'none' });
-    canvas.before(this.root, this.live);
+    this.ring = document.createElement('div');
+    this.ring.hidden = true;
+    Object.assign(this.ring.style, {
+      position: 'fixed', borderRadius: '6px', outline: '2px solid var(--ring)', outlineOffset: '1px', boxShadow: '0 0 0 1px var(--background)',
+      pointerEvents: 'none', zIndex: '2051',
+    });
+    canvas.before(this.root, this.live, this.ring);
+    this.root.addEventListener('focusin', () => { this.ringed(); });
+    this.root.addEventListener('focusout', () => { this.ring.hidden = true; });
     this.root.addEventListener('focusin', (event) => { this.focused(event.target); });
     this.root.addEventListener('input', (event) => { this.slid(event.target); });
   }
@@ -96,6 +109,16 @@ export class SpokenInterface {
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.root.remove();
     this.live.remove();
+    this.ring.remove();
+  }
+
+  /** Puts the ring round the handle while it is reached by key. */
+  private ringed(): void {
+    const handle = this.elements.get(HANDLE);
+    this.ring.hidden = !handle || handle !== document.activeElement || !handle.matches(':focus-visible') || this.bridge.inputCaptured();
+    if (!handle || this.ring.hidden) return;
+    const { left, top, width, height } = handle.style;
+    Object.assign(this.ring.style, { left, top, width, height });
   }
 
   /** Has the elements follow the interface, once it has settled. */
@@ -162,6 +185,7 @@ export class SpokenInterface {
     }
     this.focus = words.focus;
     this.takeFocus();
+    this.ringed();
     this.followed((id) => this.elements.has(id));
   }
 
@@ -170,7 +194,8 @@ export class SpokenInterface {
     const active = document.activeElement;
     const here = this.root.contains(active);
     if (!this.bridge.inputCaptured()) {
-      if (here) focusStream();
+      // The handle is reached by key from the page, and keeps what it has.
+      if (here && active !== this.elements.get(HANDLE)) focusStream();
       return;
     }
     const element = this.focus === null ? undefined : this.elements.get(this.focus);
@@ -223,6 +248,7 @@ export class SpokenInterface {
     if (role === 'group' && parent.getAttribute('aria-label') === words) element.removeAttribute('aria-label');
     put(element, 'aria-description', hint);
     put(element, 'aria-disabled', node.disabled ? 'true' : '');
+    if (node.id === HANDLE) element.tabIndex = this.bridge.inputCaptured() ? -1 : 0;
     if (node.on !== null) element.setAttribute(STATES[role] ?? 'aria-checked', String(node.on));
   }
 }

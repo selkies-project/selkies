@@ -323,6 +323,8 @@ function isWords(value: unknown): value is WasmWords {
 export interface WasmDevice {
   browser: boolean;
   macos: boolean;
+  /** Whether its keyboard is one of Apple's, as an iPad's is too. */
+  apple: boolean;
   density: number;
   refresh: number | null;
   modes: string[];

@@ -1066,6 +1066,7 @@ pub static SUITES: &[Suite] = &[
             "phone",
             "touched",
             "drawer",
+            "ways",
             "truth",
             "crisp",
             "displays-2",

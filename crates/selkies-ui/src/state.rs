@@ -2082,6 +2082,8 @@ pub struct Device {
     pub browser: bool,
     /// Whether it is a Mac.
     pub macos: bool,
+    /// Whether its keyboard is one of Apple's, as an iPad's is too.
+    pub apple: bool,
     /// Physical pixels per logical one.
     pub density: f64,
     /// The display's refresh in whole frames per second, once measured.
@@ -2111,6 +2113,7 @@ impl Default for Device {
         Self {
             browser: false,
             macos: false,
+            apple: false,
             density: 1.0,
             refresh: None,
             modes: vec!["websockets".to_owned(), "webrtc".to_owned()],

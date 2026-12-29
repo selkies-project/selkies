@@ -20,15 +20,16 @@ use crate::tree::{Act, Node, Prose, Tone, What, Width, clean};
 pub const OPENS: &str = "Ctrl + Shift + M";
 
 /// The chords the client keeps to itself, with the key of what each does.
-const CHORDS: [(&str, &str); 5] = [
+const CHORDS: [(&str, &str); 6] = [
     ("sections.shortcuts.fullscreen", "Ctrl + Shift + F"),
     ("sections.shortcuts.gamingMode", "Ctrl + Shift + X"),
     ("sections.shortcuts.openMenu", OPENS),
-    ("sections.shortcuts.toggleGamepad", "Ctrl + Shift + G"),
     (
-        "sections.shortcuts.pointerLock",
-        "Ctrl + Shift + Left Click",
+        "sections.shortcuts.focusDashboard",
+        "Ctrl + Alt + Shift + M",
     ),
+    ("sections.shortcuts.toggleGamepad", "Ctrl + Shift + G"),
+    ("sections.shortcuts.pointerLock", "Ctrl + Shift"),
 ];
 
 /// How high and how wide the picture sent to the clipboard is shown at most.
@@ -38,8 +39,12 @@ const PICTURE_WIDE: f32 = 200.0;
 /// How much of a long text the clipboard's box draws, in characters.
 const BOX_SHOWS: usize = 600;
 
-/// The chords of a page alone: the program draws no gamepad.
-const PAGES: [&str; 1] = ["sections.shortcuts.toggleGamepad"];
+/// The chords of a page alone: the program draws no gamepad, and its interface has the keyboard while
+/// it is open.
+const PAGES: [&str; 2] = [
+    "sections.shortcuts.toggleGamepad",
+    "sections.shortcuts.focusDashboard",
+];
 
 /// Gamepads, touch, keyboard, pointer, and the chords.
 pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
@@ -472,7 +477,19 @@ pub(super) fn shortcuts_rows(make: &Make<'_>) -> Vec<Node> {
                 (_, true) => *name == "sections.shortcuts.openMenu",
                 _ => !PAGES.contains(name),
             })
-            .map(|&(name, chord)| line(make, name, chord.to_owned(), None)),
+            .map(|&(name, chord)| {
+                let chord = match name {
+                    "sections.shortcuts.pointerLock" => {
+                        format!("{chord} + {}", make.t.t("sections.shortcuts.leftClick"))
+                    }
+                    // The one VoiceOver leaves alone.
+                    "sections.shortcuts.focusDashboard" if s.device.apple => {
+                        chord.replace("Alt", "Cmd")
+                    }
+                    _ => chord.to_owned(),
+                };
+                line(make, name, chord, None)
+            }),
     );
     rows
 }

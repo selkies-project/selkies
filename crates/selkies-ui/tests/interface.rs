@@ -982,7 +982,8 @@ fn the_chords_that_are_listed_are_those_the_device_has() {
     };
     assert_eq!(listed(false, phone), ["openMenu"]);
     let page = listed(true, SelkiesUi::demo_web().state.snapshot.capabilities);
-    assert!(page.contains(&"toggleGamepad".to_owned()) && page.len() == 6);
+    let own = ["focusDashboard", "toggleGamepad"].map(str::to_owned);
+    assert!(own.iter().all(|chord| page.contains(chord)) && page.len() == 7);
 }
 
 #[test]
@@ -3080,4 +3081,64 @@ fn without_a_graphics_card_the_window_is_drawn_on_all_its_pixels() {
         assert!(finer > 2000, "{look}: {finer}");
         assert!(far < 1280 * 720 / 100, "{look}: {far}");
     }
+}
+
+#[test]
+fn a_handle_used_by_key_or_by_voice_leads_into_the_interface() {
+    let handle = UiInput::Use {
+        id: "activator".to_owned(),
+    };
+    for look in LOOKS {
+        let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+        ui.state.dashboard_open = false;
+        ui.rebuild();
+        let _ = ui.handle_input(&handle);
+        assert!(ui.state.dashboard_open, "{look}");
+        assert!(
+            ui.wants_keyboard_capture(),
+            "{look}: what is typed now walks it"
+        );
+    }
+    // The handle of the one look that keeps it beside its open drawer shuts it.
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    let _ = ui.handle_input(&handle);
+    assert!(!ui.state.dashboard_open);
+}
+
+#[test]
+fn a_page_lists_the_way_to_the_interface_by_key_as_its_keyboard_has_it() {
+    let mut ui = open_at(
+        UiShellId::Tactile,
+        ViewportPreset::Desktop1080p.metrics(),
+        3,
+    );
+    let chord = |ui: &SelkiesUi, name: &str| {
+        let line = ui
+            .scene()
+            .find(&format!("line:sections.shortcuts.{name}"))
+            .map(|item| item.node.what.clone());
+        match line {
+            Some(What::Line { value, .. }) => Some(value),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        chord(&ui, "focusDashboard"),
+        None,
+        "a program has no such way"
+    );
+    ui.state.device.browser = true;
+    ui.rebuild();
+    let told = chord(&ui, "focusDashboard");
+    assert_eq!(told.as_deref(), Some("Ctrl + Alt + Shift + M"));
+    ui.state.device.apple = true;
+    ui.state.locale = Locale::Es;
+    ui.rebuild();
+    let told = chord(&ui, "focusDashboard");
+    assert_eq!(told.as_deref(), Some("Ctrl + Cmd + Shift + M"));
+    let click = chord(&ui, "pointerLock").expect("listed");
+    assert!(
+        !click.ends_with("Left Click"),
+        "{click}: in the user's language"
+    );
 }

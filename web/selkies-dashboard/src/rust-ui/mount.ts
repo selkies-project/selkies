@@ -147,6 +147,9 @@ function detectDarkMode(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+/** What the page itself lays over the interface: its dialogs, their menus, and what dims the page behind them (`index.css`). */
+const OVER = '[data-base-ui-portal], [data-slot="dialog-overlay"], [data-slot="dialog-content"]';
+
 /** Whether the browser is one of iOS or iPadOS. */
 const isIos = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-touch-callout', 'none');
 
@@ -581,6 +584,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     }
   };
 
+  /** Whether the interface is about to give the keyboard back, by a hotkey it has yet to hear of. */
+  let givesBack = false;
   coreBridge = new CoreBridge({
     bridge,
     canvas,
@@ -592,6 +597,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       spoken.sync();
     },
     onCaptureChange: (captured) => {
+      givesBack = false;
       onOpen(captured);
       syncGamepadPolling();
     },
@@ -863,6 +869,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     return true;
   };
 
+  /** Whether an event is on something of the page's own that lies over the interface, which has it to itself. */
+  const isOver = ({ target }: Event): boolean =>
+    activePointerId === null && touchStart === null && target instanceof Element && target.closest(OVER) !== null;
+
   /** Leaves the session a press on the stream, by whatever pointer, and the keyboard with it. */
   const letGo = (x: number, y: number): void => {
     if (bridge.pressedBeside()) coreBridge?.scheduleFrame();
@@ -876,7 +886,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       sessionHolds = false;
       if (isSessions(event)) return;
     }
-    if (isFields(event)) return;
+    if (isFields(event) || isOver(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (touchStart !== null) {
@@ -922,6 +932,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   const onPointerMove = (event: PointerEvent): void => {
     if (event.pointerType !== 'touch' && isSessions(event)) return;
     if (isFields(event)) return;
+    if (isOver(event)) {
+      syncCursor(HIT_PASS_THROUGH);
+      return;
+    }
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
@@ -965,7 +979,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const onPointerUp = (event: PointerEvent): void => {
     if (event.pointerType !== 'touch' && isSessions(event)) return;
-    if (isFields(event)) return;
+    if (isFields(event) || isOver(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
@@ -1034,7 +1048,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       if (event.type === 'mouseup' && event.buttons === 0) sessionHolds = false;
       return;
     }
-    if (isFields(event) || spoken.takes(event)) return;
+    if (isFields(event) || isOver(event) || spoken.takes(event)) return;
     // The page's own click, on a link it saves a file by or an input it asks for one with, which is nowhere on the screen.
     if (!event.isTrusted) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
@@ -1054,7 +1068,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onWheel = (event: WheelEvent): void => {
-    if (isSessions(event)) return;
+    if (isSessions(event) || isOver(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     const hit = bridge.hitTest(x, y);
     if (hit === HIT_PASS_THROUGH && activePointerId === null) return;
@@ -1072,7 +1086,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onTouchStart = (event: TouchEvent): void => {
-    if (isFields(event)) return;
+    if (isFields(event) || isOver(event)) return;
     // If PointerEvent already claimed this touch, only suppress browser pan/core forwarding.
     if (touchStart?.source === 'pointer') {
       if (event.touches.length !== 1) {
@@ -1099,7 +1113,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onTouchMove = (event: TouchEvent): void => {
-    if (isFields(event)) return;
+    if (isFields(event) || isOver(event)) return;
     if (!touchStart?.captured) return;
     event.stopImmediatePropagation();
     event.preventDefault();
@@ -1115,7 +1129,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onTouchEnd = (event: TouchEvent): void => {
-    if (isFields(event)) return;
+    if (isFields(event) || isOver(event)) return;
     if (touchStart?.source === 'pointer') {
       event.stopImmediatePropagation();
       // Preserve trusted user activation on touchend when summoning the mobile soft keyboard.
@@ -1159,7 +1173,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const onKeyDown = (event: KeyboardEvent): void => {
     // A soft key is the page's own event, and for the session.
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || isOver(event)) return;
     const mods = {
       ctrl: event.ctrlKey,
       shift: event.shiftKey,
@@ -1176,11 +1190,17 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     if (isMenuToggleChord && event.defaultPrevented) {
       // selkies-web-core already intercepted Ctrl+Shift+M and posted
       // `{ type: 'toggleDashboard' }`; avoid double-toggling the overlay.
+      // A key typed before that is heard is the session's already, if the
+      // interface is to give the keyboard back, which it does whenever it has it.
+      if (bridge.inputCaptured() && !event.repeat) {
+        givesBack = true;
+        focusStream();
+      }
       return;
     }
 
     // While the interface is shut, Ctrl+Shift+P is the session's, whose editors open their own palette with it.
-    const captured = bridge.inputCaptured();
+    const captured = bridge.inputCaptured() && !givesBack;
     const isGlobalChord =
       isMenuToggleChord ||
       (captured &&
