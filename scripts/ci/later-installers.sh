@@ -3,10 +3,10 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Packs two later installers around the programs of <directory>, a development build's, for the
-# checks of an upgrade on Windows: 255.0.0rc1 and the 255.0.0 that follows it. The version in the
-# fields Windows reads is made to match, which a release has and a development build has not. Both
-# have the same one there, as every pre-release and its release do.
+# Packs two later installers around the programs of <directory>, for the checks of an upgrade on
+# Windows: 255.0.0rc1 and the 255.0.0 that follows it. The version in the fields Windows reads,
+# zeros in a development build and a release's own in a release, is made to match. Both have the
+# same one there, as every pre-release and its release do.
 #
 # Usage: later-installers.sh <directory> <folder for the installers>
 set -eu
@@ -17,8 +17,8 @@ OUT="${2:?usage: later-installers.sh <directory> <folder for the installers>}"
 for program in "${DIR}"/*.exe "${DIR}"/*.dll; do
     [ -f "${program}" ] || continue
     # shellcheck disable=SC2016  # the expression is Perl's
-    perl -0777 -pi -e 's/(\xbd\x04\xef\xfe\0\0\x01\0)\0{16}/$1 . pack("V4", 255 << 16, 0, 255 << 16, 0)/e
-        or die "$ARGV has no version of zeros\n"' "${program}"
+    perl -0777 -pi -e 's/(\xbd\x04\xef\xfe\0\0\x01\0).{16}/$1 . pack("V4", 255 << 16, 0, 255 << 16, 0)/se
+        or die "$ARGV has no version\n"' "${program}"
 done
 mkdir -p "${OUT}"
 for version in 255.0.0rc1 255.0.0; do
