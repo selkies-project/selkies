@@ -81,7 +81,7 @@ static FRAMES: AtomicU32 = AtomicU32::new(0);
 /// One update to the consumer's lossless picture of a `width` x `height` frame, in its pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StillUpdate {
-    /// The exact pixels of a rectangle, as an opaque RGB PNG, read from frame `stamp`.
+    /// The exact pixels of a rectangle, as an opaque 8-bit RGB or grayscale PNG, read from frame `stamp`.
     Tile {
         stamp: u32,
         width: u16,
@@ -673,7 +673,25 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
     true
 }
 
-/// A job's RGB tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
+/// True if every RGB triple on the row has equal channels, in either RGBX or BGRX.
+/// For each pair of pixels, compare adjacent bytes inside the first three channels.
+/// Masking off the other two comparisons ignores the fourth byte and the pixel boundary.
+fn gray_row(row: &[u8]) -> bool {
+    let (blocks, tail) = row.as_chunks::<1024>();
+    for block in blocks {
+        let diff = block.as_chunks::<8>().0.iter().fold(0u64, |acc, p| {
+            let x = u64::from_le_bytes(*p);
+            acc | (x ^ (x >> 8))
+        });
+        if diff & 0x0000_ffff_0000_ffff != 0 {
+            return false;
+        }
+    }
+    let (pixels, remainder) = tail.as_chunks::<4>();
+    remainder.is_empty() && pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2])
+}
+
+/// A job's tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
 fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
     let tiles: Option<Vec<_>> = job
         .tiles
@@ -682,26 +700,33 @@ fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
             if job.cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let mut rgb = Vec::with_capacity(tile.size.w as usize * tile.size.h as usize * 3);
-            let (r, b) = if job.rgba { (0, 2) } else { (2, 0) };
-            for row in tile.loc.y..tile.loc.y + tile.size.h {
-                let at = (row - job.rect.loc.y) as usize * job.stride
-                    + (tile.loc.x - job.rect.loc.x) as usize * 4;
-                for px in job.pixels[at..at + tile.size.w as usize * 4]
-                    .as_chunks::<4>()
-                    .0
-                {
-                    rgb.extend_from_slice(&[px[r], px[1], px[b]]);
+            let w = tile.size.w as usize;
+            let h = tile.size.h as usize;
+            let x = (tile.loc.x - job.rect.loc.x) as usize * 4;
+            let y = (tile.loc.y - job.rect.loc.y) as usize;
+            let rows = (y..y + h).map(|row| {
+                let at = row * job.stride + x;
+                &job.pixels[at..at + 4 * w]
+            });
+            let (data, color) = if rows.clone().all(gray_row) {
+                let mut gray = Vec::with_capacity(w * h);
+                for row in rows {
+                    gray.extend(row.as_chunks::<4>().0.iter().map(|p| p[1]));
                 }
-            }
+                (gray, image::ExtendedColorType::L8)
+            } else {
+                let mut rgb = Vec::with_capacity(w * h * 3);
+                let (r, b) = if job.rgba { (0, 2) } else { (2, 0) };
+                for row in rows {
+                    for px in row.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&[px[r], px[1], px[b]]);
+                    }
+                }
+                (rgb, image::ExtendedColorType::Rgb8)
+            };
             let mut png = Vec::new();
             PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
-                .write_image(
-                    &rgb,
-                    tile.size.w as u32,
-                    tile.size.h as u32,
-                    image::ExtendedColorType::Rgb8,
-                )
+                .write_image(&data, tile.size.w as u32, tile.size.h as u32, color)
                 .ok()?;
             Some((*tile, png))
         })
@@ -784,6 +809,74 @@ mod tests {
             .iter()
             .map(|r| u32::from(r[2]) * u32::from(r[3]))
             .sum()
+    }
+
+    #[test]
+    fn gray_checks_every_color_byte_and_ignores_only_the_fourth() {
+        let mut row = vec![0; 537 * 4];
+        for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p[..3].fill(i as u8);
+            p[3] = !i as u8;
+        }
+        assert!(gray_row(&row));
+        for n in 0..row.len() {
+            row[n] ^= 1;
+            assert_eq!(gray_row(&row), n % 4 == 3, "byte {n}");
+            row[n] ^= 1;
+        }
+        assert!(!gray_row(&row[..row.len() - 1]));
+    }
+
+    #[test]
+    fn a_gray_tile_can_border_a_color_tile_on_padded_rows() {
+        for rgba in [true, false] {
+            let stride = 541 * 4 + 3;
+            let mut pixels = vec![0; stride * 5];
+            for y in 0..5 {
+                for x in 0..541 {
+                    let i = y * stride + x * 4;
+                    pixels[i..i + 3].fill((x + y) as u8);
+                    pixels[i + 3] = x as u8;
+                }
+                let pad = (y + 1) * stride - 3;
+                pixels[pad..pad + 3].copy_from_slice(&[1, 2, 3]);
+            }
+            let i = stride * 4 + 540 * 4;
+            pixels[i..i + 3].copy_from_slice(&[7, 19, 89]);
+            let job = Job {
+                stamp: 1,
+                rect: rect(10, 20, 541, 5),
+                tiles: vec![rect(11, 21, 257, 4), rect(268, 21, 283, 4)],
+                pixels,
+                stride,
+                rgba,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let encoded = encode(&job, 4 << 20).unwrap();
+            assert_eq!(encoded.len(), 2);
+            for (n, (r, png)) in encoded.iter().enumerate() {
+                assert_eq!(png[24], 8);
+                assert_eq!(png[25], if n == 0 { 0 } else { 2 });
+                let decoded = image::load_from_memory(png).unwrap().to_rgba8();
+                assert_eq!(decoded.dimensions(), (r.size.w as u32, r.size.h as u32));
+                for (x, y, px) in decoded.enumerate_pixels() {
+                    let at = ((r.loc.y - 20) as usize + y as usize) * stride
+                        + ((r.loc.x - 10) as usize + x as usize) * 4;
+                    let p = &job.pixels[at..at + 4];
+                    let expected = if rgba {
+                        [p[0], p[1], p[2], 255]
+                    } else {
+                        [p[2], p[1], p[0], 255]
+                    };
+                    assert_eq!(px.0, expected);
+                }
+            }
+            let bytes = encoded.iter().map(|(_, png)| png.len()).sum::<usize>();
+            assert!(encode(&job, bytes).is_some());
+            assert!(encode(&job, bytes - 1).is_none());
+            job.cancel.store(true, Ordering::Relaxed);
+            assert!(encode(&job, bytes).is_none());
+        }
     }
 
     #[test]
