@@ -14,7 +14,7 @@ use selkies_ui::contract::{
     UiShellId,
 };
 use selkies_ui::font::{Face, measure_text};
-use selkies_ui::i18n::Locale;
+use selkies_ui::i18n::{Locale, Translator};
 use selkies_ui::input::{
     DisplayMetrics, KeyCode, Modifiers, MouseButton, PadButton, UiInput, ViewportPreset,
 };
@@ -3226,6 +3226,18 @@ fn a_session_over_another_transport_than_the_picked_one_says_why() {
 }
 
 #[test]
+fn the_players_can_be_picked_from_before_there_is_one() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 4);
+        ui.state.media_player = None;
+        ui.state.media_players.clear();
+        ui.mark_dirty();
+        ui.rebuild();
+        assert!(ui.scene().find("list:media").is_some(), "{look}");
+    }
+}
+
+#[test]
 fn an_encoder_the_browser_does_not_play_cannot_be_picked() {
     for look in LOOKS {
         let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 0);
@@ -3264,5 +3276,61 @@ fn an_encoder_the_browser_does_not_play_cannot_be_picked() {
         ui.mark_dirty();
         ui.rebuild();
         assert!(says(&ui, "set:transport:webtransport").0, "{look}");
+    }
+}
+
+#[test]
+fn a_count_is_said_in_the_form_its_language_has_for_it() {
+    let said = |locale, count| Translator::new(locale).counted("files.itemCount", count);
+    assert_eq!([1, 2].map(|n| said(Locale::En, n)), ["1 item", "2 items"]);
+    let russian = [1, 3, 5, 11, 12, 21, 22, 111].map(|n| said(Locale::Ru, n));
+    let ends = [
+        "элемент",
+        "элемента",
+        "элементов",
+        "элементов",
+        "элементов",
+        "элемент",
+        "элемента",
+        "элементов",
+    ];
+    for (said, end) in russian.iter().zip(ends) {
+        assert_eq!(said.split(' ').next_back(), Some(end), "{said}");
+    }
+    let arabic = [1, 2, 3, 11, 100].map(|n| said(Locale::Ar, n));
+    assert_eq!(BTreeSet::from(arabic).len(), 5);
+    assert_eq!(said(Locale::Ar, 2), "عنصران");
+}
+
+#[test]
+fn an_apps_job_can_be_ended_and_what_it_said_put_away() {
+    for look in LOOKS {
+        for (state, button, op) in [
+            ("queued", "job:job_cancel", "cancel"),
+            ("running", "job:job_cancel", "cancel"),
+            ("done", "job:job_clear", "clear"),
+            ("failed", "job:job_clear", "clear"),
+        ] {
+            let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+            ui.state.modal = ModalKind::Apps;
+            ui.state.apps.entries = vec![AppEntry {
+                name: "one".to_owned(),
+                ..AppEntry::default()
+            }];
+            ui.state.apps.selected_app = Some("one".to_owned());
+            ui.state.apps.jobs = vec![AppJobInfo {
+                id: 7,
+                app: "one".to_owned(),
+                state: state.to_owned(),
+                ..AppJobInfo::default()
+            }];
+            ui.mark_dirty();
+            ui.rebuild();
+            let asked = format!("{:?}", press(&mut ui, button));
+            assert!(
+                asked.contains(op) && asked.contains('7'),
+                "{look} {state}: {asked}"
+            );
+        }
     }
 }

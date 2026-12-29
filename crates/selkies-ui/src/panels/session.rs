@@ -223,41 +223,39 @@ pub(super) fn media(make: &Make<'_>) -> Vec<Node> {
             Prose::Body,
         )],
     };
-    if !make.s.media_players.is_empty() {
-        let picked = make
-            .s
-            .media_player
-            .as_ref()
-            .filter(|p| p.picked)
-            .map_or("", |p| p.id.as_str());
-        let pick = |id: &str, name: String| {
-            make.pick(format!("media:pick:{id}"), name, id == picked)
-                .acting(Act::Run(UiCommand::MediaControl {
-                    action: "pick".to_owned(),
-                    value: Some(json!(id)),
-                }))
-        };
-        let automatic = make.words("sections.media.automatic");
-        let mut picks = vec![pick("", automatic.clone())];
-        picks.extend(
-            make.s
-                .media_players
-                .iter()
-                .map(|p| pick(&p.id, clean(&p.label))),
-        );
-        let value = make
-            .s
+    let picked = make
+        .s
+        .media_player
+        .as_ref()
+        .filter(|p| p.picked)
+        .map_or("", |p| p.id.as_str());
+    let pick = |id: &str, name: String| {
+        make.pick(format!("media:pick:{id}"), name, id == picked)
+            .acting(Act::Run(UiCommand::MediaControl {
+                action: "pick".to_owned(),
+                value: Some(json!(id)),
+            }))
+    };
+    let automatic = make.words("sections.media.automatic");
+    let mut picks = vec![pick("", automatic.clone())];
+    picks.extend(
+        make.s
             .media_players
             .iter()
-            .find(|p| p.id == picked)
-            .map_or(automatic, |p| clean(&p.label));
-        out.push(make.list(
-            "list:media",
-            make.words("sections.media.playerLabel"),
-            value,
-            picks,
-        ));
-    }
+            .map(|p| pick(&p.id, clean(&p.label))),
+    );
+    let value = make
+        .s
+        .media_players
+        .iter()
+        .find(|p| p.id == picked)
+        .map_or(automatic, |p| clean(&p.label));
+    out.push(make.list(
+        "list:media",
+        make.words("sections.media.playerLabel"),
+        value,
+        picks,
+    ));
     out.extend(make.switch(
         "media_keys",
         "sections.media.keysLabel",

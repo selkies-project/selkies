@@ -118,7 +118,7 @@ export function picksOf({ dashboard: d, settings: s, hideOnBlur }: Session): Rec
     mac_ctrl_click_as_right_click: s.macCtrlClickAsRightClick,
     mac_option_as_alt: s.macOptionAsAlt,
     keyboard_keys_only: s.keyboardKeysOnly,
-    ime_preedit: s.preeditOnPage,
+    ime_preedit: s.preeditOnPage ? 'page' : 'remote',
     media_artwork: s.mediaArtwork,
     media_keys: s.mediaKeys,
     use_css_scaling: !s.hidpiEnabled,

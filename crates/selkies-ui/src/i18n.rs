@@ -312,6 +312,37 @@ impl Translator {
         interpolate(self.t(key), vars)
     }
 
+    /// A phrase with a number in it, in the form the language has for that number, by the rules of
+    /// the Unicode CLDR as a browser's `Intl.PluralRules` has them: `{key}One`, `{key}Few`, and so
+    /// on, or `key` itself where there is none.
+    pub fn counted(&self, key: &str, count: usize) -> String {
+        let (ones, tens) = (count % 10, count % 100);
+        let form = match self.locale {
+            Locale::Ar => match (count, tens) {
+                (0, _) => "Zero",
+                (1, _) => "One",
+                (2, _) => "Two",
+                (_, 3..=10) => "Few",
+                (_, 11..) => "Many",
+                _ => "Other",
+            },
+            Locale::Ru => match (ones, tens) {
+                (1, 1 | 21..) => "One",
+                (2..=4, ..=4 | 22..) => "Few",
+                _ => "Many",
+            },
+            Locale::Fr | Locale::Hi | Locale::Pt if count == 0 => "One",
+            Locale::ZhCn | Locale::ZhTw | Locale::Ko | Locale::Ja | Locale::Vi | Locale::Th => {
+                "Other"
+            }
+            _ if count == 1 => "One",
+            _ => "Other",
+        };
+        let own = format!("{key}{form}");
+        let held = lookup(self.locale, &own).unwrap_or_else(|| self.t(key));
+        interpolate(held, &[("count", &count.to_string())])
+    }
+
     /// The name of a control whose string also words its value (`Video CRF ({crf}):`): the string
     /// without the part that holds the placeholder and without its colon.
     pub fn name(&self, key: &str) -> String {

@@ -48,9 +48,10 @@ function displayTools({ dashboard: d, displays }: Session): Tool[] {
   }));
   if (d.isViewer || d.isViewShare) return tools;
   tools.push({ card, id: 'display:grid', name: t('sections.screen.displayGridMenu'), on: d.gridView, run: d.toggleGridView });
-  tools.push({
-    card, id: 'display:window', name: t('sections.screen.displayOpenWindowTitle', { n: displays.findIndex(({ id }) => id === d.displayId) + 1 }),
-    on: null, run: () => { d.openDisplayWindow(d.displayId); },
+  displays.forEach(({ id }, at) => {
+    tools.push({
+      card, id: `display:window:${id}`, name: t('sections.screen.displayOpenWindowTitle', { n: at + 1 }), on: null, run: () => { d.openDisplayWindow(id); },
+    });
   });
   if (d.renderable.secondScreenDuplicate && hostMonitorPanels()) {
     tools.push({ card, id: 'display:manager', name: t('sections.screen.displayManagerMenu'), on: null, run: () => { d.openDialog('displays'); } });

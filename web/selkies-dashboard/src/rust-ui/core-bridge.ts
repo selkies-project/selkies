@@ -335,6 +335,7 @@ export class CoreBridge {
       type: 'media_player',
       player: player && {
         id: player.id,
+        picked: player.picked,
         state: player.state,
         title: player.title,
         artist: player.artist,

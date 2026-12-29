@@ -173,6 +173,7 @@ export interface WasmInitConfig {
 /** Remote MPRIS media player payload serialized into `WasmEvent::media_player`. */
 export interface WasmMediaPlayerInfo {
   id: string;
+  picked: boolean;
   state: string;
   title: string;
   artist: string;

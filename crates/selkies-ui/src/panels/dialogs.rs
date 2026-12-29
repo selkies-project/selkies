@@ -796,12 +796,6 @@ fn files(make: &Make<'_>) -> Dialog {
     if held.error.is_some() || body.is_empty() {
         body.insert(0, none_listed(make, "files.emptyFolder"));
     }
-    let count = entries.len().to_string();
-    let counted = if entries.len() == 1 {
-        "files.itemCountOne"
-    } else {
-        "files.itemCount"
-    };
     Dialog {
         title: make.words("sections.files.title"),
         size: [820.0, 620.0],
@@ -811,7 +805,7 @@ fn files(make: &Make<'_>) -> Dialog {
         foot: vec![
             Node::text(
                 "files:count",
-                make.t.t_fmt(counted, &[("count", &count)]),
+                make.t.counted("files.itemCount", entries.len()),
                 Prose::Body,
             )
             .sharing(120.0),
@@ -1231,6 +1225,13 @@ fn one_app(make: &Make<'_>, app: &AppEntry) -> Dialog {
                 Prose::Console,
             ));
         }
+        let (op, name, mark) = if job.is_active() {
+            ("job_cancel", "files.cancel", icon::STOP)
+        } else {
+            ("job_clear", "common.close", icon::CLOSE)
+        };
+        let act = Act::Named(format!("apps:{op}:{}", job.id));
+        said.push(Node::button(format!("job:{op}"), make.words(name), act).with_icon(mark));
         body.push(Node {
             width: Width::Full,
             ..Node::card("card:job", job_words(make, job), said)

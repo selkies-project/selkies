@@ -650,6 +650,14 @@ async function truth(host: Host): Promise<Checks> {
             res.check(`${id} is off as the browser refused it`, was === 'false' && await told(page, id) === 'false', `${was} ${await told(page, id)}`);
         }
 
+        await press(page, 'section:screen:head');
+        const preedit = page.locator('[data-id="set:ime_preedit"]');
+        await press(page, 'set:ime_preedit');
+        res.check('a switch whose setting is a word shows what was picked', await until(async () => (await preedit.getAttribute('aria-checked')) === 'true')
+            && (await stored(page, 'ime_preedit')) === 'page', [await preedit.getAttribute('aria-checked'), await stored(page, 'ime_preedit')]);
+        await press(page, 'set:ime_preedit');
+        await press(page, 'section:screen:head');
+
         /** The ground of a section's head, which tells the light look from the dark one. */
         const ground = async (): Promise<string> => JSON.stringify(await ev(page, `JSON.parse(window.__selkiesUiAgent('{"cmd":"layout"}')).tree.elements.find(({ id }) => id === 'section:video:head').bg`));
         const dark = await ground();
