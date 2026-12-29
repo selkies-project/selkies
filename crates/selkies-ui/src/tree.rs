@@ -259,6 +259,9 @@ pub enum What {
         /// The line under the name.
         sub: String,
     },
+    /// A long text of a machine's, to be read whole: its lines go on in the next where they are wider,
+    /// and only those in sight are drawn.
+    Listing(String),
     /// The key or button, a glyph of [`crate::icons::prompt`], that does what the name says.
     Prompt(&'static str),
     /// What opens the interface, resting at an edge; `figure` shows once it is pointed at.
@@ -269,6 +272,8 @@ pub enum What {
         out: f32,
         /// How much of it is seen, from 0 to 1.
         seen: f32,
+        /// Whether the interface is open.
+        open: bool,
     },
     /// The interface's mark with its title; `sub` is a line under it.
     Brand {

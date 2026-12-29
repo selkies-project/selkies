@@ -112,7 +112,8 @@ export const rustSelector = (selector: string): string => elementOf(rustId(selec
  * @returns Whether it did.
  */
 export async function isRust(page: Page): Promise<boolean> {
-    for (const end = Date.now() + 5000; Date.now() < end; await sleep(100)) {
+    // The page asks once the first picture has come, or after 5 seconds without one.
+    for (const end = Date.now() + 10_000; Date.now() < end; await sleep(100)) {
         const said = await within(page.evaluate((): unknown => Reflect.get(window, '__SELKIES_UI_RUST__')));
         if (typeof said === 'boolean') return said;
     }

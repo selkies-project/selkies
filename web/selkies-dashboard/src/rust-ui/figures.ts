@@ -13,6 +13,7 @@
 import { snapshotMeters, snapshotRows, snapshotTiles, type Snapshot } from '@/panels/stats-data';
 import { t } from '@/i18n';
 import { numberOr } from '../../../selkies-web-core/lib/narrow.ts';
+import { streamReport } from '../../../selkies-web-core/lib/stream-stats-view.ts';
 import type { WasmEvent, WasmTold } from './wasm-bridge';
 
 /** Parses the `WxH` a stream says of itself. */
@@ -22,6 +23,11 @@ function sizeOf(text: string | undefined): [number, number] {
 }
 
 const GOOD: Readonly<Record<string, boolean | null>> = { good: true, warn: false, neutral: null };
+
+/** @returns The stream in plain text, for an issue or a chat. */
+export function report(): string {
+  return streamReport(window.stream_info ?? null, window.stream_client ?? null, window.stream_stats?.latest ?? null);
+}
 
 /**
  * What the core has said of the stream by now.

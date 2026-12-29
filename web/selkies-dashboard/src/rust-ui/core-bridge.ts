@@ -31,6 +31,7 @@ import {
   getStorageAppName,
   onCoreMessage,
 } from '@/utils';
+import { collectDiagnosticsBundle } from '../../../selkies-web-core/lib/diagnostics.ts';
 import { trackPosition, type PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { errorMessage, fields, isRecord, numberOr, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
@@ -38,7 +39,7 @@ import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { AppsFeed } from './apps';
 import { CoverFeed, showSentPicture } from './cover';
-import { figureEvents } from './figures';
+import { figureEvents, report } from './figures';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 import { applyPick, deviceOf, picksOf, restoreVolume, type Session } from './session';
 import { lastSentPicture, pageTools, runPageTool } from './page-tools';
@@ -216,6 +217,8 @@ export class CoreBridge {
   private filesCwd = '';
   /** Whether a folder was ever listed, which then follows the uploads. */
   private filesListed = false;
+  /** The diagnostics as last collected, which are copied and saved as they were shown. */
+  private diagnostics = '';
   private showAgainTimer: ReturnType<typeof setTimeout> | undefined;
   private trackTimer: ReturnType<typeof setInterval> | undefined;
   /** What the user moves of the player's: the value, how long it stands in for the player's own, and when it was last sent. */
@@ -712,7 +715,7 @@ export class CoreBridge {
         this.tell({ type: 'page_tools', tools: pageTools(session) });
         break;
       case 'copy_text': this.copy(stringOr(data) ?? ''); break;
-      case 'diagnostics': this.handDiagnostics(data === 'copy'); break;
+      case 'diagnostics': this.handDiagnostics(stringOr(data) ?? ''); break;
       case 'select_audio_device':
         session?.settings.selectAudioDevice(given.kind === 'input' ? 'input' : 'output', word('device_id'));
         break;
@@ -771,16 +774,33 @@ export class CoreBridge {
     });
   }
 
-  /** Copies the stream's figures and settings, or saves them. */
-  private handDiagnostics(copies: boolean): void {
-    const text = this.bridge.diagnostics();
-    if (copies) {
-      this.copy(text);
+  /**
+   * Collects the diagnostics, copies or saves what was collected, or copies the stream's report. They are collected
+   * before they are asked for, as a browser takes a copy only right after the press.
+   */
+  private handDiagnostics(what: string): void {
+    if (what === 'collect') {
+      void this.collectDiagnostics();
       return;
     }
-    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-    this.triggerDownload(url, 'selkies-diagnostics.json');
+    if (what === 'report') {
+      this.copy(report());
+      return;
+    }
+    if (what === 'copy') {
+      this.copy(this.diagnostics);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([this.diagnostics], { type: 'application/json' }));
+    this.triggerDownload(url, `selkies-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
     setTimeout(() => { URL.revokeObjectURL(url); }, 60_000);
+  }
+
+  /** Collects what the server, the browser, and the interface say of the session, and has it shown. */
+  private async collectDiagnostics(): Promise<void> {
+    const collected = await collectDiagnosticsBundle();
+    this.diagnostics = JSON.stringify({ ...collected, interface: parseJson(this.bridge.diagnostics()) }, null, 2);
+    this.happen({ type: 'diagnostics', text: this.diagnostics });
   }
 
   private async browseFiles(path: string): Promise<void> {

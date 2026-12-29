@@ -611,12 +611,23 @@ fn diagnostics(make: &Make<'_>) -> Dialog {
         width: Width::Full,
         ..card
     }));
+    // A page's come from its server as well, and are read here before they are passed on.
+    let coming = make.s.device.browser && make.s.diagnostics_text.is_empty();
+    if coming {
+        let says = make.t.t("sections.stats.diagnosticsLoading");
+        body.push(Node::text("diagnostics:coming", says, Prose::Body));
+    }
+    if !make.s.diagnostics_text.is_empty() {
+        let text = What::Listing(make.s.diagnostics_text.clone());
+        body.push(Node::new("diagnostics:text", "", text).wide(Width::Full));
+    }
     let button = |what: &str, name: &str, mark| {
         Node::button(
             format!("diagnostics:{what}"),
             make.words(name),
             Act::Run(UiCommand::Diagnostics(what.to_owned())),
         )
+        .disabled_if(coming)
         .with_icon(mark)
         .sharing(150.0)
     };

@@ -542,7 +542,9 @@ pub enum UiCommand {
         /// The name to save under, where a file is saved.
         name: Option<String>,
     },
-    /// Copies (`copy`) or saves (`download`) the stream's figures and settings as JSON.
+    /// Copies (`copy`) or saves (`download`) the stream's figures and settings as JSON. A page is told
+    /// to `collect` them first, with what its server and its browser say, and copies the stream's
+    /// `report` for a chat.
     Diagnostics(String),
     /// Uses one of the page's own tools, by its id.
     PageTool(String),

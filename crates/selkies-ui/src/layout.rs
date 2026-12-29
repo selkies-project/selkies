@@ -292,6 +292,26 @@ pub fn lines(face: Face, size: f32, words: &str, width: f32, most: usize) -> Vec
     out
 }
 
+/// The lines of a listing in `width`, broken by the count of their characters: letters of an even
+/// width need no measuring, of which thousands of lines have too many. An East Asian one is two wide.
+pub(crate) fn listed(text: &str, size: f32, width: f32) -> impl Iterator<Item = &str> {
+    let most = (width / font::measure_text(Face::Mono, size, "0").0).max(2.0) as usize;
+    text.lines().flat_map(move |line| {
+        let mut rest = Some(line);
+        std::iter::from_fn(move || {
+            let left = rest?;
+            let mut taken = 0;
+            let end = left.char_indices().find(|(_, c)| {
+                taken += if *c < '\u{1100}' { 1 } else { 2 };
+                taken > most
+            });
+            let (head, tail) = left.split_at(end.map_or(left.len(), |(at, _)| at));
+            rest = (!tail.is_empty()).then_some(tail);
+            Some(head)
+        })
+    })
+}
+
 /// Places nodes of one look.
 pub struct Flow<'a> {
     /// The look they are placed in.
@@ -869,6 +889,10 @@ impl<'a> Flow<'a> {
             What::Text(prose) => {
                 let (face, size) = self.prose(*prose);
                 lines(face, size, &node.name, width, prose.lines()).len() as f32 * size * 1.4
+            }
+            What::Listing(text) => {
+                let size = look.small();
+                listed(text, size, width).count() as f32 * size * 1.4
             }
             What::Figure { .. } => {
                 if node.id.starts_with("cstrip:") {

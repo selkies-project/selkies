@@ -302,6 +302,10 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
                 state.motion.dialog_open.snap(0.0);
                 state.motion.dialog_open.set_target(1.0);
             }
+            if state.device.browser {
+                state.diagnostics_text.clear();
+                return vec![UiCommand::Diagnostics("collect".to_owned())];
+            }
         }
         "certificate:sure" => {
             if let Some(asked) = &mut state.certificate {

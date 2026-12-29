@@ -2227,6 +2227,9 @@ pub struct UiState {
     pub file_refusals: u8,
     /// Whether the user lets this session ask for no more files.
     pub files_refused: bool,
+    /// The diagnostics a page has collected, as they are copied and saved; empty until they are here.
+    #[serde(skip)]
+    pub diagnostics_text: String,
     /// What stands in each field, by its id.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
@@ -2396,6 +2399,7 @@ impl UiState {
             file_prompts: Vec::new(),
             file_refusals: 0,
             files_refused: false,
+            diagnostics_text: String::new(),
             fields: BTreeMap::new(),
             editing: None,
             text_scale: 1.0,
@@ -2509,6 +2513,7 @@ impl UiState {
     pub fn forget_session(&mut self) {
         self.file_prompts.clear();
         (self.file_refusals, self.files_refused) = (0, false);
+        self.diagnostics_text.clear();
         self.files = FilesState {
             show_hidden: self.files.show_hidden,
             ..FilesState::default()

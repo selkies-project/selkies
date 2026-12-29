@@ -745,6 +745,7 @@ impl Stage<'_> {
                     figure: String::new(),
                     out: 0.0,
                     seen,
+                    open: state.dashboard_open,
                 },
             )
             .with_hint(state.translator().t("sections.shortcuts.openMenu"))
@@ -814,7 +815,13 @@ impl Stage<'_> {
         } else {
             1.0
         };
-        let node = Node::new("activator", name, What::Handle { figure, out, seen })
+        let handle = What::Handle {
+            figure,
+            out,
+            seen,
+            open: state.dashboard_open,
+        };
+        let node = Node::new("activator", name, handle)
             .with_hint(state.translator().t("sections.shortcuts.openMenu"))
             .acting(Act::named("activator"));
         let rect = [at[0], at[1], wide, high];

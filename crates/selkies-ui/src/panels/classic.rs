@@ -861,7 +861,9 @@ fn stats_rows(make: &Make<'_>) -> Vec<Node> {
     let copy_btn = Node::button(
         "stats:copy",
         make.words("sections.stats.copyLabel"),
-        Act::Run(UiCommand::Diagnostics("copy".to_owned())),
+        Act::Run(UiCommand::Diagnostics(
+            if s.device.browser { "report" } else { "copy" }.to_owned(),
+        )),
     )
     .with_icon(icon::CLIPBOARD)
     .with_hint(make.t.t("sections.stats.copyLabel"))

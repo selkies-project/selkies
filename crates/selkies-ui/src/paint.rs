@@ -74,6 +74,7 @@ const fn role(what: &What) -> ElementRole {
         | What::Line { .. }
         | What::Brand { .. }
         | What::Code { .. }
+        | What::Listing(_)
         | What::Prompt(_) => ElementRole::Label,
     }
 }
@@ -596,7 +597,9 @@ impl Painter<'_> {
                     &node.name,
                 );
             }
-            What::Handle { figure, out, seen } => self.handle(item, figure, *out, *seen),
+            What::Handle {
+                figure, out, seen, ..
+            } => self.handle(item, figure, *out, *seen),
             What::Card { aside } => self.card(item, aside),
             What::Section { .. } => {
                 self.fill(rect, look.corners[1], p.surface_2);
@@ -821,6 +824,20 @@ impl Painter<'_> {
                     prose.lines().min(room),
                 );
                 self.paragraph(rect, size, face, ink, &words);
+            }
+            What::Listing(text) => {
+                let (size, high) = (look.small(), look.small() * 1.4);
+                let [_, top, _, tall] = item.clip.unwrap_or(rect);
+                let before = ((top - rect[1]) / high).floor().max(0.0) as usize;
+                let shown = (tall / high) as usize + 2;
+                let lines = crate::layout::listed(text, size, rect[2]).enumerate();
+                for (at, line) in lines.skip(before).take(shown) {
+                    let row = [rect[0], rect[1] + at as f32 * high, rect[2], high];
+                    // It is a program's, whose lines begin at the left in every language.
+                    let (face, left) = (Face::Mono, TextAlign::Left);
+                    self.canvas
+                        .text_clipped_face(row, size, face, p.text_secondary, left, line);
+                }
             }
             What::Cover(texture, size) => {
                 self.picture(rect, &Picture::Texture(*texture, *size), "");

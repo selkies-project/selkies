@@ -115,6 +115,7 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
         What::Tab { on } => (Role::Tab, String::new(), Some(*on), None),
         What::Text(Prose::Heading) => plain(Role::Heading, ""),
         What::Text(_) | What::Prompt(_) => plain(Role::Text, ""),
+        What::Listing(text) => plain(Role::Text, text),
         What::Figure { value, .. } | What::Line { value, .. } => plain(Role::Text, value),
         What::Meter { value, .. } | What::Graph { value, .. } => plain(Role::Text, value),
         What::Ring { value, sub, .. } => plain(Role::Text, &joined(&[value, sub])),
@@ -123,7 +124,7 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
             let named: Vec<&str> = parts.iter().map(|(name, _)| name.as_str()).collect();
             plain(Role::Text, &joined(&named))
         }
-        What::Handle { figure, .. } => plain(Role::Button, figure),
+        What::Handle { figure, open, .. } => (Role::Button, figure.clone(), Some(*open), None),
         What::Field { secret: true, .. } => plain(Role::Field, ""),
         What::Field { text, empty, .. } if text.is_empty() => plain(Role::Field, empty),
         What::Field { text, .. } => plain(Role::Field, text),

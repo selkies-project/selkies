@@ -2721,6 +2721,46 @@ fn a_dialog_that_changes_its_size_comes_to_rest() {
 }
 
 #[test]
+fn a_page_reads_its_diagnostics_whole_before_it_passes_them_on() {
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let place = format!("{look} {}", preset.as_str());
+            let mut ui = open(look, preset.metrics());
+            ui.state.device.browser = true;
+            ui.state.diagnostics_text = "of an earlier look".to_owned();
+            let asked = selkies_ui::act::named("modal:diagnostics", [0.0; 4], &mut ui.state);
+            assert_eq!(asked, [UiCommand::Diagnostics("collect".to_owned())]);
+            ui.rebuild();
+            let copy = |ui: &SelkiesUi| ui.scene().find("diagnostics:copy").expect("it").clone();
+            assert!(copy(&ui).node.disabled, "{place}: nothing is there to copy");
+            assert!(ui.scene().find("diagnostics:coming").is_some(), "{place}");
+            let agent = "Mozilla/5.0 (X11; Linux x86_64) ".repeat(12);
+            ui.state.diagnostics_text = format!("{{\n  \"user_agent\": \"{agent}\"\n}}");
+            ui.rebuild();
+            assert!(!copy(&ui).node.disabled, "{place}");
+            assert!(ui.scene().find("diagnostics:coming").is_none(), "{place}");
+            let high = |ui: &SelkiesUi| ui.scene().find("diagnostics:text").expect("it").rect[3];
+            let long = high(&ui);
+            ui.state.diagnostics_text = "{\n}\n{".to_owned();
+            ui.rebuild();
+            assert!(long > 1.5 * high(&ui), "{place}: a long line is whole");
+        }
+    }
+}
+
+#[test]
+fn the_handle_says_whether_the_interface_is_open() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    for shown in [true, false] {
+        ui.state.dashboard_open = shown;
+        ui.rebuild();
+        let said = ui.words().said;
+        let handle = said.iter().find(|node| node.id == "activator");
+        assert_eq!(handle.expect("the handle").on, Some(shown));
+    }
+}
+
+#[test]
 fn the_marks_of_classics_strip_are_not_read_out_as_letters() {
     let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
     ui.state.stats_overlay.mode = StatsOverlayMode::CompactStrip;

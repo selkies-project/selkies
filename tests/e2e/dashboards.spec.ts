@@ -22,17 +22,19 @@ import { BROWSER_ARGS, launchBrowser, launchChromium, type Engine } from '../lib
 import { Checks } from '../lib/checks.ts';
 import {
     BAR_MENU_TRIGGERS, barCloseMenus, barClosePanel, barGamepadPanel, barMenuText, barOpenMenuItem, barShow, barTool, CHROME,
-    closeDialogs, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
-    openAudioSettings, openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
-    sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk,
+    closeDialogs, control, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
+    isSidebar, openAudioSettings, openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarIsOpen, sidebarMenuItem,
+    sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk, waitInterface,
 } from '../lib/dashboard.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { standInMonitors } from '../lib/monitors.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
 import { type Decoded, decodePng, rgbAt } from '../lib/png.ts';
+import { layoutEnv, RUST, rustSelector } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
+import { fields, parseJson } from '../../web/selkies-web-core/lib/narrow.ts';
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
 
@@ -41,7 +43,6 @@ async function post(page: Page, message: Record<string, unknown>): Promise<void>
     await within(page.evaluate((m) => { window.postMessage(m, window.location.origin); }, message));
 }
 
-const sidebarIsOpen = (page: Page): Promise<boolean> => ev<boolean>(page, "!!document.querySelector('.sidebar.is-open')");
 
 /** Open or fold the sidebar through the core's message. */
 async function toggleDashboard(page: Page, wait = 800): Promise<void> {
@@ -866,7 +867,7 @@ async function translucencyKeptCheck(page: Page, res: Checks, dashboard: string)
 
 /** A dashboard server of `layout` in `mode`, its env on top. */
 async function dashboardServer(host: Host, label: string, layout: string, mode = 'websockets', env: Record<string, string> = {}): Promise<string> {
-    return (await host.start({ label, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout, ...env } })).url;
+    return (await host.start({ label, mode, env: { ...layoutEnv(layout), ...env } })).url;
 }
 
 /** A context of `browser` at 1440x900 taking `mode`. */
@@ -2835,20 +2836,22 @@ async function dialogKeysBlock(host: Host): Promise<Checks> {
 }
 
 /** The drawer folded by its chord gives up the keyboard: the next key is the session's, and Tab finds nothing in it. */
-async function hiddenSidebarKeysBlock(host: Host): Promise<Checks> {
-    const res = new Checks('hidden-sidebar-keys');
-    await tappedSidebar(host, 'hidden-sidebar-keys', async (page) => {
+async function hiddenSidebarKeysBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`hidden-sidebar-keys-${layout}`);
+    const header = layout === RUST ? rustSelector('section:video:head') : '.sidebar-section-header';
+    await tapped(host, `hidden-sidebar-keys-${layout}`, layout, async (page) => {
         await sidebarOpen(page);
-        await page.locator('.sidebar-section-header').first().focus();
+        await page.locator(header).first().focus();
         // Hears the chord after the client has, in the same task.
         await ev(page, "window.addEventListener('keydown', (e) => { if (e.code === 'KeyM') window.__focusAtChord ??= document.activeElement?.id; }, true)");
         await page.keyboard.press('Control+Shift+M');
-        const sliding = await ev<number>(page, "document.querySelector('.sidebar').getBoundingClientRect().right");
+        // The Rust interface draws its slide, and keeps no element of what it has shut.
+        const sliding = layout === RUST ? 1 : await ev<number>(page, "document.querySelector('.sidebar').getBoundingClientRect().right");
         const mark = (await sentKeys(page)).length;
         await page.keyboard.press('a');
         await sleep(800);
         const sent = (await sentKeys(page)).slice(mark);
-        const at = await ev<{ id: string; right: number; open: boolean }>(page,
+        const at = layout === RUST ? { id: await ev<string>(page, 'document.activeElement?.id'), right: 0, open: await sidebarIsOpen(page) } : await ev<{ id: string; right: number; open: boolean }>(page,
             "(() => { const s = document.querySelector('.sidebar'); return { id: document.activeElement?.id, right: s.getBoundingClientRect().right, open: s.classList.contains('is-open') }; })()");
         res.check('the chord folds the drawer, which slides out', !at.open && sliding > 0 && at.right <= 0, [sliding, at]);
         res.check('the next key reaches the session', sent.includes('kd,97') && sent.includes('ku,97'), sent);
@@ -2856,12 +2859,12 @@ async function hiddenSidebarKeysBlock(host: Host): Promise<Checks> {
         const atChord = await ev<string>(page, 'window.__focusAtChord');
         res.check('from the chord on, before the drawer moves', atChord === 'overlayInput', atChord);
         const reachable = await ev<boolean>(page,
-            "(() => { const b = document.querySelector('.sidebar-section-header'); b.focus(); return document.activeElement === b; })()");
+            `(() => { const b = document.querySelector(${JSON.stringify(header)}); b?.focus(); return b !== null && document.activeElement === b; })()`);
         res.check('nothing in the hidden drawer takes the focus', !reachable);
         await page.keyboard.press('Control+Shift+M');
         await sleep(800);
-        await page.locator('.sidebar-section-header').first().focus();
-        res.check('and the drawer opened again does', await ev<boolean>(page, "document.activeElement?.closest('.sidebar.is-open') !== null"));
+        await page.locator(header).first().focus();
+        res.check('and the drawer opened again does', ['sidebar', 'interface'].includes(await keyboardAt(page)) && await sidebarIsOpen(page));
     });
     return res;
 }
@@ -3440,9 +3443,9 @@ const PLAIN_HOST = 'plain.test';
  * clipboard interface: a sharing link and the diagnostics' JSON land on the
  * clipboard, and a copy the browser refuses says so.
  */
-async function plainHttpCopyBlock(host: Host): Promise<Checks> {
-    const res = new Checks('copy-plain-http');
-    const url = await dashboardServer(host, 'copy-plain-http', 'default', 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
+async function plainHttpCopyBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`copy-plain-http-${layout}`);
+    const url = await dashboardServer(host, `copy-plain-http-${layout}`, layout, 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
     try {
         const browser = await launchChromium([`--host-resolver-rules=MAP ${PLAIN_HOST} 127.0.0.1`]);
         try {
@@ -3460,29 +3463,49 @@ async function plainHttpCopyBlock(host: Host): Promise<Checks> {
             };
             const page = await ctx.newPage();
             await page.goto(url.replace(/\/\/[^:/]+/, `//${PLAIN_HOST}`), { waitUntil: 'load' });
-            await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+            await waitInterface(page);
             const plain = await ev<boolean>(page, 'isSecureContext === false && navigator.clipboard === undefined');
             await sidebarSection(page, 'Sharing');
-            const link = page.locator('.sidebar .copy-button').first();
+            const link = layout === RUST ? await control(page, 'share:copy:shared') : page.locator('.sidebar .copy-button').first();
             await link.click();
             await sleep(500);
             const shared = await copied(page);
             res.check('a sharing link is copied', plain && shared.includes(PLAIN_HOST) && shared.endsWith('#shared'), [plain, shared]);
             await sidebarSection(page, 'Stats');
-            await page.locator('.sidebar button:has-text("Export diagnostics")').click();
-            const json = page.locator('[role="dialog"] button:has-text("Copy JSON")');
-            await json.click({ timeout: 15_000 });
-            const said = await page.locator('[role="dialog"] button:has-text("Copied")').count();
-            await sleep(500);
-            const bundle = await copied(page);
-            const shown = await page.locator('[role="dialog"] pre').innerText();
-            res.check('and so is the JSON in its dialog, which stays open', said === 1 && bundle.length > 100 && bundle === shown, [said, bundle.length, shown.length]);
-            await page.keyboard.press('Escape');
-            await sleep(500);
+            if (layout === RUST) {
+                await (await control(page, 'stats:copy')).click();
+                await sleep(500);
+                const report = await copied(page);
+                res.check('the figures are copied as the report the dashboard copies', /^\S[^\n{]*: /.test(report), report.slice(0, 300));
+                await (await control(page, 'modal:diagnostics')).click();
+                await page.locator(rustSelector('diagnostics:text')).waitFor({ state: 'attached', timeout: 15_000 });
+                await (await control(page, 'diagnostics:copy')).click({ timeout: 15_000 });
+                await sleep(500);
+                const said = await page.locator('.selkies-ui-words [data-role="alert"]:has-text("Copied")').count();
+                const bundle = await copied(page);
+                const open = await page.locator(rustSelector('diagnostics:copy')).count();
+                const shown = await page.locator(rustSelector('diagnostics:text')).textContent();
+                const parts = Object.keys(fields(parseJson(bundle)));
+                res.check('and so is the JSON of the diagnostics as it is shown, whose dialog stays open', said > 0 && open === 1 && !!shown?.includes(bundle), [said, open, bundle.length, shown?.length]);
+                res.check('with what the server, the browser, and the interface say', ['server', 'transport_client', 'browser', 'interface'].every((part) => parts.includes(part)), parts);
+                await page.keyboard.press('Escape');
+                await sleep(500);
+            } else {
+                await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+                const json = page.locator('[role="dialog"] button:has-text("Copy JSON")');
+                await json.click({ timeout: 15_000 });
+                const said = await page.locator('[role="dialog"] button:has-text("Copied")').count();
+                await sleep(500);
+                const bundle = await copied(page);
+                const shown = await page.locator('[role="dialog"] pre').innerText();
+                res.check('and so is the JSON in its dialog, which stays open', said === 1 && bundle.length > 100 && bundle === shown, [said, bundle.length, shown.length]);
+                await page.keyboard.press('Escape');
+                await sleep(500);
+            }
             await ev(page, 'document.execCommand = () => false');
             await sidebarSection(page, 'Sharing');
             await link.click();
-            const failure = page.locator('[data-sonner-toast]:has-text("Copy Failed")');
+            const failure = page.locator(`${layout === RUST ? '.selkies-ui-words [data-role="alert"]' : '[data-sonner-toast]'}:has-text("Copy Failed")`);
             res.check('a copy that is refused says so', await failure.first().waitFor({ timeout: 4000 }).then(() => true, () => false));
         } finally {
             await browser.close();
@@ -3533,11 +3556,11 @@ async function typedClipboardBlock(host: Host, layout: string): Promise<Checks> 
 }
 
 /** The sidebar's handle by keyboard: focusable, it opens and folds the drawer; pressed by the mouse, it leaves the stream its focus. */
-async function handleKeysBlock(host: Host): Promise<Checks> {
-    const res = new Checks('handle-keys');
-    await tappedSidebar(host, 'handle-keys', async (page) => {
-        const handle = page.locator('.toggle-handle').first();
-        const open = async (): Promise<boolean> => (await page.locator('.sidebar.is-open').count()) > 0;
+async function handleKeysBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`handle-keys-${layout}`);
+    await tapped(host, `handle-keys-${layout}`, layout, async (page) => {
+        const handle = page.locator(layout === RUST ? rustSelector('.toggle-handle') : '.toggle-handle').first();
+        const open = (): Promise<boolean> => sidebarIsOpen(page);
         await ev(page, "document.getElementById('overlayInput').focus()");
         await sidebarOpen(page);
         await sidebarClose(page);
@@ -3550,9 +3573,11 @@ async function handleKeysBlock(host: Host): Promise<Checks> {
         await page.keyboard.press('Enter');
         await sleep(500);
         res.check('Enter on the handle opens the drawer', await open() && await handle.getAttribute('aria-expanded') === 'true');
-        await page.keyboard.press('Space');
+        // The Rust interface takes the keyboard as it opens, and Escape gives it back.
+        const shuts = layout === RUST ? 'Escape' : 'Space';
+        await page.keyboard.press(shuts);
         await sleep(500);
-        res.check('Space folds it', !(await open()) && await handle.getAttribute('aria-expanded') === 'false');
+        res.check(`${shuts} folds it`, !(await open()) && await handle.getAttribute('aria-expanded') === 'false');
         const sent = (await sentKeys(page)).slice(typed);
         res.check('and neither key reaches the session', sent.length === 0, sent);
     });
@@ -3606,7 +3631,7 @@ async function secondScreenKeysBlock(host: Host): Promise<Checks> {
 /** Where the keyboard is: the element's name (a control's, or the id of one without), and what holds it. */
 const keyboardAt = (page: Page): Promise<string> => ev<string>(page, `(() => {
     const e = document.activeElement;
-    const part = [['.toggle-handle', 'handle'], ['.sidebar', 'sidebar'], ['.toolbar', 'toolbar'], ['.edge-button', 'edge button'], ['[data-edge-fan]', 'fan'],
+    const part = [['.selkies-ui-words', 'interface'], ['#selkies-rust-ui-canvas', 'interface'], ['.toggle-handle', 'handle'], ['.sidebar', 'sidebar'], ['.toolbar', 'toolbar'], ['.edge-button', 'edge button'], ['[data-edge-fan]', 'fan'],
         ['[role="tablist"]', 'tabs'], ['.stats-overlay', 'stats'], ['[data-drag-handle]', 'panel'], ['#overlayInput', 'stream']].find(([sel]) => e.closest(sel));
     return part ? part[1] : e.tagName.toLowerCase();
 })()`);
@@ -3623,8 +3648,8 @@ async function sentBy(page: Page, act: () => Promise<void>): Promise<string[]> {
 async function hotkeyWayBlock(host: Host, layout: string): Promise<Checks> {
     const res = new Checks(`hotkey-way-${layout}`);
     await tapped(host, `hotkey-way-${layout}`, layout, async (page) => {
-        const entry = { default: 'handle', wish: 'toolbar', edge: 'edge button' }[layout];
-        const entries = (): Promise<number> => page.locator('[data-hotkey-entry]').count();
+        const entry = { default: 'handle', wish: 'toolbar', edge: 'edge button', [RUST]: 'interface' }[layout];
+        const entries = async (): Promise<number> => (layout === RUST ? Number(await sidebarIsOpen(page)) : page.locator('[data-hotkey-entry]').count());
         const press = async (chord: string): Promise<string> => { await page.keyboard.press(chord); await sleep(700); return keyboardAt(page); };
         const typed = async (key: string): Promise<string[]> => (await sentBy(page, () => page.keyboard.press(key))).filter((sent) => sent.startsWith('kd'));
         await ev(page, "document.getElementById('overlayInput').focus()");
@@ -3634,7 +3659,7 @@ async function hotkeyWayBlock(host: Host, layout: string): Promise<Checks> {
         res.check('a screen reader hears the stream by its name', stream?.name?.value === 'Selkies', stream?.name?.value);
         res.check('and the hotkey that leads out of it', stream?.description?.value === 'Ctrl + Alt + Shift + M: Move the keyboard focus to the dashboard and back', stream?.description?.value);
         // A bar is out from the start, so its first press folds it.
-        if (layout !== 'default') await press('Control+Shift+M');
+        if (!isSidebar(layout)) await press('Control+Shift+M');
         const [folded, opened] = [await entries(), (await press('Control+Shift+M'), await entries())];
         const kept = [...await typed('a'), ...await typed('Tab')];
         res.check('the hotkey opens the dashboard, and what is typed on goes to the session', folded === 0 && opened === 1 && kept.join() === 'kd,97,kd,65289', [folded, opened, kept]);
@@ -3660,9 +3685,10 @@ async function hotkeyWayBlock(host: Host, layout: string): Promise<Checks> {
 }
 
 /** Which way out of the stream it is told with: on an Apple keyboard the chord VoiceOver leaves alone, which works there; for a viewer none, until it is given the input. */
-async function streamHelpBlock(host: Host): Promise<Checks> {
-    const res = new Checks('stream-help');
-    const url = await dashboardServer(host, 'stream-help', 'default', 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
+async function streamHelpBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`stream-help-${layout}`);
+    const [handle, entry] = layout === RUST ? [rustSelector('.toggle-handle'), 'interface'] : ['.toggle-handle', 'handle'];
+    const url = await dashboardServer(host, `stream-help-${layout}`, layout, 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
     const told = (page: Page): Promise<string | null> => ev<string | null>(page, "document.getElementById(document.getElementById('overlayInput').getAttribute('aria-describedby'))?.textContent ?? null");
     const open = async (browser: Browser, link: string, script = ''): Promise<Page> => {
         const ctx = await modeContext(browser, 'websockets');
@@ -3670,6 +3696,7 @@ async function streamHelpBlock(host: Host): Promise<Checks> {
         const page = await ctx.newPage();
         await page.goto(link, { waitUntil: 'load' });
         await waitWsVideo(page);
+        await waitInterface(page);
         await sleep(800);
         return page;
     };
@@ -3681,12 +3708,12 @@ async function streamHelpBlock(host: Host): Promise<Checks> {
                 const help = await told(page);
                 await page.keyboard.press('Control+Meta+Shift+M');
                 await sleep(700);
-                res.check(`${name} is told of the chord with Command, which leads to the dashboard`, !!help?.startsWith('Ctrl + Cmd + Shift + M') && await keyboardAt(page) === 'handle', [help, await keyboardAt(page)]);
+                res.check(`${name} is told of the chord with Command, which leads to the dashboard`, !!help?.startsWith('Ctrl + Cmd + Shift + M') && await keyboardAt(page) === entry, [help, await keyboardAt(page)]);
                 await page.context().close();
             }
             const controller = await open(browser, url);
             const viewer = await open(browser, `${url}/?view=1`);
-            const sidebar = await viewer.locator('.toggle-handle').count();
+            const sidebar = await viewer.locator(handle).count();
             res.check('a viewer, whose stream takes no key, is told of no chord', sidebar === 1 && await told(viewer) === null, [sidebar, await told(viewer)]);
             await post(viewer, { type: 'viewerGrants', pad: false, input: true });
             await sleep(400);
@@ -3772,14 +3799,17 @@ async function focusReturnBlock(host: Host, layout: string): Promise<Checks> {
 }
 
 /** A toast's buttons take the keyboard's press, which is not the session's, and are named in the page's language; the pointer's press on a toast leaves the keyboard to the session. */
-async function toastKeysBlock(host: Host): Promise<Checks> {
-    const res = new Checks('toast-keys');
-    await tappedSidebar(host, 'toast-keys', async (page) => {
+async function toastKeysBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`toast-keys-${layout}`);
+    const rust = layout === RUST;
+    await tapped(host, `toast-keys-${layout}`, layout, async (page) => {
+        await waitInterface(page);
         await post(page, { type: 'fileUpload', payload: { status: 'error', fileName: 'toast.txt', message: 'disk full' } });
-        const toast = page.locator('[data-sonner-toast]');
-        const close = toast.locator('[data-close-button]');
-        await close.waitFor({ timeout: 5000 });
-        res.check('its close button is named by the dictionary', await close.getAttribute('aria-label') === 'Close', await close.getAttribute('aria-label'));
+        const toast = page.locator(rust ? rustSelector('notice:toast.txt') : '[data-sonner-toast]');
+        const close = rust ? page.locator(rustSelector('notice:toast.txt:close')) : toast.locator('[data-close-button]');
+        await close.waitFor({ state: 'attached', timeout: 5000 });
+        const named = await close.getAttribute('aria-label') ?? await close.textContent();
+        res.check('its close button is named by the dictionary', named === 'Close', named);
         await close.focus();
         const sent = await sentBy(page, () => page.keyboard.press('Enter'));
         await sleep(600);
@@ -3788,16 +3818,20 @@ async function toastKeysBlock(host: Host): Promise<Checks> {
 
         await page.mouse.click(1000, 600);
         await post(page, { type: 'fileUpload', payload: { status: 'start', fileName: 'toast.txt' } });
-        const title = toast.locator('[data-title]');
-        await title.waitFor({ timeout: 5000 });
+        const title = rust ? toast : toast.locator('[data-title]');
+        await title.waitFor({ state: 'attached', timeout: 5000 });
         await sleep(600);
-        await title.click();
+        const box = await title.boundingBox();
+        if (box) await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
         const typed = await sentBy(page, async () => { await page.keyboard.press('a'); await page.keyboard.press('Space'); });
         res.check('after a click on a toast\'s text what is typed is the session\'s', typed.includes('kd,97') && typed.includes('kd,32'), [typed, await keyboardAt(page)]);
-        await title.dblclick({ position: { x: 12, y: 8 } });
-        const selected = await ev<string>(page, 'String(getSelection())');
-        const beside = await sentBy(page, () => page.keyboard.press('a'));
-        res.check('and the pointer still selects in it, the keys the session\'s', selected.trim() === 'Uploading' && beside.includes('kd,97'), [selected, beside]);
+        // The words the Rust interface draws are not the page's to select.
+        if (!rust) {
+            await title.dblclick({ position: { x: 12, y: 8 } });
+            const selected = await ev<string>(page, 'String(getSelection())');
+            const beside = await sentBy(page, () => page.keyboard.press('a'));
+            res.check('and the pointer still selects in it, the keys the session\'s', selected.trim() === 'Uploading' && beside.includes('kd,97'), [selected, beside]);
+        }
         await post(page, { type: 'fileUpload', payload: { status: 'error', fileName: 'toast.txt', message: 'disk full' } });
         await close.focus();
         const back = await sentBy(page, () => page.keyboard.press('Enter'));
@@ -3808,9 +3842,9 @@ async function toastKeysBlock(host: Host): Promise<Checks> {
 }
 
 /** The button WebRTC shows where the browser wants a gesture before it plays: it has the keyboard, and Enter on it plays. */
-async function playKeyBlock(host: Host): Promise<Checks> {
-    const res = new Checks('play-key');
-    const url = await dashboardServer(host, 'play-key', 'default', 'webrtc');
+async function playKeyBlock(host: Host, layout = 'default'): Promise<Checks> {
+    const res = new Checks(`play-key-${layout}`);
+    const url = await dashboardServer(host, `play-key-${layout}`, layout, 'webrtc');
     try {
         const browser = await launchChromium();
         try {
@@ -4004,6 +4038,9 @@ const RUNS: Record<string, Run> = {
     'nested-dialog': async (h) => [await nestedDialogBlock(h)],
     'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
     'focus-return': async (h) => [await focusReturnBlock(h, 'wish'), await focusReturnBlock(h, 'edge')],
+    // The sidebar's way of the keyboard, in the Rust interface.
+    'rust-keys': async (h) => [await hotkeyWayBlock(h, RUST), await handleKeysBlock(h, RUST), await hiddenSidebarKeysBlock(h, RUST), await toastKeysBlock(h, RUST)],
+    'rust-keys-page': async (h) => [await streamHelpBlock(h, RUST), await playKeyBlock(h, RUST), await plainHttpCopyBlock(h, RUST)],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {

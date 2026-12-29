@@ -411,6 +411,11 @@ pub enum CoreEvent {
         /// Whether that is so.
         refused: bool,
     },
+    /// The diagnostics the page has collected.
+    Diagnostics {
+        /// As they are copied and saved.
+        text: String,
+    },
     /// Directory listing result from `/api/file-manager/browse`.
     FilesList {
         /// Remote directory path that was browsed.
@@ -1100,6 +1105,11 @@ impl WasmUi {
             }
             CoreEvent::FilesRefused { refused } => {
                 self.ui.state.files_refused = refused;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::Diagnostics { text } => {
+                self.ui.state.diagnostics_text = text;
                 self.ui.mark_dirty();
                 true
             }
