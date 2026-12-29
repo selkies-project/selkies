@@ -16,12 +16,14 @@
  * @module
  */
 import type { DisplayChoice } from '@/panels/tools';
+import type { Translucency } from '@/layouts/actions';
 import type { DashboardState } from '@/state/dashboard';
 import type { StreamSettings } from '@/state/settings';
 import { setHideOnBlur } from '@/state/hide-on-blur';
 import { getPrefixedKey, storeItem, storedBool, type ServerSettings } from '@/utils';
 import type { PlayerChoice, PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { numberOr, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
+import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
 import { isMacDesktop } from '../../../selkies-web-core/lib/util.ts';
 import type { PageNotices } from './page-notices';
 import type { WasmDevice } from './wasm-bridge';
@@ -33,6 +35,8 @@ export interface Session {
   hideOnBlur: boolean;
   dark: boolean;
   setTheme: (theme: 'dark' | 'light') => void;
+  /** Keeps how see-through the panels are, a grade from 0 to 3, for every layout. */
+  setTranslucency: (grade: Translucency) => void;
   player: PlayerState | null;
   players: PlayerChoice[];
   /** The host's displays, where the page can switch between them. */
@@ -126,6 +130,7 @@ export function picksOf({ dashboard: d, settings: s, hideOnBlur }: Session): Rec
     trackpad_mode: d.trackpad,
     trackpad_speed: d.trackpadSpeed,
     touch_scroll: d.touchScroll,
+    keyboard_button: d.keyboardButton,
     hide_on_blur: hideOnBlur,
     video_enabled: d.video,
     audio_enabled: d.audio,
@@ -163,6 +168,7 @@ export function deviceOf({ dashboard: d, settings: s }: Session): WasmDevice {
     webcam: navigator.mediaDevices !== undefined,
     speakers: s.isOutputSelectionSupported,
     touch: d.isTouch,
+    address: shareablePageURL(),
   };
 }
 
@@ -234,6 +240,7 @@ export function applyPick(session: Session, key: string, value: unknown): boolea
     case 'trackpad_mode': flip(d.toggleTrackpad); break;
     case 'trackpad_speed': amount(d.setTrackpadSpeed); break;
     case 'touch_scroll': flip(d.toggleTouchScroll); break;
+    case 'keyboard_button': flip(d.toggleKeyboardButton); break;
     case 'hide_on_blur': setHideOnBlur(value === true); break;
     case 'webcam_enabled': flip(d.toggleWebcam); break;
     case 'audio_volume':

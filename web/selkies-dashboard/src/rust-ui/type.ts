@@ -29,6 +29,9 @@ const FACES: readonly (readonly [number, string])[] = [
 /** The interface's own fonts, by the family each is known by. */
 const OWN: readonly (readonly [string, string])[] = [['selkies-ui-marks', marks], ['selkies-ui-prompts', prompts]];
 
+/** The longest the interface waits for the letters its language is written in, past which they come as they come. */
+const LETTERS_MS = 1500;
+
 /** The room kept around a piece, for letters that reach past the box the browser says they have. */
 const ROOM = 1;
 
@@ -81,16 +84,23 @@ export class PageType {
   }
 
   /**
-   * Loads the interface's own fonts, without which its buttons have no marks.
-   * One that fails leaves its marks blank, and the interface usable.
+   * Loads the interface's own fonts, without which its buttons have no marks,
+   * and the dashboard's typeface for what the interface says, which would change
+   * its sizes if it came after the first picture. One that fails leaves its
+   * marks blank, and the interface usable.
+   * @param words What it says.
    */
-  async load(): Promise<void> {
+  async load(words: string): Promise<void> {
+    const letters = [...new Set(words)].join('');
+    const typeface = Promise.all(['400', '700'].map((weight) => document.fonts.load(`${weight} 14px "Inter Variable"`, letters)));
+    const enough = Promise.race([typeface.catch(() => []), new Promise((resolve) => { setTimeout(resolve, LETTERS_MS); })]);
     const faces = OWN.map(([family, url]) => new FontFace(family, `url(${url})`));
     const loaded = await Promise.allSettled(faces.map((face) => face.load()));
     loaded.forEach((one) => {
       if (one.status === 'fulfilled') document.fonts.add(one.value);
       else console.error('A font of the interface did not load:', one.reason);
     });
+    await enough;
   }
 
   /**

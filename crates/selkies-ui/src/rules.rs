@@ -419,6 +419,8 @@ impl UiState {
                 | "enable_binary_clipboard"
                 | "anti_aliasing"
                 | "scaleLocallyManual" => device.browser,
+                // The button that raises the keyboard floats over the page.
+                "keyboard_button" => device.browser && device.touch,
                 "trackpad_mode" | "trackpad_speed" | "touch_scroll" => {
                     device.browser || device.touch
                 }

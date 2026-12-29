@@ -10,12 +10,20 @@
  * Whatever part of the page has something to say raises a toast, and this
  * hands the list on as words, with what its button does. The toaster that
  * would draw them also ends each when its time is over, so where the interface
- * draws them that is done here.
+ * draws them that is done here, and as the toaster does it: the time of one
+ * runs only while the page is seen.
  * @module
  */
 import * as React from 'react';
 import { toast, useSonner, type ToastT } from 'sonner';
 import type { WasmPageNotice } from './wasm-bridge';
+
+/** Whether the page is seen. */
+const subscribeSeen = (changed: () => void): (() => void) => {
+  document.addEventListener('visibilitychange', changed);
+  return () => { document.removeEventListener('visibilitychange', changed); };
+};
+const isSeen = (): boolean => !document.hidden;
 
 /** How long a toast that names no time stays, in milliseconds, as the toaster has it. */
 const USUAL_MS = 4000;
@@ -96,7 +104,8 @@ function read(one: ToastT): WasmPageNotice & { run: () => boolean; runOther: () 
  */
 export function usePageNotices(drawn: boolean): PageNotices {
   const { toasts } = useSonner();
-  const ends = React.useRef(new Map<ToastT['id'], { of: ToastT; timer: number }>());
+  const ends = React.useRef(new Map<ToastT['id'], { of: ToastT; timer: number; left: number; since: number }>());
+  const seen = React.useSyncExternalStore(subscribeSeen, isSeen);
 
   React.useEffect(() => {
     if (!drawn) return;
@@ -109,9 +118,21 @@ export function usePageNotices(drawn: boolean): PageNotices {
     for (const one of toasts) {
       const lasts = one.type === 'loading' ? Infinity : one.duration ?? USUAL_MS;
       if (held.has(one.id) || lasts === Infinity) continue;
-      held.set(one.id, { of: one, timer: window.setTimeout(() => { toast.dismiss(one.id); }, lasts) });
+      held.set(one.id, { of: one, timer: 0, left: lasts, since: 0 });
     }
-  }, [toasts, drawn]);
+    const now = performance.now();
+    for (const [id, end] of held) {
+      if (seen === (end.timer !== 0)) continue;
+      if (seen) {
+        end.since = now;
+        end.timer = window.setTimeout(() => { toast.dismiss(id); }, end.left);
+      } else {
+        window.clearTimeout(end.timer);
+        end.timer = 0;
+        end.left = Math.max(0, end.left - (now - end.since));
+      }
+    }
+  }, [toasts, drawn, seen]);
   React.useEffect(() => {
     const held = ends.current;
     return () => { held.forEach(({ timer }) => { window.clearTimeout(timer); }); };

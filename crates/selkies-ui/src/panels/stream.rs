@@ -405,6 +405,9 @@ pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
         )
     };
     let mut out = Vec::new();
+    if !held.error.is_empty() {
+        out.push(Node::text("audio:error", clean(&held.error), Prose::Alarm));
+    }
     if make.s.shown("audio_input") && make.s.snapshot.role != SessionRole::Viewer {
         out.push(
             picker(

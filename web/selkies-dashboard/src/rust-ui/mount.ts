@@ -322,14 +322,15 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   }
   console.info(`[selkies-ui] renderer: ${gpuPicture ? 'webgl2' : 'canvas2d'}`);
 
+  const locale = resolveLocale(navigator.language || 'en');
+  const strings = JSON.stringify(flattenDictionary(translations[locale] ?? {}, clientTranslations[locale] ?? {}));
   const type = new PageType();
   const [bridge, presetsJson] = await Promise.all([
     WasmUiBridge.load(type),
     fetchPresetsJson(),
-    type.load(),
+    type.load(strings),
   ]);
 
-  const darkActive = detectDarkMode();
   let disposed = false;
 
   const allowedShells = resolveAllowedShells();
@@ -352,18 +353,17 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     cpuPicture.resize(initialWidth, initialHeight);
   }
 
-  const locale = resolveLocale(navigator.language || 'en');
   bridge.init({
     shell: initialShell,
     allowed_shells: allowedShells,
     locale,
-    strings: JSON.stringify(flattenDictionary(translations[locale] ?? {}, clientTranslations[locale] ?? {})),
+    strings,
     width: initialWidth,
     height: initialHeight,
     scale: initialScale,
     insets: initialInsets,
     touch: fingerSized(),
-    dark: darkActive,
+    dark: detectDarkMode(),
     presets_json: presetsJson,
     transport: initialTransport,
     is_secondary_display: isSecondaryDisplay,
@@ -438,8 +438,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     return false;
   };
 
-  // Event-driven gamepad watcher: zero RAF overhead when no physical non-touch
-  // gamepad is connected and the dashboard is closed.
+  // The gamepads are read every frame while one is connected, which the browser says, and never otherwise.
   let padPollId: number | null = null;
   let physicalPadConnected = hasPhysicalGamepad();
   const prevPadButtons = new Map<number, boolean[]>();
@@ -465,7 +464,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     }
     try {
       const captured = bridge.inputCaptured();
-      if (!physicalPadConnected && !captured) {
+      if (!physicalPadConnected) {
         prevPadButtons.clear();
         prevComboActive.clear();
         return;
@@ -527,7 +526,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
         }
       }
       physicalPadConnected = anyPhysical;
-      if (!disposed && (physicalPadConnected || bridge.inputCaptured())) {
+      if (!disposed && physicalPadConnected) {
         padPollId = requestAnimationFrame(pollGamepads);
       } else {
         prevPadButtons.clear();
@@ -542,10 +541,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const syncGamepadPolling = (): void => {
     if (disposed) return;
-    const shouldPoll = physicalPadConnected || bridge.inputCaptured();
-    if (shouldPoll && padPollId === null) {
+    if (physicalPadConnected && padPollId === null) {
       padPollId = requestAnimationFrame(pollGamepads);
-    } else if (!shouldPoll && padPollId !== null) {
+    } else if (!physicalPadConnected && padPollId !== null) {
       cancelAnimationFrame(padPollId);
       padPollId = null;
       prevPadButtons.clear();
@@ -633,7 +631,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
         cpuPicture.resize(w, h);
       }
       bridge.setInsets(insets[0], insets[1], insets[2], insets[3]);
-      bridge.resize(w, h, scale, fingerSized(), darkActive);
+      bridge.resize(w, h, scale, fingerSized());
       coreBridge?.scheduleFrame();
     } catch (err) {
       console.error('[selkies-ui] viewport sync error:', err);

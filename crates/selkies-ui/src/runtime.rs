@@ -21,7 +21,7 @@ use crate::act;
 use crate::anim::AnimClock;
 use crate::arrange;
 use crate::batch::UiFrame;
-use crate::contract::{ConnectionStatus, DisplayMode, UiCommand};
+use crate::contract::{ConnectionStatus, DisplayMode, UiCommand, UiShellId};
 use crate::draw::{Canvas, CpuSurface};
 use crate::field::FieldView;
 use crate::font;
@@ -460,12 +460,20 @@ impl SelkiesUi {
 
     /// Whether the stream's figures are on the screen.
     pub fn stats_active(&self) -> bool {
-        self.state.dashboard_open || self.state.stats_overlay.mode != StatsOverlayMode::Off
+        let state = &self.state;
+        // Every look but Classic has some of them in its header.
+        let shown = state.active_shell != UiShellId::Classic
+            || state.open_sections.contains("stats")
+            || state.modal == ModalKind::Diagnostics;
+        (state.dashboard_open && shown) || state.stats_overlay.mode != StatsOverlayMode::Off
     }
 
     /// Whether the media player is on the screen.
     pub fn media_panel_open(&self) -> bool {
-        self.scene.items().any(|item| item.node.id == "card:media")
+        self.scene.items().any(|item| {
+            let is_open = matches!(item.node.what, What::Section { open: true, .. });
+            item.node.id == "card:media" || (is_open && item.node.id == "section:media")
+        })
     }
 
     /// Whether a field is written in, for which a phone shows its keyboard.

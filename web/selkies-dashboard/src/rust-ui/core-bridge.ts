@@ -31,7 +31,7 @@ import {
   getStorageAppName,
   onCoreMessage,
 } from '@/utils';
-import { trackPosition } from '../../../selkies-web-core/lib/media-player.ts';
+import { trackPosition, type PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { errorMessage, fields, isRecord, numberOr, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
 import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/lib/session-token.ts';
@@ -67,11 +67,27 @@ const PREF_ACTIVATOR_KEY = 'rust_ui_activator';
 const PREF_ACTIVATOR_AUTO_HIDE_KEY = 'rust_ui_activator_auto_hide';
 const PREF_HANDLE_TOLD_KEY = 'rust_ui_handle_told';
 const PREF_STATS_OVERLAY_KEY = 'rust_ui_stats_overlay';
-const PREF_TRANSLUCENCY_KEY = 'rust_ui_translucency';
+/** The dashboard's own names: whether the figures are over the stream, and how see-through the panels are, from 0 to 3. */
+const STATS_STRIP_KEY = 'stats_strip';
+const TRANSLUCENCY_KEY = 'bar_translucency';
+/** How solid the panels are at each of those grades, in percent (`GRADES` in `look.rs`). */
+const GRADES = [100, 88, 76, 64] as const;
 const PREF_GAMEPAD_RUMBLE_KEY = 'gamepad_rumble';
 
 /** Maximum delta time passed into `tick()` for a single animation step. */
 const MAX_TICK_DT_MS = 100;
+/** What the interface shows as soon as it is asked for, ahead of the page, which may not do it. */
+const SHOWN_AHEAD = ['picks', 'theme', 'touch_gamepad', 'place_screen'] as const;
+/** How long after the last of what was asked for the page's own state is shown, by when it has taken it. */
+const SHOW_AGAIN_MS = 100;
+/** How often the position of a track that plays is told while its player is on the screen. */
+const TRACK_MS = 1000;
+/** How long the pointer rests before the track goes to where it was moved, and the least time between two volumes. */
+const SEEK_MS = 250;
+const VOLUME_MS = 80;
+/** How long a slider of the player's stays where it was let go, by when the player has followed. */
+const SETTLE_MS = 1000;
+
 /** Threshold below which a scheduled wakeup stays on `requestAnimationFrame` instead of `setTimeout`. */
 const RAF_WAKE_THRESHOLD_MS = 32;
 
@@ -198,6 +214,12 @@ export class CoreBridge {
   private lastStatsActive = false;
   private lastMediaPanelOpen = false;
   private filesCwd = '';
+  /** Whether a folder was ever listed, which then follows the uploads. */
+  private filesListed = false;
+  private showAgainTimer: ReturnType<typeof setTimeout> | undefined;
+  private trackTimer: ReturnType<typeof setInterval> | undefined;
+  /** What the user moves of the player's: the value, how long it stands in for the player's own, and when it was last sent. */
+  private readonly moved = new Map<'seek' | 'volume', { value: number; until: number; sent: number; timer: ReturnType<typeof setTimeout> }>();
   private disposed = false;
 
   private rafId: number | null = null;
@@ -206,6 +228,7 @@ export class CoreBridge {
   private wakeScheduledAt: number | null = null;
 
   private readonly unsubCoreMessage: () => void;
+  private readonly listDevices = (): void => { this.session?.settings.relistAudioDevices(); };
   private readonly tellFigures = (): void => {
     figureEvents().forEach((event) => { this.tell(event); });
     this.tellConnection();
@@ -231,6 +254,7 @@ export class CoreBridge {
 
     this.unsubCoreMessage = onCoreMessage((message) => { this.hear(message); });
     window.addEventListener(STATS_EVENT, this.tellFigures);
+    if ('mediaDevices' in navigator) navigator.mediaDevices.addEventListener('devicechange', this.listDevices);
     this.wishes.forEach((wish) => { wish.addEventListener('change', this.tellEase); });
     window.__selkiesUiAgent = (cmd: string): string => {
       const reply = this.bridge.agentDispatch(cmd);
@@ -280,8 +304,20 @@ export class CoreBridge {
       outputs: s.audioOutputDevices.map(({ deviceId, label }) => ({ id: deviceId, label })),
       selected_input: s.selectedInputDeviceId,
       selected_output: s.selectedOutputDeviceId,
+      error: s.audioDeviceError ?? '',
     });
     this.tell({ type: 'media_players', players: session.players.map(({ id, name }) => ({ id, label: name })) });
+    this.tellPlayer(player);
+    this.cover.show(player?.artwork ?? '');
+    this.settle();
+  }
+
+  /** Tells the player as it is now, but for what the user has just moved. */
+  private tellPlayer(player: PlayerState | null): void {
+    const own = (what: 'seek' | 'volume'): number | undefined => {
+      const held = this.moved.get(what);
+      return held && performance.now() < held.until ? held.value : undefined;
+    };
     this.tell({
       type: 'media_player',
       player: player && {
@@ -295,13 +331,57 @@ export class CoreBridge {
         can_seek: player.canSeek,
         shuffle: player.shuffle,
         repeat: player.repeat,
-        volume: player.volume,
+        volume: player.volume === null ? null : own('volume') ?? player.volume,
         length_secs: player.length,
-        position_secs: trackPosition(player),
+        position_secs: own('seek') ?? trackPosition(player),
       },
     });
-    this.cover.show(player?.artwork ?? '');
-    this.settle();
+    this.followTrack();
+  }
+
+  /** Tells the position again and again while a track plays on the screen, and at no other time. */
+  private followTrack(): void {
+    const player = this.session?.player;
+    const plays = this.lastMediaPanelOpen && player?.state === 'playing' && player.length > 0;
+    if (plays === (this.trackTimer !== undefined)) return;
+    clearInterval(this.trackTimer);
+    this.trackTimer = plays ? setInterval(() => { this.tellPlayer(this.session?.player ?? null); }, TRACK_MS) : undefined;
+  }
+
+  /**
+   * Moves the track or the volume: the track once the pointer rests, since a player loads anew at each
+   * place, the volume as it goes.
+   */
+  private move(what: 'seek' | 'volume', value: number): void {
+    const now = performance.now();
+    const before = this.moved.get(what);
+    clearTimeout(before?.timer);
+    const sent = before?.sent ?? 0;
+    const held = { value, until: now + SETTLE_MS, sent, timer: setTimeout(() => {
+      held.sent = performance.now();
+      controlMedia(what, value);
+      held.timer = setTimeout(() => { this.tellPlayer(this.session?.player ?? null); }, SETTLE_MS);
+      held.until = performance.now() + SETTLE_MS;
+    }, what === 'seek' ? SEEK_MS : Math.max(0, VOLUME_MS - (now - sent))) };
+    this.moved.set(what, held);
+  }
+
+  /** Shows the page's own state again, and so takes back what was asked for and did not come about. */
+  private readonly showAgain = (): void => {
+    SHOWN_AHEAD.forEach((kind) => { this.told.delete(kind); });
+    if (this.session) this.update(this.session);
+  };
+
+  /** Does so once nothing more is asked for and the page has taken what was. */
+  private showAgainSoon(): void {
+    clearTimeout(this.showAgainTimer);
+    this.showAgainTimer = setTimeout(this.showAgain, SHOW_AGAIN_MS);
+  }
+
+  /** A stream is on once the core says so: a microphone may be refused, or be asked about for long. */
+  private showStreams(): void {
+    this.told.delete('picks');
+    if (this.session) this.tell({ type: 'picks', values: picksOf(this.session) });
   }
 
   /**
@@ -391,6 +471,10 @@ export class CoreBridge {
     this.apps.dispose();
     this.cover.dispose();
     window.removeEventListener(STATS_EVENT, this.tellFigures);
+    if ('mediaDevices' in navigator) navigator.mediaDevices.removeEventListener('devicechange', this.listDevices);
+    clearTimeout(this.showAgainTimer);
+    clearInterval(this.trackTimer);
+    this.moved.forEach(({ timer }) => { clearTimeout(timer); });
     this.wishes.forEach((wish) => { wish.removeEventListener('change', this.tellEase); });
     if (this.lastStatsActive) postToCore({ type: 'statsOpen', open: false });
     if (this.lastMediaPanelOpen) postToCore({ type: 'mediaPanelOpen', open: false });
@@ -436,21 +520,19 @@ export class CoreBridge {
 
     const rawStats = parseJson(safeGetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY)));
     if (isRecord(rawStats)) {
-      const mode = numberOr(rawStats.mode);
       const x = numberOr(rawStats.x);
       const y = numberOr(rawStats.y);
-      if (mode !== undefined) prefs.stats_mode = Math.max(0, Math.min(2, Math.round(mode)));
       if (x !== undefined) prefs.stats_x = x;
       if (y !== undefined) prefs.stats_y = y;
     }
 
-    const rawTranslucency = safeGetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY));
-    if (rawTranslucency !== null) {
-      const parsed = Number.parseInt(rawTranslucency, 10);
-      if (Number.isFinite(parsed)) {
-        prefs.translucency = Math.max(0, Math.min(100, parsed));
-      }
-    }
+    // How much of them shows is this interface's own, whether they do is every layout's.
+    const full = isRecord(rawStats) && numberOr(rawStats.mode) === 2;
+    prefs.stats_mode = safeGetStorage(getPrefixedKey(STATS_STRIP_KEY)) !== 'true' ? 0 : full ? 2 : 1;
+
+    const grade = safeGetStorage(getPrefixedKey(TRANSLUCENCY_KEY));
+    const solid = grade === null ? undefined : GRADES[Number(grade)];
+    if (solid !== undefined) prefs.translucency = solid;
 
     const rawRumble = safeGetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY));
     if (rawRumble !== null) prefs.gamepad_rumble = rawRumble === 'true';
@@ -523,6 +605,9 @@ export class CoreBridge {
         }
         break;
       }
+      case 'fileUpload':
+        if (this.filesListed && fields(message.payload).status === 'end') void this.browseFiles(this.filesCwd);
+        break;
       case 'clipboardContentUpdate':
         this.tell({
           type: 'clipboard',
@@ -548,8 +633,15 @@ export class CoreBridge {
       case 'set_display_mode':
         if ((data === 'fullscreen') !== (document.fullscreenElement !== null)) session?.dashboard.toggleFullscreen();
         break;
-      case 'set_setting': this.set(word('key'), given.value); break;
-      case 'toggle_stream': this.toggleStream(word('kind'), given.enabled === true); break;
+      case 'set_setting':
+        this.set(word('key'), given.value);
+        if (word('key') === 'webcam_enabled') this.showStreams();
+        else this.showAgainSoon();
+        break;
+      case 'toggle_stream':
+        this.toggleStream(word('kind'), given.enabled === true);
+        this.showStreams();
+        break;
       case 'set_recording': void this.toggleRecording(data === true); break;
       case 'disconnect': {
         const d = session?.dashboard;
@@ -561,18 +653,28 @@ export class CoreBridge {
       }
       case 'media_control': {
         const value = given.value;
-        controlMedia(word('action'), typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? value : undefined);
+        const action = word('action');
+        if ((action === 'seek' || action === 'volume') && typeof value === 'number') {
+          this.move(action, value);
+          break;
+        }
+        controlMedia(action, typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? value : undefined);
         break;
       }
       case 'launch_second_display': {
         const d = session?.dashboard;
         const side = oneOf(given.direction, ['up', 'down', 'left', 'right'] as const);
         if (side) d?.launchWindow(side, d.placements?.[side]);
-        else void d?.addScreen();
+        else if (d) {
+          // The interface shut its own question, which the page still has open.
+          d.dismissPlacements();
+          void d.addScreen().then(() => { this.showAgainSoon(); });
+        }
         break;
       }
       case 'set_touch_gamepad':
         if (session && session.dashboard.touchGamepad !== data) session.dashboard.toggleTouchGamepad();
+        this.showAgainSoon();
         break;
       case 'set_gamepad_rumble': postToCore({ type: 'setGamepadRumble', value: data === true }); break;
       case 'browse_files': void this.browseFiles(word('path')); break;
@@ -609,6 +711,7 @@ export class CoreBridge {
       case 'set_clipboard_text': postToCore({ type: 'clipboardUpdateFromUI', text: data }); break;
       case 'set_stats_overlay':
         safeSetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY), JSON.stringify({ mode: given.mode, x: given.x_frac, y: given.y_frac }));
+        session?.dashboard.setStatsOpen(given.mode !== 0);
         break;
       case 'allow_file_prompts': postToCore({ type: 'fileDialogsAllow' }); break;
       case 'handle_told': safeSetStorage(getPrefixedKey(PREF_HANDLE_TOLD_KEY), 'true'); break;
@@ -633,7 +736,7 @@ export class CoreBridge {
         else session.settings.resetResolution();
         break;
       case 'activator_auto_hide': safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_AUTO_HIDE_KEY), String(value === true)); break;
-      case 'translucency': safeSetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY), String(value)); break;
+      case 'translucency': session.setTranslucency(([1, 2, 3] as const).find((grade) => GRADES[grade] === value) ?? 0); break;
       default:
         if (!applyPick(session, key, value)) postToCore({ type: 'settings', settings: { [key]: value } });
         // A switch of the clipboard's is in no state of the dashboard's that would have this told.
@@ -673,9 +776,11 @@ export class CoreBridge {
   private async browseFiles(path: string): Promise<void> {
     const normalized = trimSlashes(path);
     this.filesCwd = normalized;
+    this.filesListed = true;
     try {
       const items = await listSessionFiles(normalized);
-      if (this.disposed) return;
+      // Another folder may have been opened meanwhile.
+      if (this.disposed || this.filesCwd !== normalized) return;
       const entries: WasmFileEntry[] = items.map((item) => ({
         name: item.name,
         path: item.path,
@@ -690,7 +795,7 @@ export class CoreBridge {
         error: null,
       });
     } catch (err) {
-      if (this.disposed) return;
+      if (this.disposed || this.filesCwd !== normalized) return;
       this.happen({
         type: 'files_list',
         cwd: normalized,
@@ -712,7 +817,7 @@ export class CoreBridge {
       this.happen({
         type: 'toast',
         level: 'success',
-        message: folderName,
+        message: t('files.folderCreated', { name: folderName }),
       });
       await this.browseFiles(this.filesCwd);
     } catch (err) {
@@ -720,7 +825,7 @@ export class CoreBridge {
       this.happen({
         type: 'toast',
         level: 'error',
-        message: errorMessage(err),
+        message: t('files.folderCreateFailed', { error: errorMessage(err) }),
       });
       this.scheduleFrame();
     }
@@ -792,6 +897,7 @@ export class CoreBridge {
     const mediaOpen = this.bridge.mediaPanelOpen();
     if (mediaOpen !== this.lastMediaPanelOpen) {
       this.lastMediaPanelOpen = mediaOpen;
+      this.tellPlayer(this.session?.player ?? null);
       postToCore({ type: 'mediaPanelOpen', open: mediaOpen });
     }
   }

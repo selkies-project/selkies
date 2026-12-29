@@ -115,6 +115,9 @@ pub fn scene(
         out.parts.push(stage.hub());
     } else {
         let open = state.motion.open_spring.current.clamp(0.0, 1.0);
+        // A page's gaming mode has the pointer locked in the stream, where the handle would only cover the game.
+        let handle =
+            state.renderable().chrome && !(state.device.browser && state.on("gaming_mode"));
         if state.dashboard_open || open > 0.01 {
             let mut parts = stage.shell();
             if open < 0.999 {
@@ -125,11 +128,10 @@ pub fn scene(
             out.parts.extend(parts);
             // In Classic mode on desktop, the slim left-edge toggle handle stays over the drawer's
             // left margin throughout the slide so clicking it folds the sidebar back without blinking.
-            if state.active_shell == UiShellId::Classic && state.renderable().chrome && !look.touch
-            {
+            if state.active_shell == UiShellId::Classic && handle && !look.touch {
                 out.parts.push(stage.handle());
             }
-        } else if state.renderable().chrome {
+        } else if handle {
             out.parts.push(stage.handle());
         }
         out.parts.extend(stage.overlay());

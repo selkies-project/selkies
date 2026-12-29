@@ -1815,6 +1815,9 @@ pub struct AudioDevicesState {
     pub selected_input: String,
     /// Currently selected audio output device identifier.
     pub selected_output: String,
+    /// Why there are none to pick, in the host's words, or empty.
+    #[serde(default)]
+    pub error: String,
 }
 
 /// Synchronized remote clipboard preview state.
@@ -2026,7 +2029,7 @@ fn default_hub_transition_spring() -> Spring {
 }
 
 /// A figure, a row, or a meter of the stream as the page words it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Told {
     /// Which it is.
     pub key: String,
@@ -2085,6 +2088,8 @@ pub struct Device {
     pub speakers: bool,
     /// Whether it is used by touch.
     pub touch: bool,
+    /// The page's address as it is handed to others, or empty where the host is none.
+    pub address: String,
 }
 
 impl Default for Device {
@@ -2102,6 +2107,7 @@ impl Default for Device {
             webcam: true,
             speakers: true,
             touch: false,
+            address: String::new(),
         }
     }
 }

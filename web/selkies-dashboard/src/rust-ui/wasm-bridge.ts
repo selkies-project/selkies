@@ -330,6 +330,8 @@ export interface WasmDevice {
   webcam: boolean;
   speakers: boolean;
   touch: boolean;
+  /** The page's address as it is handed to others. */
+  address: string;
 }
 
 /** A figure, a row, or a meter as the page words it. */
@@ -439,6 +441,8 @@ export type WasmEvent =
       outputs: WasmAudioDeviceEntry[];
       selected_input: string;
       selected_output: string;
+      /** Why the browser gave none, or empty. */
+      error: string;
     }
   | {
       type: 'restore_prefs';
@@ -480,7 +484,7 @@ interface WasmUiExports {
   selkies_ui_dealloc: WasmFn2Void;
   selkies_ui_init: WasmFn2;
   selkies_ui_set_insets: WasmFn4Void;
-  selkies_ui_resize: WasmFn5Void;
+  selkies_ui_resize: WasmFn4Void;
   selkies_ui_push_event: WasmFn2;
   selkies_ui_input: WasmFn2;
   selkies_ui_tick: WasmFn2;
@@ -548,7 +552,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_dealloc: requireExport<WasmFn2Void>(exports, 'selkies_ui_dealloc', 2),
     selkies_ui_init: requireExport<WasmFn2>(exports, 'selkies_ui_init', 2),
     selkies_ui_set_insets: requireExport<WasmFn4Void>(exports, 'selkies_ui_set_insets', 4),
-    selkies_ui_resize: requireExport<WasmFn5Void>(exports, 'selkies_ui_resize', 5),
+    selkies_ui_resize: requireExport<WasmFn4Void>(exports, 'selkies_ui_resize', 4),
     selkies_ui_push_event: requireExport<WasmFn2>(exports, 'selkies_ui_push_event', 2),
     selkies_ui_input: requireExport<WasmFn2>(exports, 'selkies_ui_input', 2),
     selkies_ui_tick: requireExport<WasmFn2>(exports, 'selkies_ui_tick', 2),
@@ -657,17 +661,16 @@ export class WasmUiBridge {
   }
 
   /**
-   * Updates viewport size, scale factor, touch modality, and dark-mode preference.
+   * Updates viewport size, scale factor, and touch modality.
    * @param w Logical viewport width in CSS pixels.
    * @param h Logical viewport height in CSS pixels.
    * @param scale Device pixel ratio.
    * @param touch Whether primary pointer input is coarse touch.
-   * @param dark Whether dark appearance is active.
    */
-  resize(w: number, h: number, scale: number, touch: boolean, dark: boolean): void {
+  resize(w: number, h: number, scale: number, touch: boolean): void {
     this.logicalWidth = Math.max(1, Math.round(w));
     this.logicalHeight = Math.max(1, Math.round(h));
-    this.api.selkies_ui_resize(this.logicalWidth, this.logicalHeight, scale, touch ? 1 : 0, dark ? 1 : 0);
+    this.api.selkies_ui_resize(this.logicalWidth, this.logicalHeight, scale, touch ? 1 : 0);
   }
 
   /**

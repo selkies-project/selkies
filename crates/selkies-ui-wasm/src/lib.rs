@@ -449,6 +449,9 @@ pub enum CoreEvent {
         /// Currently selected audio output device ID.
         #[serde(default)]
         selected_output: String,
+        /// Why the browser gave none, or empty.
+        #[serde(default)]
+        error: String,
     },
     /// Persisted browser preferences restored immediately after initialization.
     RestorePrefs {
@@ -1130,12 +1133,14 @@ impl WasmUi {
                 outputs,
                 selected_input,
                 selected_output,
+                error,
             } => {
                 self.ui.state.audio_devices = AudioDevicesState {
                     inputs,
                     outputs,
                     selected_input,
                     selected_output,
+                    error,
                 };
                 self.ui.mark_dirty();
                 true
@@ -1318,9 +1323,9 @@ pub extern "C" fn selkies_ui_set_insets(top: f32, right: f32, bottom: f32, left:
     });
 }
 
-/// Updates logical viewport dimensions, pixel scale, touch flag, and dark-mode polarity.
+/// Updates logical viewport dimensions, pixel scale, and touch flag.
 #[unsafe(no_mangle)]
-pub extern "C" fn selkies_ui_resize(w: u32, h: u32, scale: f32, touch: u32, dark: u32) {
+pub extern "C" fn selkies_ui_resize(w: u32, h: u32, scale: f32, touch: u32) {
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return;
@@ -1328,16 +1333,14 @@ pub extern "C" fn selkies_ui_resize(w: u32, h: u32, scale: f32, touch: u32, dark
         let Some(wasm_ui) = guard.as_mut() else {
             return;
         };
-        let is_dark = dark != 0;
         let metrics = DisplayMetrics {
             width: w.max(1),
             height: h.max(1),
             scale: sanitize_scale(scale),
             insets: wasm_ui.ui.metrics.insets,
             touch: touch != 0,
-            dark_mode: is_dark,
+            dark_mode: wasm_ui.ui.metrics.dark_mode,
         };
-        wasm_ui.ui.state.theme_dark = is_dark;
         let _ = wasm_ui.ui.handle_input(&UiInput::Resize(metrics));
     });
 }
@@ -2241,7 +2244,7 @@ mod tests {
         assert_eq!(push_event_json(r#"{"type":"toggle_dashboard"}"#), 1);
         // Settle the open spring (CPU snap) and reset process-global glyph atlas epoch.
         let _ = selkies_ui_tick(16, 0);
-        selkies_ui_resize(640, 360, 1.0, 0, 1);
+        selkies_ui_resize(640, 360, 1.0, 0);
         selkies_ui_invalidate_gpu();
 
         let header_ptr = selkies_ui_draw_gpu();
@@ -2532,7 +2535,7 @@ mod tests {
             assert_eq!(wasm_ui.ui.metrics.scale, 1.0);
         });
 
-        selkies_ui_resize(0, 0, f32::NAN, 0, 1);
+        selkies_ui_resize(0, 0, f32::NAN, 0);
         STATE.with(|cell| {
             let guard = cell.borrow();
             let wasm_ui = guard.as_ref().expect("initialized");

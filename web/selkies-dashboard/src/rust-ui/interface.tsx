@@ -15,6 +15,7 @@ import { TOUCH_GAMEPAD_HOST_DIV_ID, useDashboard } from "@/state/dashboard";
 import { useHideOnBlur } from "@/state/hide-on-blur";
 import { useMediaPlayer, usePlayerChoices } from "@/state/media-player";
 import { useSettings } from "@/state/settings-context";
+import { useBarPrefs } from "@/layouts/actions";
 import { useDisplayChoices } from "@/panels/tools";
 import { VirtualKeyboardButton } from "@/panels/gamepads";
 import { PageNotices } from "@/panels/notices";
@@ -30,6 +31,7 @@ export default function RustInterface({ onFail }: { onFail: () => void }) {
   const [mounted, setMounted] = React.useState<MountedRustUi | null>(null);
   const [open, setOpen] = React.useState(false);
   const { resolvedTheme, setTheme } = useTheme();
+  const { setTranslucency } = useBarPrefs();
   const session = {
     dashboard: useDashboard(),
     settings: useSettings(),
@@ -40,6 +42,7 @@ export default function RustInterface({ onFail }: { onFail: () => void }) {
     notices: usePageNotices(mounted !== null),
     dark: resolvedTheme === "dark",
     setTheme,
+    setTranslucency,
   };
 
   React.useEffect(() => {

@@ -312,6 +312,8 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await press(page, 'notice:letter.txt:close');
         await sleep(400);
         res.check('and goes when it is closed', await said.count() === 0);
+        // Its time runs while the page is seen, which a download or a chooser may have covered.
+        await page.bringToFront();
         await say({ status: 'end' });
         res.check('one that is over is said', /letter\.txt/.test(await notice()));
         await sleep(5000);
@@ -581,6 +583,130 @@ async function drawer(host: Host): Promise<Checks> {
     return res;
 }
 
+/** What a screen reader is told of a control: its state, or a slider's value. */
+const told = (page: Page, id: string): Promise<string | null> => ev(page, `(() => {
+  const held = document.querySelector('.selkies-ui-words [data-id="${id}"]');
+  return held && ['aria-valuetext', 'aria-pressed', 'aria-checked'].map((name) => held.getAttribute(name)).find((value) => value !== null) || null;
+})()`);
+
+/** The interface shows what the page does and has, not what was last pressed, and keeps it where the dashboard finds it. */
+async function truth(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-truth');
+    const { url } = await host.start({ label: 'truth', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'classic' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1000, height: 1400 }, locale: 'en-US', colorScheme: 'dark' });
+        // Refused after a while, as by a user who reads the question; and a browser that knows no screens.
+        await ctx.addInitScript({ content: `MediaDevices.prototype.getUserMedia = () => new Promise((_, refuse) => {
+          setTimeout(() => { refuse(new DOMException('refused', 'NotAllowedError')); }, 300);
+        });
+        delete window.getScreenDetails;
+        window.__frames = 0;
+        const frame = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = (run) => frame((now) => { window.__frames += 1; run(now); });` });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await waitWsVideo(page, 45)));
+        await sleep(1500);
+        const handle = (await find(page, 'activator'))?.rect ?? [0, 0, 0, 0];
+        const turn = async (): Promise<void> => {
+            await page.mouse.click(handle[0] + 6, handle[1] + handle[3] / 2);
+            await sleep(700);
+        };
+        await turn();
+        res.check('it opens', await shows(page, 'classic:menu'));
+
+        // Over the interface, which then has the keyboard as well.
+        await page.mouse.move(150, 1350);
+        await page.mouse.wheel(0, 0);
+        await sleep(1500);
+        const before = await ev<number>(page, 'window.__frames');
+        await sleep(3000);
+        const frames = await ev<number>(page, 'window.__frames') - before;
+        res.check('open and at rest it does not draw frame after frame', frames < 40, frames);
+
+        for (const id of ['stream:microphone', 'stream:webcam']) {
+            const was = await told(page, id);
+            await press(page, id);
+            await sleep(1200);
+            res.check(`${id} is off as the browser refused it`, was === 'false' && await told(page, id) === 'false', `${was} ${await told(page, id)}`);
+        }
+
+        /** The ground of a section's head, which tells the light look from the dark one. */
+        const ground = async (): Promise<string> => JSON.stringify(await ev(page, `JSON.parse(window.__selkiesUiAgent('{"cmd":"layout"}')).tree.elements.find(({ id }) => id === 'section:video:head').bg`));
+        const dark = await ground();
+        await press(page, 'classic:menu');
+        await press(page, 'theme:toggle');
+        if (!(await find(page, 'classic:translucency'))) await press(page, 'classic:menu');
+        await press(page, 'classic:translucency');
+        await sleep(500);
+        await page.mouse.click(700, 300);
+        await sleep(500);
+        const light = await ground();
+        await page.setViewportSize({ width: 1040, height: 1400 });
+        await sleep(700);
+        res.check('the theme that was picked stays as the window changes', light !== dark && await ground() === light, `${dark} ${light} ${await ground()}`);
+        res.check('how see-through it is, is kept as the dashboard keeps it', /^[1-3]$/.test(await stored(page, 'bar_translucency') ?? ''), await stored(page, 'bar_translucency'));
+
+        await press(page, 'section:screen:head');
+        await sleep(600);
+        for (const again of ['', ' again']) {
+            await press(page, 'display2:open_picker');
+            res.check(`another screen${again}: it asks for the side`, await shows(page, 'display2:launch:right'));
+            await press(page, 'modal:close');
+            await shows(page, 'modal:close', true);
+        }
+        await press(page, 'section:screen:head');
+        await sleep(600);
+
+        await ev(page, `window.postMessage({ type: 'mediaPlayer', players: [], player: {
+          id: 'p', name: 'P', state: 'playing', title: 'T', artist: 'A', album: '', artwork: '', canNext: true, canPrevious: true, canSeek: true,
+          shuffle: null, repeat: null, volume: 0.5, rate: 1, length: 200, position: 10, at: performance.now(),
+        } }, location.origin)`);
+        await press(page, 'section:media:head');
+        await sleep(1000);
+        const at = await told(page, 'slider:media_seek');
+        res.check('the position of a track goes on', at !== null && await until(async () => await told(page, 'slider:media_seek') !== at), at);
+        await press(page, 'section:media:head');
+        await sleep(600);
+
+        await press(page, 'section:stats:head');
+        await sleep(600);
+        await press(page, 'classic:stats_strip');
+        await sleep(300);
+        res.check('the figures over the stream are kept as the dashboard keeps them', await stored(page, 'stats_strip') === 'true');
+
+        /** Has the page take its tab for one that is not seen. */
+        const hide = (hidden: boolean): Promise<void> => ev(page, `(() => {
+          Object.defineProperty(document, 'hidden', { configurable: true, get: () => ${hidden} });
+          document.dispatchEvent(new Event('visibilitychange'));
+        })()`);
+        const note = 'notice:held.txt:close';
+        await hide(true);
+        await ev(page, "window.postMessage({ type: 'fileUpload', payload: { status: 'end', fileName: 'held.txt' } }, location.origin)");
+        await sleep(5500);
+        await hide(false);
+        res.check('a notice waits for the tab to be seen', await shows(page, note));
+        res.check('and has its time from then on', await until(async () => await find(page, note) === undefined));
+
+        // As a page of the dashboard left them.
+        await ev(page, `Object.keys(localStorage).filter((key) => key.endsWith('_stats_strip')).forEach((key) => { localStorage.setItem(key, 'false'); })`);
+        await page.reload({ waitUntil: 'load' });
+        await waitWsVideo(page, 45);
+        res.check('the interface is there again', await shows(page, 'activator'));
+        res.check('without the figures the dashboard was told to leave out', !(await controls(page)).some(({ id }) => id.startsWith('cstrip:')));
+        await page.keyboard.press('Control+Shift+X');
+        res.check('its handle goes with gaming mode', await shows(page, 'activator', true));
+        await ev(page, 'document.exitFullscreen().catch(() => {})');
+        res.check('and is there after it', await shows(page, 'activator'));
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** Beside a look that leaves the stream in sight the keyboard goes where the pointer does, but for a field that is written in. */
 async function beside(host: Host, engine: Engine): Promise<Checks> {
     const res = new Checks(`rust-interface-beside-${engine}`);
@@ -741,6 +867,15 @@ test('phone', async () => {
     const host = new Host(suiteOf(import.meta.filename));
     try {
         (await phone(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('truth', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await truth(host)).finish();
     } finally {
         await host.close();
     }
