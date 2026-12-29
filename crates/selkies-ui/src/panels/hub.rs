@@ -182,7 +182,50 @@ fn hosts(make: &Make<'_>) -> Vec<Node> {
         saved.iter().map(|host| one_host(make, host)).collect()
     };
     out.extend(newer(make));
+    out.extend(kept(make));
     out
+}
+
+/// Where the program keeps the user's things, with what moves all of it beside the program and what
+/// removes it, which asks first.
+fn kept(make: &Make<'_>) -> Option<Node> {
+    const FORGET: &str = "kept:forget";
+    let place = make.s.kept.as_ref()?;
+    let run = |tool: &str| Act::Run(UiCommand::PageTool(tool.to_owned()));
+    let said = |id: &str, text: &str, folder: &str| {
+        let text = make.t.t_fmt(text, &[("folder", &clean(folder))]);
+        Node::text(id, text, Prose::Body)
+    };
+    let mut rows = vec![said("kept:folder", "client.keptIn", &place.folder)];
+    if let Some(folder) = &place.refused {
+        let why = if place.from_internet {
+            "client.keptInternet"
+        } else {
+            "client.keptRefused"
+        };
+        rows.push(said("kept:refused", why, folder));
+    }
+    if make.s.asked == FORGET {
+        let sure = make.t.t("client.forgetSure");
+        rows.push(Node::text("kept:sure", sure, Prose::Body));
+        // Behind the question and where the button was, so that a second click of the first removes nothing.
+        let none = Act::Ask(String::new());
+        rows.push(Node::button("ask:none", make.words("files.cancel"), none));
+        let yes = Node::button("kept:forget:yes", make.words("client.remove"), run(FORGET));
+        rows.push(yes.with_tone(Tone::Danger));
+    } else {
+        let mut tools = Vec::new();
+        if let Some(folder) = &place.beside {
+            rows.push(said("kept:beside:what", "client.keepBesideTitle", folder));
+            let name = make.words("client.keepBeside");
+            tools.push(Node::button("kept:beside", name, run("kept:beside")).sharing(200.0));
+        }
+        let ask = Act::Ask(FORGET.to_owned());
+        tools.push(Node::button(FORGET, make.words("client.forgetAll"), ask).sharing(200.0));
+        rows.push(Node::group("kept:tools", tools));
+    }
+    let card = make.card("kept", "client.keptTitle", rows)?;
+    Some(card.wide(Width::Full))
 }
 
 /// The program's version, with the switches for being told of a newer one and for its place in the

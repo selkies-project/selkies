@@ -62,6 +62,7 @@ glow = "0.16"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+selkies-winsec = { path = "../selkies-winsec" }
 # The decoder's pictures on their way to OpenGL, in the types `selkies-client-core` has them in, and the
 # interfaces of the camera.
 windows = { version = "0.62", features = [

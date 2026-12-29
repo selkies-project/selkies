@@ -25,10 +25,10 @@ use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, READ_CONTROL,
-    WRITE_DAC,
+    FileBasicInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, GetVolumePathNameW, READ_CONTROL, WRITE_DAC,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::acl::{self, ANY, Descriptor, Intruder, READ, SYSTEM, WRITE};
 use crate::os_error;
@@ -171,6 +171,106 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
         None => Ok(()),
     }
 }
+
+/// Believe `dir`, a folder beside the program that someone may have put there: one of this user's, as
+/// is each file in it whose name `own` knows, which is then closed to other accounts as
+/// [`private_dir`] does. Where they could write into it until now, what is in it counts only if they
+/// can write into the program's own folder as well: a folder made at the root of a drive lets every
+/// signed-in account do both, and who can exchange the program needs no way through its files.
+/// Returns whether it is closed now; one that cannot be, as where it was made with an
+/// administrator's rights, is believed on the same terms. A volume that keeps no lists, as that of most sticks, says nothing of whose a folder is, and is
+/// believed where it is one of this computer's.
+///
+/// # Errors
+/// It is no folder, a link, or another account's, a file in it is, or it alone was open to others.
+pub fn own_dir(dir: &Path, own: impl Fn(&str) -> bool) -> io::Result<bool> {
+    let open = open_itself(dir)?;
+    let found = open.metadata()?;
+    if !found.is_dir() || is_link(&found) {
+        return Err(refused(dir, "it is no folder of its own"));
+    }
+    if !keeps_lists(&open)? {
+        return if is_remote(dir)? {
+            Err(refused(dir, "its share does not say whose it is"))
+        } else {
+            Ok(false)
+        };
+    }
+    let me = acl::current_user()?;
+    let intruder = Descriptor::of_file(raw(&open))?.intruder(&me, WRITE);
+    if let Some(intruder @ Intruder::Owns(_)) = intruder {
+        return Err(refused(dir, intruder));
+    }
+    let mut is_empty = true;
+    for entry in std::fs::read_dir(dir)? {
+        is_empty = false;
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(&own) {
+            continue;
+        }
+        let path = entry.path();
+        let file = open_itself(&path)?;
+        if is_link(&file.metadata()?) {
+            return Err(refused(&path, "it is a link"));
+        }
+        if let Some(intruder @ Intruder::Owns(_)) =
+            Descriptor::of_file(raw(&file))?.intruder(&me, 0)
+        {
+            return Err(refused(&path, intruder));
+        }
+    }
+    // Whether others may write into it who may not exchange the program.
+    let program = open_itself(dir.parent().unwrap_or(dir))?;
+    let program = Descriptor::of_file(raw(&program))?.intruder(&me, WRITE);
+    let intruder = intruder.filter(|_| program.is_none());
+    if let Some(intruder) = &intruder
+        && !is_empty
+    {
+        return Err(refused(dir, intruder));
+    }
+    drop(open);
+    match private_dir(dir) {
+        Err(why) if intruder.is_some() => Err(why),
+        closed => Ok(closed.is_ok()),
+    }
+}
+
+/// Opens what is at `path` to look at it, a link itself and not what it leads to.
+fn open_itself(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+}
+
+fn is_link(found: &std::fs::Metadata) -> bool {
+    found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+/// Whether the volume of `file` keeps access control lists.
+fn keeps_lists(file: &File) -> io::Result<bool> {
+    let mut flags = 0;
+    // SAFETY: the handle is open, and the number outlives the call.
+    unsafe {
+        GetVolumeInformationByHandleW(raw(file), None, None, None, Some(&raw mut flags), None)
+    }
+    .map_err(os_error)?;
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+}
+
+/// Whether `path` is on another computer.
+fn is_remote(path: &Path) -> io::Result<bool> {
+    let mut root = [0; 512];
+    // SAFETY: the name ends in a zero, and the room is as long as it says.
+    unsafe { GetVolumePathNameW(&HSTRING::from(path), &mut root) }.map_err(os_error)?;
+    // SAFETY: the call before ended the name in a zero.
+    Ok(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_REMOTE)
+}
+
+/// The type of a drive that is another computer's, as `GetDriveTypeW` says it.
+const DRIVE_REMOTE: u32 = 4;
+/// The flag of a volume that keeps access control lists.
+const FILE_PERSISTENT_ACLS: u32 = 8;
 
 /// A new, empty file at `path` that only this user, SYSTEM, and the Administrators reach, in the
 /// place of one that is there: writing into that one would leave it whose it is.
@@ -407,6 +507,47 @@ mod tests {
         let path = top.path().join("f");
         std::fs::write(&path, b"x").unwrap();
         private_dir(&path).unwrap_err();
+    }
+
+    #[test]
+    fn a_folder_beside_the_program_is_believed_where_nobody_else_could_fill_it_alone() {
+        let top = tempfile::tempdir().unwrap();
+        let (program, dir) = (top.path().join("p"), top.path().join("p").join("data"));
+        let own = |name: &str| name == "vault.key";
+        private_dir(&program).unwrap();
+        assert!(own_dir(&dir, own).is_err(), "there is none");
+        std::fs::write(&dir, "").unwrap();
+        assert!(own_dir(&dir, own).is_err(), "it is a file");
+        std::fs::remove_file(&dir).unwrap();
+
+        let me = acl::current_user().unwrap();
+        let open_to_all = |dir: &Path| {
+            let text = format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;WD)");
+            let list = Descriptor::parse(&text).unwrap();
+            let folder = OpenOptions::new()
+                .access_mode((READ_CONTROL | WRITE_DAC).0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(dir)
+                .unwrap();
+            list.protect(raw(&folder)).unwrap();
+        };
+        let may_write = |dir: &Path| {
+            let now = Descriptor::of_file(raw(&open_itself(dir).unwrap())).unwrap();
+            now.intruder(&me, WRITE).is_some()
+        };
+        std::fs::create_dir(&dir).unwrap();
+        open_to_all(&dir);
+        assert!(own_dir(&dir, own).unwrap());
+        assert!(!may_write(&dir), "it is closed to them");
+        std::fs::write(dir.join("vault.key"), "x").unwrap();
+        own_dir(&dir, own).unwrap();
+        open_to_all(&dir);
+        let refused = own_dir(&dir, own).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        // As in a folder at the root of a drive, where the program is as open as its files.
+        // Wine hands the list of the folder above down all the same, and says that it is not closed.
+        open_to_all(&program);
+        assert_eq!(own_dir(&dir, own).unwrap(), !may_write(&dir));
     }
 
     #[test]

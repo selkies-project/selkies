@@ -55,19 +55,45 @@ The [pre-releases](https://github.com/selkies-project/selkies/releases) carry th
 
 ### What it keeps, and where
 
-Your desktops, your settings, and the log, `client.log`, are in one folder of your profile. They stay when you update the client, and when you remove it; delete the folder to be rid of them.
+Your desktops, your settings, and the log, `client.log`, are in one folder of your profile. The hub names it at the end of the page of hosts, under *Kept on this computer*.
 
 | System | Folder |
 | --- | --- |
-| Windows | `%APPDATA%\selkies-client` |
+| Windows | `%LOCALAPPDATA%\selkies-client` |
 | Linux | `~/.config/selkies-client` |
 | macOS | `~/Library/Application Support/selkies-client` |
 
+On Windows a folder that a build before 2.4.0 made in `%APPDATA%\selkies-client` goes on being used.
+
 The passwords and keys in it are encrypted with a key that lies beside them, so keep the folder to yourself. `--data-dir` names another one.
+
+The files you download, and the documents you print from a session, are in your downloads folder and are yours. Where that is full, a printed document is in `printed` in the client's folder.
+
+#### Beside the program, on Windows
+
+The single `.exe` can keep everything in a folder beside itself, on a stick or in a folder of its own. Press *Keep everything beside the program* in the hub: it moves all of it into `selkies-client-data` and starts again. Or make an empty folder of that name before the first start. Without that folder it goes back to your profile.
+
+Whoever can open the folder has your logins. On a disk of Windows' own kind, NTFS, the client closes it to other accounts where Windows lets it. A stick mostly has no such protection, so whoever holds it has what is on it.
+
+A folder that someone else may have put there is not used, and the hub says so: one that belongs to another account or holds a file of the client's that does, one that others can write into while they cannot into the program's own folder, and one whose files Windows marked as coming from the internet. Not every program that unpacks an archive hands that mark on, so do not keep the client where you unpack downloads.
+
+#### Remove all of it
+
+What the client keeps stays when you update it, and when you remove it. *Remove everything* in the hub asks once, takes all of it away, and closes the client. This does the same, with the client closed:
+
+```bash
+selkies-client --forget
+```
+
+It removes the folder and, where the client registered itself for links and in the menu, that too. It takes only files whose names the client gives. All others stay, and printed documents too. If the client is gone already, delete the folder; on Windows in PowerShell:
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\selkies-client", "$env:APPDATA\selkies-client" -ErrorAction SilentlyContinue
+```
 
 ### On Windows
 
-The installer and the single `.exe` are the same program. Take the installer, unless you may not install anything or want nothing left behind but [its folder](#what-it-keeps-and-where).
+The installer and the single `.exe` are the same program. Take the installer, unless you may not install anything or want [everything in one folder](#beside-the-program-on-windows).
 
 1. The **browser** may hold the file back, as one that is not commonly downloaded. Choose to keep it: in Edge that is under the three dots beside the file, **Keep**, and then **Show more** and **Keep anyway**.
 2. **Windows protected your PC** has no button to go on until you press **More info**. Then it has **Run anyway**.
@@ -76,7 +102,18 @@ The installer and the single `.exe` are the same program. Take the installer, un
 
 On some computers with Windows 11 **Smart App Control** blocks both files, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)). Use the browser there, which opens the same desktops.
 
-To remove the client, find **Selkies Client** in Windows' settings under **Apps**.
+To remove the client, press *Remove everything* in its hub if you want none of your desktops and settings to stay, and then find **Selkies Client** in Windows' settings under **Apps**. Windows asks nothing there, so the removal itself leaves [what the client keeps](#what-it-keeps-and-where).
+
+This is all it changes on the computer:
+
+| What | When | Gone |
+| --- | --- | --- |
+| `%LOCALAPPDATA%\Programs\Selkies Client`, **Selkies Client** in the Start menu, and the key `HKCU\Software\Selkies\Client`, by which Windows knows that they are installed | With the installer | With its removal |
+| The key `HKCU\Software\Classes\selkies`, which opens `selkies://` links with it | If you tick it in the installer, or run `--register-handlers` | With its removal, or `--unregister-handlers` |
+| [Its folder](#what-it-keeps-and-where) | From the first start | *Remove everything*, or `--forget` |
+| A folder `selkies-client-` and a long number in `%TEMP%` | Only where Windows names no profile | As the client ends, or at the next start |
+
+It has no service, no driver, and no task, and starts with nothing. What Windows itself notes of every program that ran or was installed is not listed, nor is `%LOCALAPPDATA%\Programs`, its folder for the programs of one user, which stays when it is empty.
 
 ### On Linux
 

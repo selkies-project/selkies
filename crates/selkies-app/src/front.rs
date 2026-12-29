@@ -87,6 +87,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 mod heard;
+mod keeping;
 mod menu;
 mod midi;
 mod newer;
@@ -111,6 +112,7 @@ use crate::consent;
 use crate::copied::{self, Asks, CopiedFile, Copies, Taken};
 use crate::failure::{Unopened, shown};
 use crate::keep::{clear_downloads, cut, downloads, keep};
+use crate::kept::Leaving;
 use crate::painter::{LatestPicture, Painter};
 use crate::picked::PickedFile;
 use crate::place::WindowPlace;
@@ -715,6 +717,10 @@ pub struct FrontController {
     offers: offers::Offers,
     newer: newer::Newer,
     menu: menu::Menu,
+    /// The folder beside the program that everything can be moved into.
+    beside: Option<PathBuf>,
+    /// What is done with everything that is kept once the program has ended.
+    leaving: Option<Leaving>,
     /// The session's pointer, where this program draws it.
     pointer: pointer::Pointer,
     /// The turns a second of the primary's screen, once the system told.
@@ -1071,6 +1077,8 @@ impl FrontController {
             offers: offers::Offers::default(),
             newer: newer::Newer::default(),
             menu: menu::Menu::default(),
+            beside: None,
+            leaving: None,
             pointer: pointer::Pointer::default(),
             refresh: None,
             seamless: Seamless::default(),

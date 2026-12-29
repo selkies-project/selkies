@@ -410,10 +410,22 @@ fn lock_of(folder: &Path) -> PathBuf {
     folder.with_extension("lock")
 }
 
-/// Removes the folders of copies under `under` that no running client holds.
-fn remove_abandoned(under: &Path) {
+/// Whether a name is one a client gives the folder of its copies, a [`stamp`] and its process.
+fn is_copies(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let parts = name.split_once('-');
+    parts.is_some_and(|(stamp, process)| stamp.len() == 20 && digits(stamp) && digits(process))
+}
+
+/// Removes the folders of copies under `under` that no running client holds, and nothing else there:
+/// a user who names the program's folder may have something in one that is called the same.
+pub(crate) fn remove_abandoned(under: &Path) {
     let entries = std::fs::read_dir(under).into_iter().flatten().flatten();
     for path in entries.map(|entry| entry.path()) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if !name.is_some_and(is_copies) {
+            continue;
+        }
         let lock = lock_of(&path);
         // A link is no folder of a client's, and is not followed.
         if path == lock || !path.symlink_metadata().is_ok_and(|kind| kind.is_dir()) {
@@ -801,14 +813,19 @@ mod tests {
         let mut cut_short = CopiesFolder::make(&under).expect("made");
         std::fs::write(cut_short.path.join("a.txt"), b"a").expect("written");
         cut_short.lock = None;
-        let nobodys = under.join("00000000000000000001");
+        let nobodys = under.join("00000000000000000001-7");
         std::fs::create_dir(&nobodys).expect("made");
+        let users = ["1-2", "00000000000000000001", "holiday-2026"].map(|name| under.join(name));
+        for folder in &users {
+            std::fs::create_dir(folder).expect("made");
+        }
         remove_abandoned(&under);
         assert!(running.path.exists() && lock_of(&running.path).exists());
         assert!(!cut_short.path.exists() && !lock_of(&cut_short.path).exists());
         assert!(!nobodys.exists());
         drop((running, cut_short));
-        assert_eq!(std::fs::read_dir(&under).expect("there").count(), 0);
+        assert!(users.iter().all(|folder| folder.is_dir()));
+        assert_eq!(std::fs::read_dir(&under).expect("there").count(), 3);
         std::fs::remove_dir_all(&under).expect("removed");
     }
 }

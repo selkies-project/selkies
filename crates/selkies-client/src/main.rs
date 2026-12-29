@@ -10,7 +10,7 @@
 //! connects directly to a Selkies server via `--connect <url>`, prepares a SealSkin workspace via
 //! `--sealskin <url>`, parses `selkies://` URL or `.selkies` file handoffs via `--open-url` /
 //! `--open-file`, registers or removes opt-in OS URL/MIME handlers via `--register-handlers` /
-//! `--unregister-handlers`, and preserves the headless NDJSON `--agent` UI automation loop.
+//! `--unregister-handlers`, removes what it keeps via `--forget`, and preserves the headless NDJSON `--agent` UI automation loop.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -28,6 +28,7 @@ use selkies_app::handlers::{
     HandlerOptions, HandoffIntent, parse_handoff_file, parse_handoff_url, register_handlers,
     unregister_handlers,
 };
+use selkies_app::kept::{self, Leaving};
 use selkies_client_core::decode::Abilities;
 use selkies_client_core::{AuthConfig, ClientConfig, TransportChoice};
 use selkies_sealskin::ServerProfile;
@@ -64,6 +65,10 @@ enum CliAction {
         dry_run: bool,
         applications_dir: Option<PathBuf>,
     },
+    /// Remove everything the client keeps on this computer.
+    Forget {
+        data_dir: Option<PathBuf>,
+    },
     LaunchDesktop(Box<LaunchArgs>),
 }
 
@@ -79,6 +84,7 @@ fn usage_text() -> String {
          \x20 {name} --open-url <url> | --open-file <path> Open a selkies:// handoff intent\n\
          \x20 {name} --register-handlers [--dry-run]       Opt-in OS selkies:// handler registration\n\
          \x20 {name} --unregister-handlers [--dry-run]     Remove OS selkies:// handler registration\n\
+         \x20 {name} --forget                              Remove everything it keeps on this computer\n\
          \x20 {name} --agent                               Headless NDJSON UI audit loop\n\
          \x20 {name} --decoders                            What this device decodes, and how\n\
          \x20 {name} --help | --version\n\
@@ -99,7 +105,7 @@ fn usage_text() -> String {
          \x20 --fullscreen              Start directly in borderless fullscreen\n\
          \x20 --seamless                Show the session's windows as windows of this desktop\n\
          \x20 --grab-shortcut <spec>    Keyboard grab/fullscreen release chord (default: Ctrl+Alt+G)\n\
-         \x20 --data-dir <dir>          Override encrypted vault and preferences directory",
+         \x20 --data-dir <dir>          Keep everything in this folder",
         name = info.name,
         version = info.version,
     )
@@ -154,6 +160,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
     let mut data_dir: Option<PathBuf> = None;
     let mut register = false;
     let mut unregister = false;
+    let mut forget = false;
     let mut dry_run = false;
 
     while let Some(arg) = args.next() {
@@ -164,6 +171,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
             "--agent" => return Ok(CliAction::RunAgent),
             "--register-handlers" => register = true,
             "--unregister-handlers" => unregister = true,
+            "--forget" => forget = true,
             "--dry-run" => dry_run = true,
             "--fullscreen" => fullscreen = true,
             "--seamless" => seamless = true,
@@ -250,6 +258,12 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         }
     }
 
+    if forget {
+        if register || unregister || connect_url.is_some() || sealskin_url.is_some() {
+            return Err("--forget takes no option but --data-dir".to_owned());
+        }
+        return Ok(CliAction::Forget { data_dir });
+    }
     if register && unregister {
         return Err("--register-handlers and --unregister-handlers cannot be combined".to_owned());
     }
@@ -410,6 +424,42 @@ fn next_value<'a>(args: &mut impl Iterator<Item = &'a str>, flag: &str) -> Resul
     }
 }
 
+/// Removes everything the client keeps, and says what became of it.
+fn forget(named: Option<&Path>) -> ExitCode {
+    match kept::forget(named) {
+        Ok(done) => {
+            println!("{done}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            console::fail(&why);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Does what the user asked for in the hub, now that nothing of the program is at `folder` any more.
+fn leave(leaving: &Leaving, named: Option<&Path>, folder: Option<&Path>) -> ExitCode {
+    let to = match leaving {
+        Leaving::Forget => return forget(named),
+        Leaving::Move(to) => to,
+    };
+    let moved = folder.map_or(Ok(()), |from| kept::move_into(from, to));
+    if let Err(why) = &moved {
+        console::fail(&format!("everything stays where it was: {why}"));
+    }
+    let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+    if let Err(why) = again {
+        console::fail(&format!("the client does not start again: {why}"));
+        return ExitCode::FAILURE;
+    }
+    if moved.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     console::attach();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -485,6 +535,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliAction::Forget { data_dir } => forget(data_dir.as_deref()),
         CliAction::LaunchDesktop(launch) => {
             let LaunchArgs {
                 data_dir,
@@ -496,8 +547,9 @@ fn main() -> ExitCode {
                 grab_shortcut,
                 seamless,
             } = *launch;
-            let folder = selkies_app::vault::resolve_data_dir(data_dir.as_deref());
+            let folder = kept::place(data_dir.as_deref()).folder;
             console::start_log(folder.as_deref());
+            let named = data_dir.clone();
             #[cfg(target_os = "linux")]
             if let Err(err) = follow_moved_program(&HandlerOptions::default()) {
                 log::warn!("the menu and links still name a program that is gone: {err}");
@@ -513,7 +565,11 @@ fn main() -> ExitCode {
                 seamless,
             };
             match selkies_app::desktop::run_desktop_app(cfg) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(None) => ExitCode::SUCCESS,
+                Ok(Some(leaving)) => {
+                    console::end_log();
+                    leave(&leaving, named.as_deref(), folder.as_deref())
+                }
                 Err(err) => {
                     console::fail(&format!("selkies-client error: {err}"));
                     ExitCode::FAILURE
@@ -547,6 +603,13 @@ mod tests {
         );
         assert!(usage_text().contains("Usage:"));
         assert!(version_text().starts_with("selkies-client "));
+
+        let folder = Some(PathBuf::from("own"));
+        for (args, data_dir) in [(vec![], None), (vec!["--data-dir", "own"], folder)] {
+            let args = ["--forget"].into_iter().chain(args);
+            assert_eq!(parse_cli(args), Ok(CliAction::Forget { data_dir }));
+        }
+        assert!(parse_cli(["--forget", "--connect", "http://a"].into_iter()).is_err());
 
         let err = parse_cli(["--bogus"].into_iter()).expect_err("reject unknown");
         assert!(err.contains("unknown argument: --bogus"));

@@ -6361,6 +6361,7 @@ dependencies = [
  "selkies-client-core",
  "selkies-sealskin",
  "selkies-ui",
+ "selkies-winsec",
  "serde",
  "serde_json",
  "softbuffer",

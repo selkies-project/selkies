@@ -217,6 +217,11 @@ pub fn start_log(folder: Option<&Path>) {
     }));
 }
 
+/// Closes the log's file, before the folder it is in goes.
+pub fn end_log() {
+    *FILE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 /// Takes the console of the program that started this one, where it has one.
 // The library Android loads has none to take
 #[cfg_attr(target_os = "android", allow(dead_code))]

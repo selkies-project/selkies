@@ -314,6 +314,49 @@ pub fn register_handlers(options: &HandlerOptions) -> HandlerResult<HandlerRepor
     }
 }
 
+/// Takes back what other programs were told of this one, where it did so itself and not an installer.
+/// Returns whether there was anything.
+pub fn forget_handlers() -> HandlerResult<bool> {
+    #[cfg(target_os = "linux")]
+    let is_told = is_registered(&HandlerOptions::default());
+    #[cfg(target_os = "windows")]
+    let is_told = !crate::kept::is_installed() && opens_links_with(&resolve_executable_path(None));
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let is_told = false;
+    if is_told {
+        unregister_handlers(&HandlerOptions::default())?;
+    }
+    Ok(is_told)
+}
+
+/// Whether links are opened with the program at `exe`.
+#[cfg(target_os = "windows")]
+fn opens_links_with(exe: &Path) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+
+    let (entries, _) = build_windows_registry_entries(exe);
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let is_there = |entry: &WindowsRegEntry| {
+        let key = wide(entry.key.trim_start_matches(r"HKCU\"));
+        let mut told = vec![0u16; entry.value_data.encode_utf16().count() + 1];
+        let mut bytes = u32::try_from(told.len() * 2).unwrap_or(0);
+        // SAFETY: the names end in a zero, and no more is written than there is room for.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                std::ptr::null(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                told.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        read == 0 && told == wide(&entry.value_data)
+    };
+    entries.last().is_some_and(is_there)
+}
+
 /// Unregisters the OS URL/MIME handler on the current platform (strictly opt-in).
 pub fn unregister_handlers(options: &HandlerOptions) -> HandlerResult<HandlerReport> {
     #[cfg(target_os = "linux")]

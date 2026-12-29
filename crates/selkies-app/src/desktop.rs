@@ -80,13 +80,14 @@ use crate::front::{
 use crate::gamepad_io::Gamepads;
 use crate::gpu::{Presenter, VideoZoomState};
 use crate::hold::Hold;
+use crate::kept::{self, Leaving};
 use crate::keys::{Does, Keys};
 use crate::painter::{LatestPicture, Painter, Steps};
 use crate::place::{self, WindowPlace};
 use crate::processor::Processor;
 use crate::soft_keys::{self, Typed};
 use crate::surface;
-use crate::vault::{ClientVault, resolve_data_dir};
+use crate::vault::ClientVault;
 
 mod across;
 mod apart;
@@ -391,7 +392,13 @@ struct DesktopApp {
 impl DesktopApp {
     fn new(launch: DesktopLaunchConfig, wake: EventLoopProxy<()>) -> Result<Self, DesktopError> {
         Abilities::ask();
-        let vault = resolve_data_dir(launch.data_dir.as_deref())
+        let place = kept::place(launch.data_dir.as_deref());
+        if let Some((folder, why)) = &place.refused {
+            log::warn!(target: "vault", "{} is not used: {why}", folder.display());
+        }
+        let vault = place
+            .folder
+            .clone()
             .map_or_else(ClientVault::of_this_run, ClientVault::open)
             .map_err(|e| DesktopError::Init(format!("failed to open vault: {e}")))?;
 
@@ -406,6 +413,7 @@ impl DesktopApp {
 
         let mut front = FrontController::new(vault, metrics, crate::app_info().capabilities)
             .map_err(DesktopError::Init)?;
+        front.tell_place(&place);
         let kept = front.vault.prefs.window;
 
         if let Some(shell) = launch.shell {
@@ -2920,9 +2928,11 @@ impl ApplicationHandler for DesktopApp {
 }
 
 /// Launches the native borderless multi-window desktop Selkies client.
-pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> {
+///
+/// Returns what the user asked to be done with everything that is kept, now that nothing runs.
+pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<Option<Leaving>, DesktopError> {
     let builder = EventLoop::builder();
-    run(builder, config).map(|_| ())
+    run(builder, config).map(|ended| ended.front.leaving())
 }
 
 /// Runs the same host in Android's `NativeActivity`, its state in the folder the system gives the

@@ -1075,6 +1075,19 @@ pub struct PageNotice {
     pub closable: bool,
 }
 
+/// The folder a program of its own keeps the desktops, logins, and settings in, by its path.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptPlace {
+    pub folder: String,
+    /// The folder beside the program that all of it can be moved into, with the tool `kept:beside`.
+    pub beside: Option<String>,
+    /// The folder beside the program that is not used, as other accounts could have filled it.
+    pub refused: Option<String>,
+    /// Whether that is because what is in it came from the internet.
+    pub from_internet: bool,
+}
+
 /// Something the page itself can do, rather than the session: showing another display, or
 /// pressing a key a phone's keyboard lacks.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2192,6 +2205,9 @@ pub struct UiState {
     /// What the page itself can do.
     #[serde(default)]
     pub page_tools: Vec<PageTool>,
+    /// Where the program keeps the user's things, where it says so.
+    #[serde(default)]
+    pub kept: Option<KeptPlace>,
     /// What was written for a chord and is none.
     pub refused_chord: Option<String>,
     /// The media players there are to pick from.
@@ -2366,6 +2382,7 @@ impl UiState {
             screens: None,
             page_notices: Vec::new(),
             page_tools: Vec::new(),
+            kept: None,
             refused_chord: None,
             media_players: Vec::new(),
             asked: String::new(),

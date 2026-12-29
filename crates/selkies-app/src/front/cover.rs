@@ -19,12 +19,13 @@ use serde_json::Value;
 use tokio::task::AbortHandle;
 
 use super::{FrontController, SessionUpdate};
+use crate::kept::clear_covers;
 use crate::picture::{self, Picture};
 
 /// The longest side of a picture that is shown. Servers send half of that.
 const LONGEST: usize = 1024;
 /// The folder of the file, among this program's own.
-const FOLDER: &str = "cover";
+const FOLDER: &str = crate::kept::COVER;
 
 /// A picture as it was fetched, and its file for the system.
 #[derive(Clone, Debug)]
@@ -48,12 +49,6 @@ pub(super) struct Cover {
     file: Option<PathBuf>,
 }
 
-/// Whether a server may name a picture so, as it goes into an address and a file's name.
-fn is_id(name: &str) -> bool {
-    let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    name.len() == 32 && name.bytes().all(digit)
-}
-
 impl Cover {
     /// Takes what a `media_player` message says of the picture.
     fn hear(&mut self, message: &Value) {
@@ -68,7 +63,9 @@ impl Cover {
                     self.id = None;
                 }
             }
-            Some(Value::String(name)) if is_id(name) => self.id = Some(name.clone()),
+            Some(Value::String(name)) if crate::kept::is_cover(name) => {
+                self.id = Some(name.clone())
+            }
             _ => self.id = None,
         }
         player.clone_into(&mut self.player);
@@ -91,7 +88,7 @@ fn taken(bytes: &[u8], id: &str, folder: &Path) -> Result<Fetched, String> {
         return Err(format!("{width}x{height} is too large"));
     }
     let written = picture.png().and_then(|png| {
-        let _ = std::fs::remove_dir_all(folder);
+        clear_covers(folder);
         let file = folder.join(format!("{id}.png"));
         std::fs::create_dir_all(folder)
             .and_then(|()| std::fs::write(&file, png))
@@ -200,7 +197,7 @@ impl FrontController {
     pub(super) fn end_cover(&mut self) {
         self.cover.stop();
         // It is kept while its player has a track without one.
-        let _ = std::fs::remove_dir_all(self.vault.data_dir().join(FOLDER));
+        clear_covers(&self.vault.data_dir().join(FOLDER));
         self.drop_cover();
         self.cover = Cover::default();
     }
@@ -253,6 +250,10 @@ mod tests {
             .file
             .expect("a file");
         assert!(next.exists() && !file.exists());
+        let users = folder.join("front.png");
+        std::fs::write(&users, b"a user's").expect("written");
+        clear_covers(&folder);
+        assert!(users.exists() && !next.exists());
 
         let large = picture(LONGEST + 1).png().expect("a file");
         assert!(taken(&large, FIRST, &folder).is_err());

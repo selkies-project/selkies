@@ -14,6 +14,10 @@
   the ones the program writes itself with the option register-handlers
   (crates/selkies-app/src/handlers.rs).
 
+  The key Software\Selkies\Client holds one number for each component and nothing else:
+  Windows Installer tells by a value of the user's registry whether a component under a
+  profile is installed, and takes no file for it. The program reads none of them.
+
   A pre-release has the version of its release, whose three numbers are all that
   Windows Installer compares, so one of the same version is replaced too.
 -->

@@ -66,6 +66,7 @@ pub mod handlers;
 #[cfg(not(target_family = "wasm"))]
 mod hold;
 pub mod keep;
+pub mod kept;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod kept_phone;
 #[cfg(not(target_family = "wasm"))]

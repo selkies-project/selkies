@@ -19,6 +19,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::rand as lc_rand;
@@ -32,12 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::kept::{Held, is_shared};
 use crate::place::WindowPlace;
 use crate::standing::{Server, address_of};
 use crate::together::merged;
-
-/// Default directory leaf appended to `dirs::config_dir()` when no `--data-dir` is given.
-pub const DEFAULT_DATA_DIR_NAME: &str = "selkies-client";
 
 /// Default keyboard grab/ungrab and fullscreen-release shortcut label.
 pub const DEFAULT_GRAB_SHORTCUT: &str = "Ctrl+Alt+G";
@@ -52,7 +51,7 @@ const VAULT_AAD: &[u8] = b"selkies-client-vault-v1";
 const VAULT_KEY_LEN: usize = 32;
 
 /// Filename storing the 32-byte local AES-256 key.
-const KEY_FILE_NAME: &str = "vault.key";
+const KEY_FILE_NAME: &str = crate::kept::KEY;
 
 /// Filename storing the encrypted credential blob.
 const SECRETS_FILE_NAME: &str = "vault.enc";
@@ -233,25 +232,29 @@ pub struct VaultSecrets {
     pub sealskin_secrets: BTreeMap<String, SealSkinSecret>,
 }
 
-/// The application's data directory: the one `--data-dir` names, or `selkies-client` where this device
-/// keeps settings. `None` where it has no such place, as for a user without a home: a folder all share
-/// is none, since whoever made it first would own what is kept there.
-#[must_use]
-pub fn resolve_data_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
-    override_dir
-        .map(Path::to_path_buf)
-        .or_else(|| Some(dirs::config_dir()?.join(DEFAULT_DATA_DIR_NAME)))
+/// A folder for what one run hands to other programs, as copied files and printed documents: for this
+/// user alone, under a name nobody can foretell, and gone with the last who holds it. One that a killed
+/// client left goes as the next is made: its lock is free, or it has none and is a day old.
+#[derive(Debug)]
+struct Passing {
+    path: PathBuf,
+    lock: Option<fs::File>,
 }
 
-/// A folder for what one run hands to other programs, as copied files and printed documents: for this
-/// user alone, under a name nobody can foretell, and gone with the last who holds it.
-#[derive(Debug)]
-struct Passing(PathBuf);
+/// What the names of those folders begin with.
+const PASSING: &str = "selkies-client-";
+/// The file in one that its client has locked.
+const PASSING_LOCK: &str = "running.lock";
+/// How old one without a lock is before it is nobody's.
+const PASSING_LEFT: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Passing {
     fn new() -> VaultResult<Self> {
-        let name = format!("{DEFAULT_DATA_DIR_NAME}-{}", ClientVault::free_id()?);
-        let path = std::env::temp_dir().join(name);
+        Self::within(&std::env::temp_dir())
+    }
+
+    fn within(temporary: &Path) -> VaultResult<Self> {
+        let path = temporary.join(format!("{PASSING}{}", ClientVault::free_id()?));
         #[cfg_attr(
             not(unix),
             expect(unused_mut, reason = "a user's own folder is private there")
@@ -260,13 +263,64 @@ impl Passing {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
         folder.create(&path)?;
-        Ok(Self(path))
+        let lock = fs::File::create_new(path.join(PASSING_LOCK)).ok();
+        let lock = lock.filter(|lock| lock.try_lock().is_ok());
+        let made = Self { path, lock };
+        made.sweep_others(temporary);
+        Ok(made)
     }
+
+    /// Removes the folders beside this one that no running client holds.
+    fn sweep_others(&self, temporary: &Path) {
+        let Ok(own) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        for entry in fs::read_dir(temporary).into_iter().flatten().flatten() {
+            let (name, path) = (entry.file_name(), entry.path());
+            let id = name.to_str().and_then(|name| name.strip_prefix(PASSING));
+            if path == self.path
+                || !id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                continue;
+            }
+            // A link is no folder of a client's, and another user's is not looked into.
+            let Ok(kind) = path.symlink_metadata() else {
+                continue;
+            };
+            if !kind.is_dir() || !is_of_one_user(&own, &kind) {
+                continue;
+            }
+            let is_left = match fs::File::open(path.join(PASSING_LOCK)) {
+                Ok(lock) => lock.try_lock().is_ok(),
+                Err(why) => {
+                    let age = kind.modified().ok().and_then(|at| at.elapsed().ok());
+                    why.kind() == std::io::ErrorKind::NotFound
+                        && age.is_some_and(|age| age > PASSING_LEFT)
+                }
+            };
+            if is_left {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_of_one_user(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    one.uid() == other.uid()
+}
+
+/// Windows gives each user a temporary folder of their own.
+#[cfg(not(unix))]
+fn is_of_one_user(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
 }
 
 impl Drop for Passing {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.lock = None;
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -359,6 +413,8 @@ pub struct ClientVault {
     known: Arc<Mutex<[Value; 2]>>,
     /// Where nothing is kept, the folder of this run.
     passing: Option<Arc<Passing>>,
+    /// This client's hold on the folder.
+    held: Option<Arc<Held>>,
 }
 
 impl ClientVault {
@@ -371,6 +427,7 @@ impl ClientVault {
         let data_dir = data_dir.into();
         fs::create_dir_all(&data_dir)?;
         set_dir_permissions_private(&data_dir);
+        let held = Held::on(&data_dir).map(Arc::new);
 
         let key_path = data_dir.join(KEY_FILE_NAME);
         let key = load_or_create_key(&key_path).or_else(|why| {
@@ -396,6 +453,7 @@ impl ClientVault {
             secrets,
             known: Arc::new(Mutex::new(known)),
             passing: None,
+            held,
         })
     }
 
@@ -404,12 +462,13 @@ impl ClientVault {
     pub fn of_this_run() -> VaultResult<Self> {
         let passing = Passing::new()?;
         Ok(Self {
-            data_dir: passing.0.clone(),
+            data_dir: passing.path.clone(),
             key: [0; VAULT_KEY_LEN],
             prefs: ClientPreferences::default(),
             secrets: VaultSecrets::default(),
             known: Arc::default(),
             passing: Some(Arc::new(passing)),
+            held: None,
         })
     }
 
@@ -417,6 +476,11 @@ impl ClientVault {
     #[must_use]
     pub const fn keeps(&self) -> bool {
         self.passing.is_none()
+    }
+
+    /// Whether another running client keeps its things in the same folder.
+    pub fn is_shared(&mut self) -> bool {
+        self.keeps() && is_shared(&self.data_dir, &mut self.held)
     }
 
     /// Returns the vault's root data directory.
@@ -940,6 +1004,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_run_removes_the_folders_of_killed_ones_and_no_others() {
+        let dir = TempDirGuard::new("passing");
+        fs::create_dir_all(&dir.0).expect("made");
+        let id = |n: u8| format!("{PASSING}{n:032x}");
+        let made = |name: &str, lock: bool| {
+            let path = dir.0.join(name);
+            fs::create_dir_all(&path).expect("made");
+            if lock {
+                fs::write(path.join(PASSING_LOCK), "").expect("written");
+            }
+            path
+        };
+        let running = Passing::within(&dir.0).expect("a folder");
+        let killed = made(&id(1), true);
+        let begun = made(&id(2), false);
+        let others = [made("selkies-client-notes", true), made("elsewhere", true)];
+        let next = Passing::within(&dir.0).expect("a folder");
+        assert!(!killed.exists());
+        assert!(running.path.exists(), "its client runs");
+        assert!(begun.exists(), "it may be locked in a moment");
+        assert!(others.iter().all(|path| path.exists()));
+        let (one, two) = (running.path.clone(), next.path.clone());
+        drop((running, next));
+        assert!(!one.exists() && !two.exists());
+    }
+
+    #[test]
     fn a_new_host_takes_neither_the_place_nor_the_login_of_another() {
         let dir = TempDirGuard::new("numbers");
         let mut vault = ClientVault::open(&dir.0).expect("open vault");
@@ -1039,7 +1130,9 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o700);
         }
-        assert_eq!(fs::read_dir(&folder).expect("the folder").count(), 0);
+        let entries = fs::read_dir(&folder).expect("the folder").flatten();
+        let names: Vec<_> = entries.map(|entry| entry.file_name()).collect();
+        assert_eq!(names, [PASSING_LOCK]);
         let held = vault.clone();
         drop(vault);
         assert!(folder.exists());
@@ -1207,7 +1300,8 @@ mod tests {
 
     #[test]
     fn a_servers_word_to_print_goes_with_its_certificate_its_host_and_when_it_is_taken_back() {
-        let dir = std::env::temp_dir().join(format!("selkies-prints-{}", std::process::id()));
+        let guard = TempDirGuard::new("prints");
+        let dir = guard.0.clone();
         let server = |address: &str, certificate: Option<&str>| Server {
             address: address.to_owned(),
             certificate: certificate.map(str::to_owned),
@@ -1246,7 +1340,6 @@ mod tests {
             .expect("taken back");
         let vault = ClientVault::open(&dir).expect("open vault");
         assert!(vault.prefs.takes_prints_of.is_empty());
-        std::fs::remove_dir_all(&dir).expect("removed");
     }
 
     #[test]
