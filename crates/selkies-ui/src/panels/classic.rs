@@ -202,21 +202,13 @@ fn header_menu_items(make: &Make<'_>, touch: bool) -> Vec<Node> {
 }
 
 /// The horizontal row of icon-only stream toggle tiles directly below the header.
-pub fn streams(state: &UiState, touch: bool) -> Option<Node> {
+pub fn streams(state: &UiState) -> Option<Node> {
     let tiles = quick::streams(state);
     if tiles.is_empty() {
         return None;
     }
-    if touch {
-        let sized = tiles.into_iter().map(|node| node.sharing(46.0)).collect();
-        Some(Node::group("classic:streams", sized))
-    } else {
-        let sized = tiles
-            .into_iter()
-            .map(|node| node.wide(Width::Full))
-            .collect();
-        Some(Node::bar("classic:streams", sized))
-    }
+    let sized = tiles.into_iter().map(|node| node.wide(Width::Full));
+    Some(Node::bar("classic:streams", sized.collect()))
 }
 
 /// The full-width display switcher dropdown row, where the page has displays to switch between, which a

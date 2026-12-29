@@ -3007,10 +3007,41 @@ fn the_host_is_asked_for_a_player_and_figures_where_they_are_on_the_screen() {
 }
 
 #[test]
+fn classic_writes_every_name_whole_in_every_language() {
+    let tall = DisplayMetrics {
+        height: 4000,
+        ..ViewportPreset::Desktop1080p.metrics()
+    };
+    let mut cut = Vec::new();
+    for touch in [false, true] {
+        for locale in Locale::ALL {
+            for view in 0..View::ALL.len() {
+                let mut ui = open_at(UiShellId::Classic, DisplayMetrics { touch, ..tall }, view);
+                ui.state.locale = locale;
+                ui.mark_dirty();
+                ui.rebuild();
+                for element in ui.inspect().elements {
+                    if element.text_cut {
+                        cut.push(format!("{locale:?} {}: {}", element.id, element.label));
+                    }
+                }
+            }
+        }
+    }
+    cut.sort();
+    cut.dedup();
+    assert!(cut.is_empty(), "{} are cut: {cut:#?}", cut.len());
+}
+
+#[test]
 fn letters_have_a_pixel_of_theirs_for_each_of_the_screens() {
     // A browser's zoom gives a page scales between those of screens.
     for scale in [0.9, 1.0, 1.1, 1.5, 2.625, 3.5] {
-        let mut ui = open_at(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics(), 0);
+        let mut ui = open_at(
+            UiShellId::Classic,
+            ViewportPreset::Desktop1080p.metrics(),
+            0,
+        );
         ui.metrics.scale = scale;
         ui.mark_dirty();
         let frame = ui.draw_gpu();
@@ -3021,7 +3052,9 @@ fn letters_have_a_pixel_of_theirs_for_each_of_the_screens() {
         let letters: Vec<_> = letters.collect();
         assert!(letters.len() > 50);
         let whole = |part: f32| (part * scale - (part * scale).round()).abs() < 0.01;
-        let off = letters.iter().find(|rect| !rect.iter().all(|part| whole(*part)));
+        let off = letters
+            .iter()
+            .find(|rect| !rect.iter().all(|part| whole(*part)));
         assert!(off.is_none(), "at {scale}: {off:?}");
     }
 }

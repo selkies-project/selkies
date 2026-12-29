@@ -1383,6 +1383,11 @@ impl Canvas {
         clipped
     }
 
+    /// Tells the inspector that a text at `rect` is written shorter than it is.
+    pub fn note_cut(&mut self, rect: [f32; 4], color: Color) {
+        self.inspect.record_cut(rect, color);
+    }
+
     /// Draws a rounded `Rgba8` textured quad (such as an uploaded application icon) on GPU
     /// canvases.
     ///

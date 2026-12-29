@@ -411,7 +411,7 @@ impl Stage<'_> {
         let drawer_w = self.px(if touch { 312.0 } else { 280.0 }).min(w);
         let head = vec![classic::header(state, touch, touch)];
         let mut body = Vec::new();
-        body.extend(classic::streams(state, touch));
+        body.extend(classic::streams(state));
         body.extend(classic::displays(state));
         body.extend(classic::soft_keys(state));
         body.extend(classic::sections(state));

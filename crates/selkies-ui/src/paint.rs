@@ -15,7 +15,9 @@ use crate::draw::{Canvas, TextAlign};
 use crate::font::{self, Face};
 use crate::icons::ui as icon;
 use crate::inspect::{ElementRole, RegionKind};
-use crate::layout::{BESIDE_BAR, Flow, Ground, Part, Placed, Rect, Scene, lines};
+use crate::layout::{
+    BESIDE_BAR, BUTTON_PAD, Flow, Ground, NAME_LINES, Part, Placed, Rect, SMALL_NAME, Scene, lines,
+};
 use crate::look::{Cards, Look, Picked, Track};
 use crate::state::{Editing, UiMotion, UiState};
 use crate::theme::Color;
@@ -192,10 +194,54 @@ impl Painter<'_> {
             (TextAlign::Right, true) => TextAlign::Left,
             (other, _) => other,
         };
+        let whole = words;
         let words = font::fit_text(face, size, words, rect[2]);
+        if words != whole {
+            self.canvas.note_cut(rect, ink);
+        }
         let _ = self
             .canvas
             .text_clipped_face(rect, size, face, ink, align, &words);
+    }
+
+    /// The name of a control of Classic's in `rect`, on as many lines as [`Flow::label_lines`] has.
+    fn label(&mut self, item: &Placed, rect: Rect, size: f32, face: Face, align: TextAlign) {
+        let p = self.look.palette;
+        let ink = if item.node.disabled {
+            p.text_muted
+        } else {
+            p.text_primary
+        };
+        let names = Flow::label_lines(self.look, &item.node, item.rect[2]);
+        self.note_short(item.rect, &names, &item.node.name);
+        let high = rect[3] / names.len().max(1) as f32;
+        for (at, text) in names.iter().enumerate() {
+            let line = [rect[0], rect[1] + at as f32 * high, rect[2], high];
+            self.write(line, size, face, ink, align, text);
+        }
+    }
+
+    /// Tells the inspector where `lines` have less than all `words`.
+    fn note_short(&mut self, rect: Rect, lines: &[String], words: &str) {
+        let short = |text: &str| text.trim_end().ends_with('\u{2026}');
+        if lines.last().is_some_and(|last| short(last)) && !short(words) {
+            self.canvas.note_cut(rect, self.look.palette.text_primary);
+        }
+    }
+
+    /// The lines `words` take in `width`, for the inspector to know where they are cut at `rect`.
+    fn wrapped(
+        &mut self,
+        rect: Rect,
+        face: Face,
+        size: f32,
+        words: &str,
+        width: f32,
+        most: usize,
+    ) -> Vec<String> {
+        let out = lines(face, size, words, width, most);
+        self.note_short(rect, &out, words);
+        out
     }
 
     /// Fills a shape with this look's corners.
@@ -566,20 +612,14 @@ impl Painter<'_> {
                 let pad = look.px(14.0);
                 let mark_w = look.px(18.0);
                 let words = self.cut(rect, pad, rect[2] - pad * 2.0 - mark_w - look.px(6.0));
-                let title = node.name.to_uppercase();
                 let ink = if *open == Some(true) {
                     look.legible(p.accent, p.surface_2.blend_over(self.under()))
                 } else {
                     p.text_primary
                 };
-                self.write(
-                    words,
-                    look.px(12.5),
-                    Face::Bold,
-                    ink,
-                    TextAlign::Left,
-                    &title,
-                );
+                let names = Flow::label_lines(look, node, rect[2]);
+                self.note_short(rect, &names, &node.name);
+                self.paragraph(words, look.px(12.5), Face::Bold, ink, &names);
                 let mark_rect = self.cut(rect, rect[2] - pad - mark_w, mark_w);
                 let mark_color = if warm > 0.2 {
                     p.text_primary
@@ -637,7 +677,8 @@ impl Painter<'_> {
                         p.text_primary
                     };
                     let room = self.cut(rect, 0.0, rect[2] - w - look.px(10.0));
-                    let words = lines(look.faces[0], body, &node.name, room[2], 2);
+                    let words =
+                        self.wrapped(rect, look.faces[0], body, &node.name, room[2], NAME_LINES);
                     self.paragraph(room, body, look.faces[0], ink, &words);
                     return;
                 }
@@ -686,7 +727,8 @@ impl Painter<'_> {
                     p.text_primary
                 };
                 let room = self.cut(rect, look.px(12.0), rect[2] - w - look.px(36.0));
-                let words = lines(look.faces[0], body, &node.name, room[2], 2);
+                let words =
+                    self.wrapped(rect, look.faces[0], body, &node.name, room[2], NAME_LINES);
                 self.paragraph(room, body, look.faces[0], ink, &words);
             }
             What::Slider { at, value, .. } => self.slider(item, *at, value),
@@ -695,24 +737,15 @@ impl Painter<'_> {
                     let warm = self.warmth(node);
                     let has_label = !node.name.is_empty();
                     let box_rect = if has_label {
-                        let label_rect = [rect[0], rect[1], rect[2], look.px(18.0)];
-                        self.write(
-                            label_rect,
-                            body,
-                            Face::Bold,
-                            if node.disabled {
-                                p.text_muted
-                            } else {
-                                p.text_primary
-                            },
-                            TextAlign::Left,
-                            &node.name,
-                        );
+                        let more = Flow::label_more(look, node, rect[2]);
+                        let label_rect = [rect[0], rect[1], rect[2], look.px(18.0) + more];
+                        self.label(item, label_rect, body, Face::Bold, TextAlign::Left);
+                        let above = look.px(22.0) + more;
                         [
                             rect[0],
-                            rect[1] + look.px(22.0),
+                            rect[1] + above,
                             rect[2],
-                            (rect[3] - look.px(22.0)).max(1.0),
+                            (rect[3] - above).max(1.0),
                         ]
                     } else {
                         rect
@@ -779,7 +812,14 @@ impl Painter<'_> {
                 };
                 // Beside a cover there may be room for fewer.
                 let room = (rect[3] / (size * 1.4)).round().max(1.0) as usize;
-                let words = lines(face, size, &node.name, rect[2], prose.lines().min(room));
+                let words = self.wrapped(
+                    rect,
+                    face,
+                    size,
+                    &node.name,
+                    rect[2],
+                    prose.lines().min(room),
+                );
                 self.paragraph(rect, size, face, ink, &words);
             }
             What::Cover(texture, size) => {
@@ -949,15 +989,14 @@ impl Painter<'_> {
                         );
                         x += w;
                     }
-                    let label_rect = [rect[0], rect[1] + look.px(28.0), rect[2], look.px(20.0)];
-                    self.write(
-                        label_rect,
-                        look.px(13.0),
-                        Face::Regular,
-                        p.text_primary,
-                        TextAlign::Center,
-                        &node.name,
-                    );
+                    let more = Flow::label_more(look, node, rect[2]);
+                    let names = [
+                        rect[0],
+                        rect[1] + look.px(28.0),
+                        rect[2],
+                        look.px(20.0) + more,
+                    ];
+                    self.label(item, names, look.px(13.0), Face::Regular, TextAlign::Center);
                     return;
                 }
                 if look.shell == crate::contract::UiShellId::Classic
@@ -1056,16 +1095,27 @@ impl Painter<'_> {
             }
             What::Meter { at, value } => {
                 if look.shell == crate::contract::UiShellId::Classic {
+                    let beside = Flow::is_beside_meter(look, value);
                     let label_w = look.px(44.0);
-                    let val_w = look.px(38.0);
+                    let val_w = if beside {
+                        look.px(38.0)
+                    } else {
+                        rect[2] - label_w
+                    };
                     let gap = look.px(6.0);
-                    let left = self.cut(rect, 0.0, label_w);
-                    let right = self.cut(rect, rect[2] - val_w, val_w);
-                    let mid = self.cut(
-                        rect,
-                        label_w + gap,
-                        (rect[2] - label_w - val_w - gap * 2.0).max(12.0),
-                    );
+                    let words = if beside {
+                        rect
+                    } else {
+                        [rect[0], rect[1], rect[2], look.px(20.0)]
+                    };
+                    let left = self.cut(words, 0.0, label_w);
+                    let right = self.cut(words, rect[2] - val_w, val_w);
+                    let mid = if beside {
+                        let room = rect[2] - label_w - val_w - gap * 2.0;
+                        self.cut(rect, label_w + gap, room.max(12.0))
+                    } else {
+                        [rect[0], rect[1] + look.px(20.0), rect[2], look.px(10.0)]
+                    };
                     self.write(
                         left,
                         look.px(11.0),
@@ -1075,7 +1125,7 @@ impl Painter<'_> {
                         &node.name.to_uppercase(),
                     );
                     let bar_h = look.px(6.0);
-                    let track = [mid[0], rect[1] + (rect[3] - bar_h) * 0.5, mid[2], bar_h];
+                    let track = [mid[0], mid[1] + (mid[3] - bar_h) * 0.5, mid[2], bar_h];
                     let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
                     self.canvas.rounded_rect(track, bar_h * 0.5, inset);
                     self.canvas
@@ -1360,7 +1410,7 @@ impl Painter<'_> {
                 };
                 let room = self.cut(rect, look.px(BESIDE_BAR), wide);
                 let max_lines = if node.id == crate::arrange::WHY { 6 } else { 4 };
-                let words = lines(Face::Regular, body, &node.name, room[2], max_lines);
+                let words = self.wrapped(rect, Face::Regular, body, &node.name, room[2], max_lines);
                 let high = words.len() as f32 * body * 1.4;
                 self.paragraph(
                     [room[0], rect[1] + look.px(10.0), room[2], high],
@@ -1668,7 +1718,7 @@ impl Painter<'_> {
         };
         let size = look.body();
         let mark = look.px(16.0);
-        let pad = look.px(10.0);
+        let pad = look.px(BUTTON_PAD);
         if !sub.is_empty() {
             let left = if node.icon.is_empty() {
                 pad
@@ -1701,12 +1751,14 @@ impl Painter<'_> {
         }
         if node.icon.is_empty() {
             let inner = self.cut(rect, pad * 0.6, rect[2] - pad * 1.2);
-            if look.shell == crate::contract::UiShellId::Classic
-                && matches!(node.id.as_str(), "size:apply" | "size:reset")
-                && font::measure_text(face, size, &name).0 > inner[2]
-            {
-                let small_size = look.px(11.5);
-                let wrapped = lines(face, small_size, &name, inner[2], 2);
+            let wrapped = if look.shell == crate::contract::UiShellId::Classic {
+                Flow::button_lines(look, node, rect[2])
+            } else {
+                Vec::new()
+            };
+            if !wrapped.is_empty() {
+                let small_size = look.px(SMALL_NAME);
+                self.note_short(rect, &wrapped, &name);
                 let line_h = small_size * 1.25;
                 let mut top = rect[1] + ((rect[3] - line_h * wrapped.len() as f32) * 0.5).max(0.0);
                 for text in &wrapped {
@@ -1869,20 +1921,9 @@ impl Painter<'_> {
             let warm = self.warmth(node);
             self.ring(node, rect, look.corners[2]);
             let line = [rect[0], rect[1] + look.px(2.0), rect[2], look.px(18.0)];
-            let figure = font::measure_text(Face::MonoBold, look.body(), value).0;
-            let left = self.cut(line, 0.0, (line[2] - figure - look.gap()).max(1.0));
-            self.write(
-                left,
-                look.body(),
-                Face::Bold,
-                if node.disabled {
-                    p.text_muted
-                } else {
-                    p.text_primary
-                },
-                TextAlign::Left,
-                &node.name,
-            );
+            let more = Flow::label_more(look, node, rect[2]);
+            let names = [line[0], line[1], line[2], line[3] + more];
+            self.label(item, names, look.body(), Face::Bold, TextAlign::Left);
             self.write(
                 line,
                 look.body(),

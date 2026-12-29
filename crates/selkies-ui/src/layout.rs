@@ -246,6 +246,15 @@ struct Row {
     width: f32,
 }
 
+/// The size of a name too long for one line of its button.
+pub(crate) const SMALL_NAME: f32 = 11.5;
+/// The margin of a button at either side.
+pub(crate) const BUTTON_PAD: f32 = 10.0;
+/// How far apart the lines of a name of Classic's are.
+pub(crate) const LABEL_LINE: f32 = 17.0;
+/// The most lines the name of a switch takes. The longest has three in the narrowest panel.
+pub(crate) const NAME_LINES: usize = 4;
+
 /// The lines `words` take in `width`, no more than `most`; the last one is cut short to fit. A word
 /// longer than a line, as an address is, goes on in the next.
 pub fn lines(face: Face, size: f32, words: &str, width: f32, most: usize) -> Vec<String> {
@@ -455,6 +464,55 @@ impl<'a> Flow<'a> {
         let rows = self.rows(nodes, width);
         let heights: f32 = rows.iter().map(|row| self.row_height(nodes, row)).sum();
         heights + gap * rows.len().saturating_sub(1) as f32
+    }
+
+    /// The lines Classic writes the name of a button without a mark on where it is too long for one:
+    /// none where it is not.
+    pub(crate) fn button_lines(look: &Look, node: &Node, width: f32) -> Vec<String> {
+        let room = width - look.px(BUTTON_PAD) * 1.2;
+        let name = look.case(&node.name);
+        // As wide as it is while it is on.
+        if font::measure_text(Face::Bold, look.body(), &name).0 <= room {
+            return Vec::new();
+        }
+        lines(Face::Bold, look.px(SMALL_NAME), &name, room, 3)
+    }
+
+    /// The lines Classic writes the name of a slider, a list, a shortcut or a section on.
+    pub(crate) fn label_lines(look: &Look, node: &Node, width: f32) -> Vec<String> {
+        let (face, size, room) = match &node.what {
+            What::Slider { value, .. } => {
+                // The figure's place is one for all it comes to, so that a drag moves nothing.
+                let figure = font::measure_text(Face::MonoBold, look.body(), value).0;
+                let room = width - figure.max(look.px(56.0)) - look.gap();
+                (Face::Bold, look.body(), room)
+            }
+            What::Select { .. } => (Face::Bold, look.body(), width),
+            What::Disclosure { .. } => {
+                let (size, room) = (look.px(12.5), width - look.px(52.0));
+                return lines(
+                    Face::Bold,
+                    size,
+                    &node.name.to_uppercase(),
+                    room,
+                    NAME_LINES,
+                );
+            }
+            _ => (Face::Regular, look.px(13.0), width),
+        };
+        lines(face, size, &node.name, room.max(1.0), NAME_LINES)
+    }
+
+    /// How much taller the lines of Classic's name make what they are of, one line being its own.
+    pub(crate) fn label_more(look: &Look, node: &Node, width: f32) -> f32 {
+        let more = Self::label_lines(look, node, width).len().saturating_sub(1);
+        more as f32 * look.px(LABEL_LINE)
+    }
+
+    /// Whether the figure of a meter of Classic's is short enough to stand beside its bar, as a share
+    /// is and an amount of memory is not.
+    pub(crate) fn is_beside_meter(look: &Look, value: &str) -> bool {
+        font::measure_text(Face::Mono, look.px(11.5), value).0 <= look.px(38.0)
     }
 
     /// How wide each node of a row is: tabs and what stands abreast have the room of their names, and all
@@ -738,9 +796,11 @@ impl<'a> Flow<'a> {
                 {
                     look.px(24.0)
                 } else if look.shell == crate::contract::UiShellId::Classic
-                    && matches!(node.id.as_str(), "size:apply" | "size:reset")
+                    && sub.is_empty()
+                    && node.icon.is_empty()
                 {
-                    control.max(look.px(44.0))
+                    let lines = Self::button_lines(look, node, width).len() as f32;
+                    control.max(lines * look.px(SMALL_NAME) * 1.25 + look.px(8.0))
                 } else if sub.is_empty() {
                     control
                 } else {
@@ -777,7 +837,7 @@ impl<'a> Flow<'a> {
                     look.body(),
                     &node.name,
                     self.name_width(node, width),
-                    2,
+                    NAME_LINES,
                 )
                 .len();
                 let min_h = if classic && !look.touch {
@@ -791,7 +851,8 @@ impl<'a> Flow<'a> {
             }
             What::Slider { .. } => {
                 if look.shell == crate::contract::UiShellId::Classic {
-                    look.px(if look.touch { 56.0 } else { 44.0 })
+                    let own = look.px(if look.touch { 56.0 } else { 44.0 });
+                    own + Self::label_more(look, node, width)
                 } else {
                     let track = if look.track == Track::Bar { 46.0 } else { 50.0 };
                     look.px(track)
@@ -800,7 +861,7 @@ impl<'a> Flow<'a> {
             }
             What::Select { .. } => {
                 if look.shell == crate::contract::UiShellId::Classic && !node.name.is_empty() {
-                    look.px(22.0) + control
+                    look.px(22.0) + control + Self::label_more(look, node, width)
                 } else {
                     control
                 }
@@ -824,7 +885,7 @@ impl<'a> Flow<'a> {
                 if look.shell == crate::contract::UiShellId::Classic
                     && node.id.starts_with("line:sections.shortcuts.") =>
             {
-                look.px(52.0)
+                look.px(52.0) + Self::label_more(look, node, width)
             }
             What::Line { .. }
                 if look.shell == crate::contract::UiShellId::Classic
@@ -836,9 +897,13 @@ impl<'a> Flow<'a> {
             }
             What::Line { .. } if Self::is_folded(look, node, width) => look.px(46.0),
             What::Line { .. } => look.px(26.0),
-            What::Meter { .. } => {
+            What::Meter { value, .. } => {
                 if look.shell == crate::contract::UiShellId::Classic {
-                    look.px(22.0)
+                    look.px(if Self::is_beside_meter(look, value) {
+                        22.0
+                    } else {
+                        34.0
+                    })
                 } else {
                     look.px(38.0)
                 }
@@ -1051,8 +1116,16 @@ impl<'a> Flow<'a> {
             What::Bar => {
                 let widths = self.on_a_line(&children, w);
                 let mut left = x;
+                // Two buttons beside each other are as high as the higher.
+                let alike = children.iter().all(|child| {
+                    matches!(child.what, What::Button { .. }) && child.width == Width::Full
+                });
                 for (child, wide) in children.into_iter().zip(widths) {
-                    let height = self.height(&child, wide).min(h);
+                    let height = if alike {
+                        h
+                    } else {
+                        self.height(&child, wide).min(h)
+                    };
                     self.place(child, [left, y + (h - height) * 0.5, wide, height]);
                     left += wide + look.gap();
                 }

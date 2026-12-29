@@ -97,6 +97,8 @@ pub struct InspectElement {
     pub interactive: bool,
     /// `true` when clipped text overflowed this element's bounding rectangle.
     pub text_clipped: bool,
+    /// `true` when a text of this element ends in an ellipsis because it had no room for all of it.
+    pub text_cut: bool,
     /// Foreground ink color sampled or supplied for contrast verification.
     pub fg: Option<Color>,
     /// Backing interior fill color sampled or supplied for contrast verification.
@@ -241,6 +243,7 @@ struct PaintedText {
     rect: [f32; 4],
     color: Color,
     clipped: bool,
+    cut: bool,
 }
 
 /// Parameters describing a tagged element recorded into [`InspectCollector`].
@@ -315,6 +318,7 @@ impl InspectCollector {
             rect,
             color,
             clipped,
+            cut: false,
         });
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
@@ -328,6 +332,16 @@ impl InspectCollector {
                 el.fg = Some(color);
             }
         }
+    }
+
+    /// Records that the text at `rect` is written shorter than it is.
+    pub fn record_cut(&mut self, rect: [f32; 4], color: Color) {
+        self.texts.push(PaintedText {
+            rect,
+            color,
+            clipped: false,
+            cut: true,
+        });
     }
 
     /// Pushes a semantic region onto the active stack and records its rectangle.
@@ -389,7 +403,7 @@ impl InspectCollector {
         let inferred_bg = spec.bg.or_else(|| self.sample_background(seen));
 
         let mut inferred_fg = spec.fg;
-        let mut text_clipped = false;
+        let (mut text_clipped, mut text_cut, mut read) = (false, false, false);
         for txt in self.texts.iter().rev() {
             let tcx = txt.rect[0] + txt.rect[2] * 0.5;
             let tcy = txt.rect[1] + txt.rect[3] * 0.5;
@@ -397,9 +411,13 @@ impl InspectCollector {
                 if inferred_fg.is_none() {
                     inferred_fg = Some(txt.color);
                 }
-                if txt.clipped {
-                    text_clipped = true;
+                if !txt.cut && !read {
+                    text_clipped = txt.clipped;
+                    read = true;
                 }
+                text_cut |= txt.cut;
+            } else if read {
+                // What was written before its first line is another's.
                 break;
             }
         }
@@ -414,6 +432,7 @@ impl InspectCollector {
             focused: spec.focused,
             interactive: spec.interactive,
             text_clipped,
+            text_cut,
             fg: inferred_fg,
             bg: inferred_bg,
             region,
