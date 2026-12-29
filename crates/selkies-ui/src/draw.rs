@@ -1669,7 +1669,7 @@ impl Canvas {
         let count = values.len();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                let bar_w = (rect[2] / (count as f32)).max(1.0);
+                let bar_w = rect[2] / (count as f32);
                 let top_rgba = rgba_bytes(fill_top);
                 let bot_rgba = rgba_bytes(fill_top.with_alpha(0));
                 let cap_rgba = rgba_bytes(stroke);

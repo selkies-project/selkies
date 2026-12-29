@@ -143,6 +143,15 @@ pub enum Picture {
     Letter,
 }
 
+/// One line of a graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trace {
+    /// Its samples, oldest first.
+    pub samples: Vec<f32>,
+    /// What it is at the sample that is read, in words.
+    pub value: String,
+}
+
 /// What a node is, with what it holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
@@ -243,10 +252,12 @@ pub enum What {
     },
     /// A figure over time.
     Graph {
-        /// The figure's samples, oldest first.
-        series: Vec<f32>,
-        /// What it is now, in words.
-        value: String,
+        /// The figure as the client has it and, where there is one, as the server has it.
+        lines: Vec<Trace>,
+        /// The figure at the top of the axis, and how it is written there.
+        top: (f32, String),
+        /// The sample the pointer is at, whose figures are written in place of the newest.
+        at: Option<usize>,
     },
     /// The parts of a whole along one bar, with a name each.
     Parts(Vec<(String, f32)>),

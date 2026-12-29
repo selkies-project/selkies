@@ -117,7 +117,11 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
         What::Text(_) | What::Prompt(_) => plain(Role::Text, ""),
         What::Listing(text) => plain(Role::Text, text),
         What::Figure { value, .. } | What::Line { value, .. } => plain(Role::Text, value),
-        What::Meter { value, .. } | What::Graph { value, .. } => plain(Role::Text, value),
+        What::Meter { value, .. } => plain(Role::Text, value),
+        What::Graph { lines, .. } => {
+            let values: Vec<&str> = lines.iter().map(|line| line.value.as_str()).collect();
+            plain(Role::Text, &joined(&values))
+        }
         What::Ring { value, sub, .. } => plain(Role::Text, &joined(&[value, sub])),
         What::Brand { sub, .. } => plain(Role::Text, sub),
         What::Parts(parts) => {

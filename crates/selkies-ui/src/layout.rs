@@ -160,12 +160,28 @@ impl Scene {
 
     /// The control a press at a point reaches.
     pub fn control_at(&self, x: f32, y: f32) -> Option<&Placed> {
+        self.topmost(x, y, Node::is_control)
+    }
+
+    /// The graph at a point, and how far along it the point is, from 0 to 1.
+    pub fn graph_at(&self, x: f32, y: f32) -> Option<(String, f32)> {
+        let on = self.topmost(x, y, |node| matches!(node.what, What::Graph { .. }))?;
+        let share = (x - on.rect[0]) / on.rect[2].max(1.0);
+        // By steps no finer than its points, so that not every move draws it anew.
+        Some((
+            on.node.id.clone(),
+            (share.clamp(0.0, 1.0) * 120.0).floor() / 120.0,
+        ))
+    }
+
+    /// What is on top at a point of what `wanted` holds for.
+    fn topmost(&self, x: f32, y: f32, wanted: impl Fn(&Node) -> bool) -> Option<&Placed> {
         for part in self.parts[self.covered..].iter().rev() {
             if let Some(hit) = part
                 .items
                 .iter()
                 .rev()
-                .find(|item| item.node.is_control() && item.is_at(x, y))
+                .find(|item| wanted(&item.node) && item.is_at(x, y))
             {
                 return Some(hit);
             }

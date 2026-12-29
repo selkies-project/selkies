@@ -830,7 +830,6 @@ fn stats_rows(make: &Make<'_>) -> Vec<Node> {
     let s = make.s;
     let history = &s.telemetry;
     let latest = history.latest().copied().unwrap_or_default();
-    let mbps = |kbps: u32| kbps as f32 / 1_000.0;
 
     let mut rows = vec![
         Node::new(
@@ -867,31 +866,7 @@ fn stats_rows(make: &Make<'_>) -> Vec<Node> {
     }
 
     // Exact Classic graph order: FPS, Bandwidth, Latency, full width inside the section.
-    let graph = |id: &str, name: &str, series: Vec<f32>, value: String| {
-        Node::new(id, make.words(name), What::Graph { series, value }).wide(Width::Full)
-    };
-    rows.push(graph(
-        "graph:fps",
-        "sections.stats.fpsLabel",
-        history.fps_series(),
-        format!("{:.0} fps", latest.fps),
-    ));
-    rows.push(graph(
-        "graph:bandwidth",
-        "sections.stats.bandwidthLabel",
-        history
-            .samples()
-            .iter()
-            .map(|x| mbps(x.video_bitrate_kbps))
-            .collect(),
-        format!("{:.1} Mbps", mbps(latest.video_bitrate_kbps)),
-    ));
-    rows.push(graph(
-        "graph:latency",
-        "sections.stats.latencyLabel",
-        history.latency_series(),
-        quick::round_trip(latest.rtt_ms),
-    ));
+    rows.extend(session::graphs(make).map(|graph| graph.wide(Width::Full)));
 
     // 2-column metric tiles sized to fit cleanly side by side inside the 210 px section body.
     let told_tile = |tile: &Told| {

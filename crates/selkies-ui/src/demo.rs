@@ -126,6 +126,7 @@ fn seed_demo_telemetry(state: &mut UiState) {
         state.telemetry.push(TelemetrySample {
             timestamp_ms: 1_700_000_000_000 + step * 1000,
             fps: 59.0 + (step % 2) as f32,
+            encoded_fps: Some(60.0),
             rtt_ms: 10.5 + wave * 0.6,
             video_bitrate_kbps: 8_000 + u32::try_from(step % 3).unwrap_or(0) * 350,
             audio_bitrate_kbps: 128,

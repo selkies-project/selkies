@@ -1093,6 +1093,7 @@ impl SelkiesUi {
 
     /// Notes which control the pointer is over.
     fn hover(&mut self, id: Option<String>) {
+        self.state.read_graph = None;
         if self.state.hovered_id == id {
             // Reset the dwell timer while the pointer is still moving across the control, matching
             // native browser `title` tooltips.
@@ -1149,7 +1150,10 @@ impl SelkiesUi {
         let out = match self.drag.clone() {
             Drag::None => {
                 let over = self.scene.control_at(x, y).map(|item| item.node.id.clone());
+                let read = self.scene.graph_at(x, y);
+                self.dirty |= read != self.state.read_graph;
                 self.hover(over);
+                self.state.read_graph = read;
                 if self.keyboard_captured
                     && self.pressed.is_none()
                     && self.state.editing.is_none()

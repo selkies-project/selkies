@@ -28,7 +28,8 @@ use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, ClipboardState, FileEntry, FilePrompt,
     HomeAsk, HubTab, LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageFigures, PageNotice,
-    PageTool, StatsOverlayMode, TelemetrySample, ToastLevel, Told, TransportUse, Unfinished,
+    PageTool, StatsOverlayMode, TelemetryHistory, TelemetrySample, ToastLevel, Told, TransportUse,
+    Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -1583,7 +1584,6 @@ fn a_size_typed_by_hand_is_set_and_one_no_desktop_has_is_not() {
         };
         assert_eq!(size, wanted, "{width}x{height}");
     }
-}
     // The size in force stands in the fields, whoever set it, until there is none.
     for (size, there) in [(Some((1920, 1080)), ["1920", "1080"]), (None, ["", ""])] {
         let _ = ui.state.set_resolution(size);
@@ -1593,6 +1593,7 @@ fn a_size_typed_by_hand_is_set_and_one_no_desktop_has_is_not() {
             there
         );
     }
+}
 
 #[test]
 fn a_host_without_a_driver_says_so_where_its_switch_would_be() {
@@ -3345,5 +3346,51 @@ fn an_apps_job_can_be_ended_and_what_it_said_put_away() {
                 "{look} {state}: {asked}"
             );
         }
+    }
+}
+
+#[test]
+fn a_graph_has_the_servers_line_an_axis_and_a_reading_under_the_pointer() {
+    let words = |ui: &SelkiesUi, id: &str| {
+        let said = ui.words().said;
+        let one = said.iter().find(|one| one.id == id);
+        one.unwrap_or_else(|| panic!("{id}")).value.clone()
+    };
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 5);
+        let _ = ui.state.set("framerate", json!(60));
+        ui.state.telemetry = TelemetryHistory::new();
+        for i in 0..600 {
+            ui.state.telemetry.push(TelemetrySample {
+                timestamp_ms: i * 1000,
+                fps: if i < 300 { 20.0 } else { 40.0 },
+                encoded_fps: Some(50.0),
+                video_bitrate_kbps: 8_000,
+                rtt_ms: 0.4,
+                ..TelemetrySample::default()
+            });
+        }
+        ui.mark_dirty();
+        ui.rebuild();
+        assert_eq!(words(&ui, "graph:fps"), "40 Client, 50 Server", "{look}");
+        assert_eq!(words(&ui, "graph:bandwidth"), "8.0 Mbps", "{look}");
+        assert_eq!(words(&ui, "graph:latency"), "0.4 ms", "{look}");
+        let placed = ui.scene().find("graph:fps").expect("the graph");
+        let What::Graph { lines, top, .. } = &placed.node.what else {
+            panic!("{look}: {:?}", placed.node.what);
+        };
+        assert_eq!((top.0, top.1.as_str()), (60.0, "60 fps"), "{look}");
+        assert!(lines.iter().all(|line| line.samples.len() == 120), "{look}");
+        let [x, y, w, h] = placed.rect;
+        let at = |along: f32| UiInput::PointerMove {
+            x: x + w * along,
+            y: y + h * 0.7,
+        };
+        let _ = ui.handle_input(&at(0.2));
+        ui.rebuild();
+        assert_eq!(words(&ui, "graph:fps"), "20 Client, 50 Server", "{look}");
+        let _ = ui.handle_input(&UiInput::PointerMove { x: x + 5.0, y: 1.0 });
+        ui.rebuild();
+        assert_eq!(words(&ui, "graph:fps"), "40 Client, 50 Server", "{look}");
     }
 }

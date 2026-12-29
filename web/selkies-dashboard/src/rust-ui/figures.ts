@@ -63,6 +63,7 @@ export function figureEvents(): WasmEvent[] {
     events.push({
       type: 'stream_stats',
       fps: of('fps'),
+      encoded_fps: numberOr(latest.encoded_fps) ?? null,
       rtt_ms: of('rtt_ms'),
       jitter_ms: of('jitter_buffer_ms') || of('audio_buffer_ms'),
       decode_ms: of('decode_ms'),

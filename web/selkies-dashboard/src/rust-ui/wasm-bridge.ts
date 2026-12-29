@@ -377,6 +377,8 @@ export type WasmEvent =
       packet_loss_pct: number;
       width: number;
       height: number;
+      /** The server's rate, or null where it says none. */
+      encoded_fps: number | null;
       encode_ms?: number;
       capture_ms?: number;
       present_ms?: number;

@@ -14,7 +14,7 @@ use crate::field::CLIPBOARD_BOX;
 use crate::icons::ui as icon;
 use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Told};
 use crate::theme::Translucency;
-use crate::tree::{Act, Node, Prose, Tone, What, Width, clean};
+use crate::tree::{Act, Node, Prose, Tone, Trace, What, Width, clean};
 
 /// The chord that opens and closes the interface.
 pub const OPENS: &str = "Ctrl + Shift + M";
@@ -841,39 +841,92 @@ pub(super) fn look_name(make: &Make<'_>, shell: UiShellId) -> String {
     })
 }
 
+/// The most points of a graph; a longer history is gathered into as many by its peaks.
+const GRAPH_POINTS: usize = 120;
+
+/// One of the stream's figures over time, with the server's beside the client's where it has one,
+/// on an axis of at least `floor`.
+fn graph(
+    make: &Make<'_>,
+    (id, name): (&str, &str),
+    lines: [Vec<f32>; 2],
+    (unit, floor): (&str, f32),
+    word: fn(f32) -> String,
+) -> Node {
+    let peaks = |all: &[f32]| -> Vec<f32> {
+        let of = |i: usize| i * all.len() / GRAPH_POINTS;
+        if all.len() <= GRAPH_POINTS {
+            return all.to_vec();
+        }
+        (0..GRAPH_POINTS)
+            .map(|i| all[of(i)..of(i + 1)].iter().copied().fold(0.0, f32::max))
+            .collect()
+    };
+    let lines = lines.map(|line| peaks(&line));
+    let most = lines.iter().flatten().copied().fold(0.0, f32::max);
+    let top = floor.max((most * 1.1).ceil());
+    let count = lines[0].len();
+    let on = make.s.read_graph.as_ref().filter(|(on, _)| on == id);
+    let at = on
+        .filter(|_| count > 0)
+        .map(|(_, share)| ((share * count as f32) as usize).min(count - 1));
+    let sides = ["sections.stats.client", "sections.stats.server"];
+    let several = !lines[1].is_empty();
+    let lines = lines
+        .into_iter()
+        .zip(sides)
+        .filter(|(samples, side)| *side == sides[0] || !samples.is_empty())
+        .map(|(samples, side)| {
+            let read = at.map_or(samples.last(), |at| samples.get(at));
+            let of = if several { make.t.t(side) } else { unit };
+            let value = format!("{} {of}", word(read.copied().unwrap_or(0.0)));
+            Trace { samples, value }
+        })
+        .collect();
+    let top = (top, format!("{top:.0} {unit}"));
+    Node::new(id, make.words(name), What::Graph { lines, top, at })
+}
+
+/// The stream's figures over time: its rate, what it carries, and its round trip.
+pub(super) fn graphs(make: &Make<'_>) -> [Node; 3] {
+    let history = &make.s.telemetry;
+    let rate = make.s.number("framerate") as f32;
+    let rate = if rate > 0.0 { rate } else { 60.0 };
+    let whole = |x: f32| format!("{x:.0}");
+    let carried = history.samples().iter();
+    let carried = carried.map(|x| x.video_bitrate_kbps as f32 / 1_000.0);
+    [
+        graph(
+            make,
+            ("graph:fps", "sections.stats.fpsLabel"),
+            [history.fps_series(), history.encoded_series()],
+            ("fps", rate),
+            whole,
+        ),
+        graph(
+            make,
+            ("graph:bandwidth", "sections.stats.bandwidthLabel"),
+            [carried.collect(), Vec::new()],
+            ("Mbps", 1.0),
+            |x| format!("{x:.1}"),
+        ),
+        graph(
+            make,
+            ("graph:latency", "sections.stats.latencyLabel"),
+            [history.latency_series(), Vec::new()],
+            ("ms", 20.0),
+            // A connection in the same house is under a millisecond.
+            |x| format!("{x:.0$}", usize::from(x > 0.0 && x < 9.95)),
+        ),
+    ]
+}
+
 /// The stream's figures: over time, along the pipeline, and one by one.
 pub(super) fn stats(make: &Make<'_>) -> Vec<Node> {
     let s = make.s;
     let history = &s.telemetry;
     let latest = history.latest().copied().unwrap_or_default();
-    let graph = |id: &str, name: &str, series: Vec<f32>, value: String| {
-        Node::new(id, make.words(name), What::Graph { series, value }).sharing(180.0)
-    };
-    let mbps = |kbps: u32| kbps as f32 / 1_000.0;
-    let graphs = vec![
-        graph(
-            "graph:fps",
-            "sections.stats.fpsLabel",
-            history.fps_series(),
-            format!("{:.0}", latest.fps),
-        ),
-        graph(
-            "graph:latency",
-            "sections.stats.latencyLabel",
-            history.latency_series(),
-            super::quick::round_trip(latest.rtt_ms),
-        ),
-        graph(
-            "graph:bandwidth",
-            "sections.stats.bandwidthLabel",
-            history
-                .samples()
-                .iter()
-                .map(|x| mbps(x.video_bitrate_kbps))
-                .collect(),
-            format!("{:.1} Mbps", mbps(latest.video_bitrate_kbps)),
-        ),
-    ];
+    let graphs = graphs(make).map(|graph| graph.sharing(180.0)).to_vec();
 
     let stages = history.pipeline_waterfall();
     let total: f32 = stages.iter().map(|stage| stage.duration_ms).sum();

@@ -21,7 +21,7 @@ use crate::layout::{
 use crate::look::{Cards, Look, Picked, Track};
 use crate::state::{Editing, UiMotion, UiState};
 use crate::theme::Color;
-use crate::tree::{Node, Picture, Prose, Tone, What, Width};
+use crate::tree::{Node, Picture, Prose, Tone, Trace, What, Width};
 use crate::ui_kit;
 
 /// Paints the scenes of one look.
@@ -137,6 +137,125 @@ impl Painter<'_> {
             );
         }
         self.canvas.end_region();
+    }
+
+    /// A figure over time: its name, its lines on one axis, and what each is where it is read.
+    fn graph(&mut self, item: &Placed, lines: &[Trace], top: &(f32, String), at: Option<usize>) {
+        let (look, rect) = (self.look, item.rect);
+        let p = &look.palette;
+        let classic = look.shell == crate::contract::UiShellId::Classic;
+        let inks = if classic {
+            [
+                p.accent,
+                Color::hex(if look.dark { 0x9085e9 } else { 0x5b4ba3 }),
+            ]
+        } else {
+            [look.gradient[0], look.legible(look.figure, self.under())]
+        };
+        let (head, plot) = if classic {
+            let below = look.px(21.0);
+            let head = [rect[0], rect[1], rect[2], look.px(18.0)];
+            self.write(
+                head,
+                look.px(11.0),
+                Face::Regular,
+                p.text_muted,
+                TextAlign::Left,
+                &item.node.name.to_uppercase(),
+            );
+            let plot = [
+                rect[0],
+                rect[1] + below,
+                rect[2],
+                (rect[3] - below).max(12.0),
+            ];
+            (head, plot)
+        } else {
+            self.fill(rect, look.corners[2], p.surface_2);
+            self.edge(rect, look.corners[2], 1.0, p.border_subtle);
+            let inner = self.cut(rect, look.px(9.0), rect[2] - look.px(18.0));
+            let head = [inner[0], rect[1] + look.px(5.0), inner[2], look.px(18.0)];
+            self.write(
+                head,
+                look.px(12.0),
+                Face::Regular,
+                p.text_secondary,
+                TextAlign::Left,
+                &look.case(&item.node.name),
+            );
+            let plot = [
+                inner[0],
+                rect[1] + look.px(26.0),
+                inner[2],
+                rect[3] - look.px(34.0),
+            ];
+            (head, plot)
+        };
+        // From the end of the line, the last first.
+        let size = look.px(if classic && lines.len() < 2 {
+            13.0
+        } else {
+            12.0
+        });
+        let mut room = head[2];
+        for (line, ink) in lines.iter().zip(inks).rev() {
+            let ink = match (lines.len(), classic) {
+                (1, true) => p.text_primary,
+                (1, false) => look.legible(look.figure, self.under()),
+                _ => look.legible(ink, self.under()),
+            };
+            let place = self.cut(head, 0.0, room);
+            self.write(
+                place,
+                size,
+                Face::MonoBold,
+                ink,
+                TextAlign::Right,
+                &line.value,
+            );
+            let wide = font::measure_text(Face::MonoBold, size, &line.value).0;
+            room = (room - wide - look.px(8.0)).max(0.0);
+        }
+        let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
+        if classic {
+            self.canvas.rounded_rect(plot, look.px(6.0), inset);
+            let middle = plot[1] + plot[3] * 0.5;
+            self.canvas
+                .hairline_h(plot[0], middle, plot[2], p.border_subtle);
+        }
+        for (i, (line, ink)) in lines.iter().zip(inks).enumerate() {
+            let shade = if i > 0 {
+                0
+            } else if classic {
+                38
+            } else {
+                70
+            };
+            self.canvas
+                .area_sparkline(plot, &line.samples, top.0, ink, ink.with_alpha(shade));
+        }
+        if let (Some(at), Some(line)) = (at, lines.first()) {
+            let along = (at as f32 + 0.5) / line.samples.len().max(1) as f32;
+            let x = plot[0] + plot[2] * along - 0.5;
+            self.canvas
+                .rounded_rect([x, plot[1], 1.0, plot[3]], 0.0, p.text_muted);
+        }
+        let small = look.px(10.0);
+        let wide = font::measure_text(Face::Mono, small, &top.1).0 + look.px(6.0);
+        let wide = wide.min((plot[2] - look.px(4.0)).max(1.0));
+        let left = (plot[0] + plot[2] - wide - look.px(3.0)).max(plot[0] + look.px(2.0));
+        let mark = [left, plot[1] + look.px(2.0), wide, look.px(13.0)];
+        let ground = if classic { inset } else { p.surface_2 };
+        self.canvas
+            .rounded_rect(mark, look.px(3.0), ground.with_alpha(220));
+        self.write(
+            mark,
+            small,
+            Face::Mono,
+            p.text_muted,
+            TextAlign::Center,
+            &top.1,
+        );
     }
 
     /// Tells the inspector of a node.
@@ -1181,97 +1300,7 @@ impl Painter<'_> {
                 let bar = [rect[0], rect[1] + look.px(24.0), rect[2], look.px(6.0)];
                 self.bar(bar, *at);
             }
-            What::Graph { series, value } => {
-                if look.shell == crate::contract::UiShellId::Classic {
-                    let top = [rect[0], rect[1], rect[2], look.px(18.0)];
-                    self.write(
-                        top,
-                        look.px(11.0),
-                        Face::Regular,
-                        p.text_muted,
-                        TextAlign::Left,
-                        &node.name.to_uppercase(),
-                    );
-                    self.write(
-                        top,
-                        look.px(13.0),
-                        Face::MonoBold,
-                        p.text_primary,
-                        TextAlign::Right,
-                        value,
-                    );
-                    let plot = [
-                        rect[0],
-                        rect[1] + look.px(21.0),
-                        rect[2],
-                        (rect[3] - look.px(21.0)).max(12.0),
-                    ];
-                    let inset = if look.dark { p.bg_canvas } else { Color::WHITE };
-                    self.canvas.rounded_rect(plot, look.px(6.0), inset);
-                    self.canvas.hairline_h(
-                        plot[0],
-                        plot[1] + plot[3] * 0.5,
-                        plot[2],
-                        p.border_subtle,
-                    );
-                    let most = series.iter().copied().fold(1.0, f32::max) * 1.15;
-                    self.canvas.area_sparkline(
-                        plot,
-                        series,
-                        most,
-                        p.accent,
-                        p.accent.with_alpha(38),
-                    );
-                    let max_text = format!("{:.0}", most.ceil());
-                    let max_w = (font::measure_text(Face::Mono, look.px(10.0), &max_text).0
-                        + look.px(6.0))
-                    .min((plot[2] - look.px(4.0)).max(1.0));
-                    let max_x =
-                        (plot[0] + plot[2] - max_w - look.px(3.0)).max(plot[0] + look.px(2.0));
-                    let max_rect = [max_x, plot[1] + look.px(2.0), max_w, look.px(13.0)];
-                    self.canvas
-                        .rounded_rect(max_rect, look.px(3.0), inset.with_alpha(220));
-                    self.write(
-                        max_rect,
-                        look.px(10.0),
-                        Face::Mono,
-                        p.text_muted,
-                        TextAlign::Center,
-                        &max_text,
-                    );
-                    return;
-                }
-                self.fill(rect, look.corners[2], p.surface_2);
-                self.edge(rect, look.corners[2], 1.0, p.border_subtle);
-                let inner = self.cut(rect, look.px(9.0), rect[2] - look.px(18.0));
-                let top = [inner[0], rect[1] + look.px(5.0), inner[2], look.px(18.0)];
-                self.write(
-                    top,
-                    small,
-                    Face::Regular,
-                    p.text_secondary,
-                    TextAlign::Left,
-                    &look.case(&node.name),
-                );
-                self.write(
-                    top,
-                    small,
-                    Face::MonoBold,
-                    look.legible(look.figure, self.under()),
-                    TextAlign::Right,
-                    value,
-                );
-                let plot = [
-                    inner[0],
-                    rect[1] + look.px(26.0),
-                    inner[2],
-                    rect[3] - look.px(34.0),
-                ];
-                let most = series.iter().copied().fold(1.0, f32::max) * 1.15;
-                let line = look.gradient[0];
-                self.canvas
-                    .area_sparkline(plot, series, most, line, line.with_alpha(70));
-            }
+            What::Graph { lines, top, at } => self.graph(item, lines, top, *at),
             What::Parts(parts) => self.parts(item, parts),
             What::Ring { at, value, sub } => {
                 let side = rect[3].min(look.px(54.0));

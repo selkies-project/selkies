@@ -190,6 +190,7 @@ impl FrontController {
             .filter(|total| *total > 0.0)
             .and_then(|total| Some(figure("mem_used")? / total * 100.0));
         self.heard.figures = TelemetrySample {
+            encoded_fps: figure("encoded_fps").map(|rate| rate as f32),
             encode_ms: of("encode_ms"),
             capture_ms: (of("pipeline_ms") - of("encode_ms")).max(0.0),
             cpu_pct: of("cpu_percent"),

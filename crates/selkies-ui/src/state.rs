@@ -64,6 +64,9 @@ pub struct TelemetrySample {
     pub timestamp_ms: u64,
     /// Rendered frames per second.
     pub fps: f32,
+    /// Frames per second the server encoded, where it says so.
+    #[serde(default)]
+    pub encoded_fps: Option<f32>,
     /// Network round-trip time in milliseconds.
     pub rtt_ms: f32,
     /// Incoming video bitrate in kilobits per second.
@@ -193,6 +196,14 @@ impl TelemetryHistory {
     /// Extracts the chronological FPS series for sparkline and graph rendering.
     pub fn fps_series(&self) -> Vec<f32> {
         self.samples.iter().map(|sample| sample.fps).collect()
+    }
+
+    /// The server's frames per second over time, or nothing where it never said them.
+    pub fn encoded_series(&self) -> Vec<f32> {
+        let said = self.samples.iter().any(|one| one.encoded_fps.is_some());
+        let of = |one: &TelemetrySample| one.encoded_fps.unwrap_or(0.0);
+        let all = self.samples.iter().map(of);
+        all.filter(|_| said).collect()
     }
 
     /// Extracts the chronological RTT latency series in milliseconds.
@@ -2245,6 +2256,9 @@ pub struct UiState {
     /// The field that is written in, if one is.
     #[serde(skip)]
     pub editing: Option<Editing>,
+    /// The desktop size set by hand that the size's fields were last given.
+    #[serde(skip)]
+    pub size_shown: (u32, u32),
     /// How much larger than usual the user wants text, 1 for as usual.
     #[serde(default = "one")]
     pub text_scale: f32,
@@ -2256,9 +2270,6 @@ pub struct UiState {
     #[serde(default)]
     pub edge_swipe: bool,
     /// The id of the choice whose list is open, or empty.
-    /// The desktop size set by hand that the size's fields were last given.
-    #[serde(skip)]
-    pub size_shown: (u32, u32),
     #[serde(default)]
     pub open_list: String,
     /// Whether the server finds this connection poor.
@@ -2339,6 +2350,9 @@ pub struct UiState {
     pub unfinished: Option<Unfinished>,
     /// How many notices there were so far.
     pub toasts_made: u64,
+    /// The graph the pointer is over, and how far along it, from 0 to 1.
+    #[serde(skip)]
+    pub read_graph: Option<(String, f32)>,
     /// The control that is off and was pointed at or pressed, whose hint is shown for why.
     #[serde(skip)]
     pub asked_why: Option<String>,
@@ -2414,6 +2428,7 @@ impl UiState {
             diagnostics_text: String::new(),
             fields: BTreeMap::new(),
             editing: None,
+            size_shown: (0, 0),
             text_scale: 1.0,
             finger_sized: false,
             edge_swipe: false,
@@ -2428,7 +2443,6 @@ impl UiState {
             stream_info: StreamPipelineInfo::default(),
             media_player: None,
             cover: None,
-            size_shown: (0, 0),
             live_gamepads: Vec::new(),
             moved_by_pad: false,
             gamepad_rumble: true,
@@ -2446,6 +2460,7 @@ impl UiState {
             hovered_id: None,
             unfinished: None,
             toasts_made: 0,
+            read_graph: None,
             asked_why: None,
             icon_textures: IconTextureCache::default(),
             hub_images: HubImageCache::default(),
@@ -3331,6 +3346,7 @@ mod tests {
             history.push(TelemetrySample {
                 timestamp_ms: idx * 1000,
                 fps: 60.0,
+                encoded_fps: None,
                 rtt_ms: 14.5,
                 video_bitrate_kbps: 8000,
                 audio_bitrate_kbps: 128,

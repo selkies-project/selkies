@@ -158,6 +158,9 @@ pub enum CoreEvent {
     StreamStats {
         /// Rendered frames per second.
         fps: f32,
+        /// Frames per second the server encoded, where it says so.
+        #[serde(default)]
+        encoded_fps: Option<f32>,
         /// Round-trip network latency in milliseconds.
         rtt_ms: f32,
         /// Inter-arrival network jitter in milliseconds.
@@ -788,6 +791,7 @@ impl WasmUi {
             }
             CoreEvent::StreamStats {
                 fps,
+                encoded_fps,
                 rtt_ms,
                 jitter_ms,
                 decode_ms,
@@ -827,6 +831,7 @@ impl WasmUi {
                 self.ui.state.telemetry.push(TelemetrySample {
                     timestamp_ms,
                     fps,
+                    encoded_fps,
                     rtt_ms,
                     video_bitrate_kbps,
                     audio_bitrate_kbps,
