@@ -159,6 +159,10 @@ pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
     let viewer = s.snapshot.role == SessionRole::Viewer;
     let primary = !viewer && !s.is_secondary_display;
     let mut out = Vec::new();
+    if viewer {
+        // What the page of a viewer may switch between; the others have it with the display's settings.
+        out.extend(make.tools("displays", "sections.screen.displaySwitcherTitle"));
+    }
     if primary && r.media {
         out.extend(make.card("media", "sections.media.title", media(make)));
     }
@@ -576,23 +580,31 @@ pub(super) fn sharing(make: &Make<'_>) -> Vec<Node> {
         ("player3", r.enable_player3),
         ("player4", r.enable_player4),
     ];
+    // The sidebar has the room to write each address out.
+    let address = Some(&make.s.device.address)
+        .filter(|address| make.s.active_shell == UiShellId::Classic && !address.is_empty());
     let mut out: Vec<Node> = slots
         .into_iter()
         .filter(|(_, open)| *open)
-        .map(|(slot, _)| {
+        .flat_map(|(slot, _)| {
             let name = match slot.strip_prefix("player") {
                 Some(number) => make.t.t_fmt("sharing.controllerLabel", &[("n", number)]),
                 None => make.words("sharing.viewerLabel"),
             };
             let hint = make.t.t_fmt("sharing.copyAria", &[("label", &name)]);
-            Node::button(
+            let copy = Node::button(
                 format!("share:copy:{slot}"),
                 name,
                 Act::named(format!("share:copy:{slot}")),
             )
-            .with_icon(icon::SHARE)
+            .with_icon(icon::COPY)
             .with_hint(hint)
-            .sharing(120.0)
+            .sharing(120.0);
+            let link = address.map(|address| {
+                let link = format!("{}#{slot}", clean(address));
+                Node::text(format!("share:link:{slot}"), link, Prose::Body)
+            });
+            std::iter::once(copy).chain(link)
         })
         .collect();
     for viewer in &make.s.viewer_grants {

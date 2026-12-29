@@ -191,13 +191,7 @@ impl Stage<'_> {
             + foot
             + if head > 0.0 { gap } else { 0.0 }
             + if foot > 0.0 { gap } else { 0.0 };
-        // A body that scrolls leaves its bar a lane of its own.
-        let mut inner = width;
-        let mut body = flow.stack_height(&rows.body, inner);
-        if around + body > room[3] + 1.0 {
-            inner -= self.px(10.0);
-            body = flow.stack_height(&rows.body, inner);
-        }
+        let body = flow.stack_height(&rows.body, width);
         let height = if ground == Ground::Page || rows.fill_height {
             room[3]
         } else {
@@ -216,15 +210,16 @@ impl Stage<'_> {
             flow.stack(rows.head, left, y, width);
             y += head + gap;
         }
-        // The clip leaves room for the ring around a control at the edge.
-        let view = [left - 4.0, y - 4.0, width + 8.0, view_height + 8.0];
+        // The clip leaves room for the ring around a control at the edge, and for the bar in the margin
+        // beside the body, which keeps its width whether it scrolls or not.
+        let view = [left - 4.0, y - 4.0, width + 4.0 + pad, view_height + 8.0];
         let scrolls = body > view_height + 1.0;
         flow.clip = Some(view);
         flow.stack(
             rows.body,
             left,
             y - if scrolls { (self.scrolled)(area) } else { 0.0 },
-            inner,
+            width,
         );
         flow.clip = None;
         part.areas.push(Area {
@@ -438,12 +433,7 @@ impl Stage<'_> {
         let width = (room[2] - left_pad - right_pad).max(1.0);
         let head_h = flow.stack_height(&head, width);
         let around = v_pad * 2.0 + head_h + if head_h > 0.0 { gap } else { 0.0 };
-        let mut inner = width;
-        let mut body_h = flow.stack_height(&body, inner);
-        if around + body_h > room[3] + 1.0 {
-            inner = (inner - self.px(10.0)).max(1.0);
-            body_h = flow.stack_height(&body, inner);
-        }
+        let body_h = flow.stack_height(&body, width);
         let view_h = (room[3] - around).max(0.0);
         let mut part = Part::new("left", room, Ground::Panel);
         let left = room[0] + left_pad;
@@ -452,7 +442,8 @@ impl Stage<'_> {
             flow.stack(head, left, y, width);
             y += head_h + gap;
         }
-        let view = [left - 4.0, y - 4.0, width + 8.0, view_h + 8.0];
+        // The bar of what scrolls is in the margin, so that nothing changes its width for it.
+        let view = [left - 4.0, y - 4.0, width + 4.0 + right_pad, view_h + 8.0];
         let scrolls = body_h > view_h + 1.0;
         flow.clip = Some(view);
         flow.stack(
@@ -463,7 +454,7 @@ impl Stage<'_> {
             } else {
                 0.0
             },
-            inner,
+            width,
         );
         flow.clip = None;
         part.areas.push(Area {

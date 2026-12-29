@@ -361,6 +361,20 @@ impl<'a> Flow<'a> {
         let mut rows = Vec::new();
         let mut from = 0;
         while from < nodes.len() {
+            let abreast = nodes[from..]
+                .iter()
+                .take_while(|node| node.width == Width::Abreast)
+                .count();
+            if abreast > 0 {
+                let n = abreast as f32;
+                rows.push(Row {
+                    from,
+                    to: from + abreast,
+                    width: (width - gap * (n - 1.0)) / n,
+                });
+                from += abreast;
+                continue;
+            }
             let run = nodes[from..]
                 .iter()
                 .take_while(|node| matches!(node.width, Width::Share(_)))
@@ -443,9 +457,23 @@ impl<'a> Flow<'a> {
         heights + gap * rows.len().saturating_sub(1) as f32
     }
 
-    /// How wide each node of a row is: tabs have the room of their names, and all else shares alike.
+    /// How wide each node of a row is: tabs and what stands abreast have the room of their names, and all
+    /// else shares alike.
     fn widths(&self, nodes: &[Node], row: &Row) -> Vec<f32> {
         let nodes = &nodes[row.from..row.to];
+        if nodes.iter().all(|node| node.width == Width::Abreast) {
+            let names = nodes
+                .iter()
+                .map(|node| self.words(&node.name, self.look.body()) + self.look.px(13.0));
+            let names: Vec<f32> = names.collect();
+            let (all, room) = (names.iter().sum::<f32>(), row.width * nodes.len() as f32);
+            let (less, more) = if all > room {
+                (room / all, 0.0)
+            } else {
+                (1.0, (room - all) / nodes.len() as f32)
+            };
+            return names.into_iter().map(|name| name * less + more).collect();
+        }
         let alike = vec![row.width; nodes.len()];
         if !nodes
             .iter()
@@ -467,6 +495,41 @@ impl<'a> Flow<'a> {
             return alike;
         }
         names.into_iter().map(|name| name + spare).collect()
+    }
+
+    /// How wide the name of a row of Classic's figures is, before its value.
+    pub(crate) fn stat_label(look: &Look, node: &Node) -> f32 {
+        font::measure_text(Face::Regular, look.px(10.5), &node.name.to_uppercase()).0 + look.px(5.0)
+    }
+
+    /// The lines of such a row's value and of what explains it. A value that has no room beside its name
+    /// begins under it, after an empty line.
+    pub(crate) fn stat_lines(look: &Look, node: &Node, width: f32) -> (Vec<String>, Vec<String>) {
+        let What::Line { value, .. } = &node.what else {
+            return (Vec::new(), Vec::new());
+        };
+        let room = (width - look.px(20.0)).max(1.0);
+        let beside = room - Self::stat_label(look, node);
+        let size = look.px(12.5);
+        let value = if font::measure_text(Face::Bold, size, value).0 <= beside {
+            vec![value.clone()]
+        } else {
+            let mut all = vec![String::new()];
+            all.extend(lines(Face::Bold, size, value, room, 4));
+            all
+        };
+        let detail = if node.hint.is_empty() {
+            Vec::new()
+        } else {
+            lines(Face::Regular, look.px(11.0), &node.hint, room, 6)
+        };
+        (value, detail)
+    }
+
+    /// The lines the name of one of Classic's tiles takes in `width`.
+    pub(crate) fn tile_lines(look: &Look, node: &Node, width: f32) -> Vec<String> {
+        let room = (width - look.px(14.0)).max(1.0);
+        lines(Face::Regular, look.px(11.0), &node.name, room, 3)
     }
 
     /// Whether a figure has no room on the line of its name.
@@ -747,7 +810,8 @@ impl<'a> Flow<'a> {
                 if node.id.starts_with("cstrip:") {
                     look.px(28.0)
                 } else if look.shell == crate::contract::UiShellId::Classic {
-                    look.px(46.0)
+                    let names = Self::tile_lines(look, node, width).len().max(1);
+                    look.px(46.0) + (names - 1) as f32 * look.px(14.0)
                 } else {
                     look.px(48.0)
                 }
@@ -763,11 +827,9 @@ impl<'a> Flow<'a> {
                 if look.shell == crate::contract::UiShellId::Classic
                     && node.id.starts_with("line:sections.stats.") =>
             {
-                if node.hint.is_empty() {
-                    look.px(20.0)
-                } else {
-                    look.px(34.0)
-                }
+                let (value, detail) = Self::stat_lines(look, node, width);
+                let own = value.len().saturating_sub(1) as f32 * look.px(18.0);
+                look.px(20.0) + own + detail.len() as f32 * look.px(14.0)
             }
             What::Line { .. } if Self::is_folded(look, node, width) => look.px(46.0),
             What::Line { .. } => look.px(26.0),

@@ -819,7 +819,6 @@ impl Painter<'_> {
                     self.edge(rect, look.px(6.0), 1.0, edge);
                     let inner = self.cut(rect, look.px(7.0), rect[2] - look.px(14.0));
                     let top = [inner[0], rect[1] + look.px(5.0), inner[2], look.px(18.0)];
-                    let foot = [inner[0], rect[1] + look.px(24.0), inner[2], look.px(15.0)];
                     let mut val_rect = top;
                     if *bad {
                         let mark = self.cut(top, 0.0, look.px(12.0));
@@ -845,14 +844,20 @@ impl Painter<'_> {
                         TextAlign::Left,
                         value,
                     );
-                    self.write(
-                        foot,
-                        look.px(11.0),
-                        Face::Regular,
-                        p.text_muted,
-                        TextAlign::Left,
-                        &node.name,
-                    );
+                    let mut under = rect[1] + look.px(24.0);
+                    for text in Flow::tile_lines(look, node, rect[2]) {
+                        let foot = [inner[0], under, inner[2], look.px(15.0)];
+                        let size = look.px(11.0);
+                        self.write(
+                            foot,
+                            size,
+                            Face::Regular,
+                            p.text_muted,
+                            TextAlign::Left,
+                            &text,
+                        );
+                        under += look.px(14.0);
+                    }
                     return;
                 }
                 self.fill(rect, look.corners[2], p.surface_2);
@@ -971,13 +976,10 @@ impl Painter<'_> {
                     let body_rect =
                         self.cut(rect, mark_w + look.px(4.0), rect[2] - mark_w - look.px(4.0));
                     let label_up = node.name.to_uppercase();
-                    let label_w = font::measure_text(Face::Regular, look.px(10.5), &label_up).0
-                        + look.px(5.0);
-                    let l_rect = self.cut(
-                        [body_rect[0], rect[1], body_rect[2], line_h],
-                        0.0,
-                        label_w.min(body_rect[2] * 0.55),
-                    );
+                    let (value, detail) = Flow::stat_lines(look, node, rect[2]);
+                    let label_w = Flow::stat_label(look, node).min(body_rect[2]);
+                    let l_rect =
+                        self.cut([body_rect[0], rect[1], body_rect[2], line_h], 0.0, label_w);
                     self.write(
                         l_rect,
                         look.px(10.5),
@@ -991,24 +993,20 @@ impl Painter<'_> {
                         l_rect[2],
                         (body_rect[2] - l_rect[2]).max(1.0),
                     );
-                    self.write(
-                        v_rect,
-                        look.px(12.5),
-                        Face::Bold,
-                        p.text_primary,
-                        TextAlign::Left,
-                        value,
-                    );
-                    if !node.hint.is_empty() {
-                        let d_rect = [body_rect[0], rect[1] + line_h, body_rect[2], look.px(15.0)];
-                        self.write(
-                            d_rect,
-                            look.px(11.0),
-                            Face::Regular,
-                            p.text_muted,
-                            TextAlign::Left,
-                            &node.hint,
-                        );
+                    let mut top = rect[1];
+                    for (at, text) in value.iter().enumerate() {
+                        let whole = [body_rect[0], top, body_rect[2], line_h];
+                        let ink = p.text_primary;
+                        let place = if at == 0 { v_rect } else { whole };
+                        self.write(place, look.px(12.5), Face::Bold, ink, TextAlign::Left, text);
+                        top += line_h;
+                    }
+                    for text in &detail {
+                        let place = [body_rect[0], top, body_rect[2], look.px(14.0)];
+                        let ink = p.text_muted;
+                        let size = look.px(11.0);
+                        self.write(place, size, Face::Regular, ink, TextAlign::Left, text);
+                        top += look.px(14.0);
                     }
                     return;
                 }
@@ -1282,20 +1280,26 @@ impl Painter<'_> {
                     );
                     return;
                 }
-                let side = rect[3].min(look.px(34.0));
-                let mark = self.cut(rect, 0.0, side);
-                let mark = [mark[0], rect[1] + (rect[3] - side) * 0.5, side, side];
-                let ink = look.ink_on(look.gradient[0]);
-                ui_kit::draw_selkies_mark(
-                    self.canvas,
-                    mark,
-                    look.gradient[0],
-                    look.gradient[1],
-                    ink,
-                );
-                let words = self.cut(rect, side + look.px(10.0), rect[2] - side - look.px(10.0));
+                let shows_mark = self.state.show_logo();
+                let left = if shows_mark {
+                    let side = rect[3].min(look.px(34.0));
+                    let mark = self.cut(rect, 0.0, side);
+                    let mark = [mark[0], rect[1] + (rect[3] - side) * 0.5, side, side];
+                    let ink = look.ink_on(look.gradient[0]);
+                    ui_kit::draw_selkies_mark(
+                        self.canvas,
+                        mark,
+                        look.gradient[0],
+                        look.gradient[1],
+                        ink,
+                    );
+                    side + look.px(10.0)
+                } else {
+                    0.0
+                };
+                let words = self.cut(rect, left, rect[2] - left);
                 // Two letters of a name say nothing: beside many buttons the mark stands alone.
-                if words[2] < look.px(72.0) {
+                if shows_mark && words[2] < look.px(72.0) {
                     return;
                 }
                 let middle = rect[1] + rect[3] * 0.5;

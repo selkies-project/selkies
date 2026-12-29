@@ -1018,9 +1018,9 @@ impl SelkiesUi {
             .find(|area| {
                 let [left, top, wide, high] = area.view;
                 let from = if self.state.locale.is_rtl() {
-                    left - 8.0
+                    left - 6.0
                 } else {
-                    left + wide - 8.0
+                    left + wide - 10.0
                 };
                 area.height > high + 1.0 && contains([from, top, 16.0, high], x, y)
             })

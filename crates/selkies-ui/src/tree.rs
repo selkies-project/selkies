@@ -96,6 +96,8 @@ pub enum Width {
     Full,
     /// An equal part of it with its neighbors, as long as each has this many pixels.
     Share(f32),
+    /// Room for its words in one row with all its neighbors, which share what is left alike.
+    Abreast,
     /// As much as its words need, on a [`What::Bar`].
     Words,
     /// This many pixels, on a [`What::Bar`].

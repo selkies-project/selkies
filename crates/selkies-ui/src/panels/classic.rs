@@ -115,6 +115,7 @@ fn header_menu_items(make: &Make<'_>, touch: bool) -> Vec<Node> {
     }
     if s.device.touch && !viewer {
         if r.keyboard_button {
+            items.extend(make.switch("keyboard_button", "keyboardButtonToggleTitle", ""));
             items.push(
                 Node::button(
                     "keyboard:show",
@@ -218,12 +219,9 @@ pub fn streams(state: &UiState, touch: bool) -> Option<Node> {
     }
 }
 
-/// The full-width display switcher dropdown row, when multiple displays or the display manager are
-/// available to a controller.
+/// The full-width display switcher dropdown row, where the page has displays to switch between, which a
+/// view-only page may as well.
 pub fn displays(state: &UiState) -> Option<Node> {
-    if state.snapshot.role == SessionRole::Viewer {
-        return None;
-    }
     let tools: Vec<&PageTool> = state
         .page_tools
         .iter()
@@ -306,7 +304,10 @@ pub fn soft_keys(state: &UiState) -> Vec<Node> {
         };
         let has_primary = !primary.is_empty();
         if has_primary {
-            let row = primary.into_iter().map(|t| to_node(t, 44.0)).collect();
+            let row = primary
+                .into_iter()
+                .map(|tool| to_node(tool, 44.0).wide(Width::Abreast))
+                .collect();
             out.push(Node::group("classic:soft_primary", row));
         }
         let more_label = make.words(if state.classic_palette_open {
@@ -1055,8 +1056,15 @@ pub fn stream_strip(state: &UiState) -> (Vec<Node>, f32) {
         );
         total_w += mw + 10.0;
     }
+    // Each has the room of its usual figures at once, or the strip would change its size as they do.
     let mut push_fig = |id: &str, caption: String, value: String, bad: bool| {
-        let val_w = value.chars().count() as f32 * 8.0;
+        let usual = match id {
+            "fps" => "000",
+            "bw" => "00.0 Mbps",
+            "rtt" => "000 ms",
+            _ => "100%",
+        };
+        let val_w = value.chars().count().max(usual.len()) as f32 * 8.0;
         let cap_w = caption.chars().count() as f32 * 6.0;
         let w = val_w.max(cap_w).max(36.0) + 12.0;
         items.push(

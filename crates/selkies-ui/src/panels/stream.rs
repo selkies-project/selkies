@@ -484,7 +484,7 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
             "buttons.videoStreamEnableTitle"
         },
         video,
-        icon::VIDEO,
+        icon::MONITOR,
         Act::Stream(Video, !video),
     );
     let audio = on("audio_enabled");
@@ -527,7 +527,7 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
             "buttons.webcamEnableTitle"
         },
         webcam_on,
-        icon::CAMERA,
+        icon::WEBCAM,
         Act::Flip("webcam_enabled"),
     );
     let pad = on("gamepad_enabled");
@@ -552,7 +552,7 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
         let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
         let on = tool.on == Some(true);
         let mark = if tool.id == "stream:midi" {
-            icon::SLIDERS
+            icon::PIANO
         } else {
             ""
         };
@@ -570,6 +570,11 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
             .with_hint(hint)
             .sharing(76.0)
     }));
+    // The input stands after the streams.
+    if let Some(at) = out.iter().position(|node| node.id == "stream:gamepad") {
+        let pad = out.remove(at);
+        out.push(pad);
+    }
     out
 }
 

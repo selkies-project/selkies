@@ -26,8 +26,8 @@ use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab,
-    LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, StatsOverlayMode,
-    ToastLevel, TransportUse, Unfinished,
+    LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageFigures, PageNotice, PageTool,
+    StatsOverlayMode, TelemetrySample, ToastLevel, Told, TransportUse, Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -2585,17 +2585,9 @@ fn classic_gpu_springs_settle_to_zero_poll_idle_and_respect_roles_and_rtl() {
     let _ = ui.tick(16, true);
     assert_eq!(ui.next_wake_ms(), None);
 
-    // Viewer role hides display switcher page tools and controller sections.
+    // A viewer has none of the controller's sections.
     ui.state.snapshot.role = SessionRole::Viewer;
-    ui.state.page_tools.push(selkies_ui::state::PageTool {
-        id: "disp:1".to_owned(),
-        card: "displays".to_owned(),
-        name: "Display 1".to_owned(),
-        on: Some(true),
-        own: false,
-    });
     ui.rebuild();
-    assert!(ui.scene().find("classic:displays").is_none());
     assert!(ui.scene().find("section:stats:head").is_none());
 
     // RTL Arabic Classic sidebar passes layout lints cleanly.
@@ -2677,5 +2669,246 @@ fn a_window_too_narrow_for_what_is_in_it_is_drawn_all_the_same() {
         ui.mark_dirty();
         ui.rebuild();
         assert!(ui.scene().find("why").is_some(), "{width}");
+    }
+}
+
+/// The place of every control that is in sight, by its id.
+fn widths(ui: &SelkiesUi) -> Vec<(String, f32, f32)> {
+    let items = ui.scene().items().filter(|item| item.node.is_control());
+    items
+        .map(|item| (item.node.id.clone(), item.rect[0], item.rect[2]))
+        .collect()
+}
+
+#[test]
+fn nothing_changes_its_width_as_what_it_is_in_begins_to_scroll() {
+    let window = |height| DisplayMetrics {
+        height,
+        ..ViewportPreset::Desktop1080p.metrics()
+    };
+    for look in LOOKS {
+        for view in 0..View::ALL.len() {
+            // All of it at once, and then a window in which it scrolls.
+            let whole = widths(&open_at(look, window(6_000), view));
+            let part = widths(&open_at(look, window(420), view));
+            for (id, left, wide) in &part {
+                let held = whole.iter().find(|(other, ..)| other == id);
+                let same = held
+                    .is_some_and(|(_, x, w)| (x - left).abs() < 0.01 && (w - wide).abs() < 0.01);
+                assert!(
+                    same,
+                    "{look}, view {view}: {id} {left} {wide}, was {held:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bar_of_what_scrolls_lies_beside_the_controls() {
+    for look in LOOKS {
+        for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {
+            let ui = open_at(look, preset.metrics(), 0);
+            for part in &ui.scene().parts {
+                for area in &part.areas {
+                    // Where `draw_scrollbar` has it.
+                    let bar = area.view[0] + area.view[2] - 7.5;
+                    let under = part
+                        .items
+                        .iter()
+                        .filter(|item| item.clip == Some(area.view));
+                    for item in under {
+                        let end = item.rect[0] + item.rect[2];
+                        assert!(end <= bar, "{look}: {} ends at {end}, {bar}", item.node.id);
+                    }
+                    assert!(bar + 5.0 <= part.rect[0] + part.rect[2], "{look}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn classics_soft_keys_stand_in_one_row_with_their_words_whole() {
+    let key = |id: &str, name: &str| PageTool {
+        card: "keys".to_owned(),
+        id: id.to_owned(),
+        name: name.to_owned(),
+        on: id.starts_with("hold:").then_some(true),
+        own: false,
+    };
+    for metrics in [
+        ViewportPreset::Desktop1080p.metrics(),
+        ViewportPreset::MobilePortrait.metrics(),
+    ] {
+        let mut ui = open(UiShellId::Classic, metrics);
+        ui.state.device.touch = true;
+        ui.state.page_tools = vec![
+            key("hold:ControlLeft", "CTRL"),
+            key("hold:AltLeft", "ALT"),
+            key("hold:MetaLeft", "WIN"),
+            key("key:Tab", "TAB"),
+            key("key:Escape", "ESC"),
+        ];
+        ui.mark_dirty();
+        ui.rebuild();
+        let look = Look::new(&ui.state, &ui.metrics);
+        let row: Vec<&Placed> = ui
+            .scene()
+            .items()
+            .filter(|item| item.node.id.starts_with("tool:"))
+            .collect();
+        assert_eq!(row.len(), 5);
+        for item in row {
+            assert_eq!(
+                item.rect[1],
+                ui.scene().find("tool:key:Tab").unwrap().rect[1]
+            );
+            // As the painter insets a button without a mark.
+            let room = item.rect[2] - look.px(12.0);
+            let words = measure_text(Face::Bold, look.body(), &item.node.name).0;
+            assert!(words <= room + 0.5, "{}: {words} in {room}", item.node.name);
+        }
+    }
+}
+
+#[test]
+fn classics_strip_keeps_its_place_as_its_figures_change() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    ui.state.stats_overlay.mode = StatsOverlayMode::CompactStrip;
+    let meter = |key: &str, value: &str| Told {
+        key: key.to_owned(),
+        value: value.to_owned(),
+        ..Told::default()
+    };
+    let mut held = None;
+    for (fps, kbps, rtt, cpu) in [
+        (0.0, 0, 0.0, "2.3%"),
+        (9.0, 900, 4.0, "11%"),
+        (60.0, 12_400, 38.0, "100%"),
+        (144.0, 99_900, 212.0, "7.0%"),
+    ] {
+        ui.state.telemetry.push(TelemetrySample {
+            fps,
+            video_bitrate_kbps: kbps,
+            rtt_ms: rtt,
+            ..TelemetrySample::default()
+        });
+        ui.state.told = Some(PageFigures {
+            meters: vec![meter("cpu", cpu)],
+            ..PageFigures::default()
+        });
+        ui.mark_dirty();
+        ui.rebuild();
+        let strip = ui.scene().items();
+        let strip: Vec<[f32; 4]> = strip
+            .filter(|item| item.node.id.starts_with("cstrip:"))
+            .map(|item| item.rect)
+            .collect();
+        assert_eq!(strip.len(), 4);
+        assert_eq!(*held.get_or_insert_with(|| strip.clone()), strip, "{fps}");
+    }
+}
+
+#[test]
+fn classics_figures_are_read_whole() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    ui.state.open_sections.insert("stats".to_owned());
+    let told = |key: &str, name: &str, value: &str, detail: &str| Told {
+        key: key.to_owned(),
+        name: name.to_owned(),
+        value: value.to_owned(),
+        detail: detail.to_owned(),
+        ..Told::default()
+    };
+    let why = "No hardware decoder for this stream \u{b7} H.264 \u{b7} 1920x1080";
+    ui.state.told = Some(PageFigures {
+        rows: vec![
+            told("encoder", "", "x264 \u{b7} H.264 4:2:0", ""),
+            told("capture", "", "X11 \u{b7} Readback (Framebuffer)", ""),
+            told("decoder", "", "Software", why),
+        ],
+        tiles: vec![
+            told("shown", "Frames not shown in time", "0", ""),
+            told("keys", "Key frame requests", "0", ""),
+        ],
+        meters: Vec::new(),
+    });
+    ui.mark_dirty();
+    let tree = ui.inspect();
+    let of = |id: &str| tree.elements.iter().any(|one| one.id.starts_with(id));
+    assert!(of("line:sections.stats.encoderLabel") && of("stat:shown"));
+    let cut = tree.elements.iter().filter(|one| one.text_clipped);
+    let cut: Vec<&str> = cut.map(|one| one.id.as_str()).collect();
+    assert!(cut.is_empty(), "{cut:?}");
+}
+
+#[test]
+fn the_handle_goes_with_a_pages_gaming_mode_and_comes_back_after_it() {
+    for look in LOOKS {
+        let mut ui = closed(look, ViewportPreset::Desktop1080p.metrics());
+        ui.state.device.browser = true;
+        for on in [true, false] {
+            ui.state
+                .settings
+                .set_client_override("gaming_mode", json!(on), true);
+            ui.mark_dirty();
+            ui.rebuild();
+            assert_eq!(ui.handle_rect().is_none(), on, "{look}");
+        }
+    }
+}
+
+#[test]
+fn a_viewer_switches_between_the_displays_its_page_offers() {
+    for look in LOOKS {
+        let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+        ui.state.snapshot.role = SessionRole::Viewer;
+        ui.state.drawer_open = true;
+        ui.state.page_tools = [("primary", true), ("display2", false)]
+            .map(|(id, on)| PageTool {
+                card: "displays".to_owned(),
+                id: format!("display:{id}"),
+                name: id.to_owned(),
+                on: Some(on),
+                own: false,
+            })
+            .to_vec();
+        if look == UiShellId::Classic {
+            ui.state.open_list = "classic:displays".to_owned();
+        }
+        ui.mark_dirty();
+        ui.rebuild();
+        let asked = press(&mut ui, "tool:display:display2");
+        assert_eq!(asked, [UiCommand::PageTool("display:display2".to_owned())]);
+    }
+}
+
+#[test]
+fn a_browser_that_gives_no_devices_has_its_reason_said() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 2);
+        assert!(ui.scene().find("audio:error").is_none());
+        "Permission denied.".clone_into(&mut ui.state.audio_devices.error);
+        ui.mark_dirty();
+        ui.rebuild();
+        assert!(ui.scene().find("audio:error").is_some(), "{look}");
+    }
+}
+
+#[test]
+fn the_host_is_asked_for_a_player_and_figures_where_they_are_on_the_screen() {
+    let mut ui = open(UiShellId::Classic, ViewportPreset::Desktop1080p.metrics());
+    ui.state.open_sections.clear();
+    ui.mark_dirty();
+    ui.rebuild();
+    assert!(!ui.media_panel_open() && !ui.stats_active());
+    let _ = press(&mut ui, "section:media:head");
+    assert!(ui.media_panel_open() && !ui.stats_active());
+    let _ = press(&mut ui, "section:media:head");
+    let _ = press(&mut ui, "section:stats:head");
+    assert!(!ui.media_panel_open() && ui.stats_active());
+    for look in LOOKS {
+        assert!(open_at(look, ViewportPreset::Desktop1080p.metrics(), 4).media_panel_open());
     }
 }

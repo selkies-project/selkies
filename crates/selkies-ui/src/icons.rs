@@ -27,6 +27,12 @@ pub mod ui {
     pub const MIC_SLASH: &str = "\u{E328}";
     /// Still camera / webcam icon (`camera`).
     pub const CAMERA: &str = "\u{E10E}";
+    /// A camera on its stand (`webcam`).
+    pub const WEBCAM: &str = "\u{E9B2}";
+    /// Piano keys (`piano-keys`).
+    pub const PIANO: &str = "\u{E9C8}";
+    /// Two sheets (`copy`).
+    pub const COPY: &str = "\u{E1CA}";
     /// Game controller icon (`game-controller`).
     pub const GAMEPAD: &str = "\u{E26E}";
     /// Desktop display monitor icon (`monitor`).
@@ -149,6 +155,9 @@ pub mod ui {
         ("MIC", MIC),
         ("MIC_SLASH", MIC_SLASH),
         ("CAMERA", CAMERA),
+        ("WEBCAM", WEBCAM),
+        ("PIANO", PIANO),
+        ("COPY", COPY),
         ("GAMEPAD", GAMEPAD),
         ("MONITOR", MONITOR),
         ("SLIDERS", SLIDERS),
@@ -276,7 +285,7 @@ mod tests {
 
     #[test]
     fn every_phosphor_ui_icon_exists_and_rasterizes_non_empty() {
-        assert_eq!(ui::ALL.len(), 57);
+        assert_eq!(ui::ALL.len(), 60);
         for &(name, glyph_str) in ui::ALL {
             let mut chars = glyph_str.chars();
             let ch = chars.next().expect("non-empty icon string");
