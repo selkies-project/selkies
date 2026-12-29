@@ -310,7 +310,6 @@ where
         .map_err(|(status, message)| Some((status, message.to_string())))?;
     takes(state, &state.root).map_err(Some)?;
     let dir_fd = target.open(&state.root).await.map_err(Some)?;
-    #[cfg(target_os = "linux")]
     state.swept.beside(&target.dest, &dir_fd);
     let staging = staging_leaf_name();
     let _unsettled = Unsettled {

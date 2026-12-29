@@ -17,14 +17,15 @@
 //! ([`open_staging`](super::upload)), so an upload to another server of the same folder is left
 //! alone however slow it is. A chunked one has its file open for no longer than each slice takes,
 //! and is given up long before the file is old enough.
+//!
+//! On Windows the age alone decides: a lock would keep the next slice of an upload out while the one
+//! before it is let go of, and an upload that wrote nothing for that long is given up.
 
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nix::unistd::geteuid;
 use parking_lot::Mutex;
 use selkies_confine::{Handle, dir};
 
@@ -59,7 +60,7 @@ impl Swept {
         let dir = dir.clone();
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         if let Some(now) = since.ok().and_then(|s| i64::try_from(s.as_secs()).ok()) {
-            tokio::task::spawn_blocking(move || sweep(&dir, now, geteuid().as_raw()));
+            tokio::task::spawn_blocking(move || sweep(&dir, now, us()));
         }
     }
 }
@@ -77,15 +78,37 @@ fn is_staging(name: &str) -> bool {
     })
 }
 
+/// This server's user.
+#[cfg(target_os = "linux")]
+fn us() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+/// Nobody is told apart by a number on Windows.
+#[cfg(windows)]
+fn us() -> u32 {
+    0
+}
+
+/// Whether `file` is `uid`'s, and no server writes it.
+#[cfg(target_os = "linux")]
+fn is_nobodys(file: &std::fs::File, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|of| of.uid() == uid) && file.try_lock().is_ok()
+}
+
+#[cfg(windows)]
+fn is_nobodys(_: &std::fs::File, _: u32) -> bool {
+    true
+}
+
 /// Whether the file `name` in `dir` is one an upload of `uid`'s left, at `now` (seconds since the
 /// Unix epoch).
 fn is_left(dir: &Handle, name: &str, now: i64, uid: u32) -> bool {
     let Ok((file, status)) = dir::open_file(dir, name.as_ref()) else {
         return false;
     };
-    now - status.mtime.0 > LEFT_SECONDS
-        && file.metadata().is_ok_and(|of| of.uid() == uid)
-        && file.try_lock().is_ok()
+    now - status.mtime.0 > LEFT_SECONDS && is_nobodys(&file, uid)
 }
 
 /// Remove what uploads of `uid`'s left in `dir` (module docs).
@@ -110,6 +133,7 @@ mod tests {
 
     use super::super::FileRoot;
     use super::super::testing::{Recorder, Who, call, scratch, state};
+    #[cfg(target_os = "linux")]
     use super::super::upload::{open_staging, staging_leaf_name};
     use super::*;
 
@@ -146,7 +170,9 @@ mod tests {
         let root = scratch("selkies-left");
         put(&root, OLD, 25);
         put(&root, ".selkies-upload-00112233445566bb.part", 23);
+        #[cfg(target_os = "linux")]
         let used = put(&root, ".selkies-upload-00112233445566cc.part", 25);
+        #[cfg(target_os = "linux")]
         used.try_lock().unwrap();
         put(&root, "old.txt", 25);
         for name in [
@@ -156,27 +182,33 @@ mod tests {
         ] {
             put(&root, name, 25);
         }
+        #[cfg(target_os = "linux")]
         let link = ".selkies-upload-00112233445566dd.part";
+        #[cfg(target_os = "linux")]
         std::os::unix::fs::symlink(root.join("old.txt"), root.join(link)).unwrap();
         let folder = ".selkies-upload-00112233445566ee.part";
         std::fs::create_dir(root.join(folder)).unwrap();
         let mut kept = names(&root);
         let dir = held(&root);
-        let uid = geteuid().as_raw();
-        sweep(&dir, now(), uid + 1);
-        assert_eq!(names(&root), kept, "another user's");
+        let uid = us();
+        #[cfg(target_os = "linux")]
+        {
+            sweep(&dir, now(), uid + 1);
+            assert_eq!(names(&root), kept, "another user's");
+        }
         sweep(&dir, now(), uid);
         kept.retain(|name| name != OLD);
         assert_eq!(names(&root), kept);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_upload_under_way_is_not_left_however_old_it_looks() {
         let root = scratch("selkies-left-open");
         let dir = held(&root);
         let leaf = staging_leaf_name();
-        let (later, uid) = (i64::MAX / 2, geteuid().as_raw());
+        let (later, uid) = (i64::MAX / 2, us());
         for append in [false, true] {
             let writing = open_staging(&dir, &leaf, append).await.unwrap();
             sweep(&dir, later, uid);

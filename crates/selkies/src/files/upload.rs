@@ -459,7 +459,6 @@ pub async fn upload_into(
         Ok(fd) => fd,
         Err((status, message)) => return failed(state, &rel, &message, status),
     };
-    #[cfg(target_os = "linux")]
     state.swept.beside(&target.dest, &parent_fd);
     let Target {
         dest,

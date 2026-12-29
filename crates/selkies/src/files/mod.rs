@@ -41,7 +41,6 @@ pub mod dialogs;
 pub mod gauge;
 pub mod index;
 pub mod index_html;
-#[cfg(target_os = "linux")]
 mod left;
 pub mod manager;
 pub mod pacing;
@@ -277,7 +276,6 @@ pub struct FilesState {
     /// The adaptive allowance every upload shares.
     pub upload_pacer: Arc<TransferPacer>,
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
-    #[cfg(target_os = "linux")]
     pub(crate) swept: left::Swept,
     /// The uploads on their way to whom they are for.
     pub(crate) deliveries: delivery::Deliveries,
@@ -327,7 +325,6 @@ impl FilesState {
             download_pacer: Arc::new(TransferPacer::adaptive()),
             upload_pacer: Arc::new(TransferPacer::adaptive()),
             chunked: Mutex::new(HashMap::new()),
-            #[cfg(target_os = "linux")]
             swept: left::Swept::default(),
             deliveries: delivery::Deliveries::default(),
             archive_pool: Arc::new(tokio::sync::Semaphore::new(2)),
