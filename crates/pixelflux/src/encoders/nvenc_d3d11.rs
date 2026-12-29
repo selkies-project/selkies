@@ -257,7 +257,7 @@ mod tests {
     /// A picture of `width` x `height` with something to code in it.
     fn texture(gpu: &Gpu, width: u32, height: u32) -> ID3D11Texture2D {
         let pixels: Vec<u32> = (0..width * height)
-            .map(|i| 0xff00_0000 | (i % width / 16 * 9 + i / width / 16 * 5) % 256 * 0x0001_0101)
+            .map(|i| 0xff00_0000 | ((i % width / 16 * 9 + i / width / 16 * 5) % 256 * 0x0001_0101))
             .collect();
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,

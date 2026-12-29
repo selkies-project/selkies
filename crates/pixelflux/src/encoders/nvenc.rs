@@ -2158,7 +2158,8 @@ fn keep_primary_context(device: CUdevice) {
 /// 615.71.09 hold Annex A's, so a session asks for the Annex A level first and, refused, for
 /// the level `level_rate` weighs the rate to (`NVENC_AV1_WEIGHTED`). An HEVC picture is counted
 /// in whole 32-pixel coding tree blocks, NVENC's, as the driver counts it: 1280x720 at 144 fps
-/// is inside 4.1 by its own samples, and the driver refuses it as 4.1.
+/// is inside 4.1 by its own samples, and the driver refuses it as 4.1. An AV1 picture is counted in
+/// whole 64-pixel superblocks alike: 4112x2160 is inside 5.1 by its own samples only.
 fn nvenc_level(
     codec: Codec,
     width: u32,
@@ -2170,8 +2171,8 @@ fn nvenc_level(
     let fps = fps.max(HEADROOM_FPS);
     match codec {
         Codec::Av1 => av1_level(
-            width.max(HEADROOM_WIDTH),
-            height.max(HEADROOM_HEIGHT),
+            width.max(HEADROOM_WIDTH).next_multiple_of(64),
+            height.max(HEADROOM_HEIGHT).next_multiple_of(64),
             fps,
             bitrate_bps,
         ),
@@ -3303,8 +3304,17 @@ impl NvencSession {
     }
 
     /// The level a `width` x `height` stream at `fps` takes at the live config's peak bitrate
-    /// and HEVC tier, and the driver's AV1 share (`NVENC_AV1_WEIGHTED`).
+    /// and HEVC tier, and the driver's AV1 share (`NVENC_AV1_WEIGHTED`). An AV1 session keeps the
+    /// level of the largest picture it was opened for, which the driver goes on holding it to.
     fn level_for(&self, width: u32, height: u32, fps: u32) -> u32 {
+        let (width, height) = if self.codec == Codec::Av1 {
+            (
+                width.max(self.init_params.maxEncodeWidth),
+                height.max(self.init_params.maxEncodeHeight),
+            )
+        } else {
+            (width, height)
+        };
         let high_tier = unsafe { self.encode_config.encodeCodecConfig.hevcConfig.tier == 1 };
         nvenc_level(
             self.codec,
@@ -7458,6 +7468,74 @@ pub(crate) mod gpu_tests {
             )
             .unwrap_or_else(|e| panic!("encode {w}x{h} after the resize: {e}"));
         }
+    }
+
+    /// An AV1 picture past one tile, or past the size its level is held to, opens at each size, and
+    /// its session shrinks and grows back in place, the first picture after each resize whole and
+    /// new. Ignored by default.
+    #[test]
+    #[ignore]
+    fn gpu_an_av1_picture_past_4096x2160_is_coded_and_resized() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        let mut failed = Vec::new();
+        for (w, h) in [
+            (4096, 2160),
+            (4112, 1440),
+            (4112, 2160),
+            (4112, 2338),
+            (4096, 2304),
+            (5120, 1440),
+            (5120, 2160),
+            (5120, 2880),
+        ] {
+            let mut s = settings(w, h, 60.0);
+            s.codec = Codec::Av1;
+            s.omit_stripe_headers = true;
+            let mut enc = match host_session(&s) {
+                Ok(enc) => enc,
+                Err(e) if e.contains("engine") => return println!("{e}"),
+                Err(e) => {
+                    failed.push(format!("{w}x{h}: {e}"));
+                    continue;
+                }
+            };
+            let mut decoder = VideoDecoder::new(Codec::Av1).expect("a decoder");
+            let sizes = [
+                (w, h),
+                (4096.min(w), 1440),
+                (w, h),
+                (1280, 720),
+                (320, 240),
+                (w, h),
+            ];
+            for (i, (width, height)) in sizes.into_iter().enumerate() {
+                (s.width, s.height) = (width, height);
+                if i > 0
+                    && let Err(e) = enc.reconfigure_resolution(&s)
+                {
+                    failed.push(format!("{w}x{h}: to {width}x{height}: {e}"));
+                    break;
+                }
+                let (width, height) = (width as usize, height as usize);
+                let shade = 40 + 30 * i as u8;
+                let picture = [shade, shade, shade, 255].repeat(width * height);
+                let coded = enc
+                    .encode_cpu_argb(&picture, width * 4, i as u64, 25, i == 0)
+                    .expect("encode");
+                assert!(decoder.decode(&coded).expect("decode"), "a picture");
+                let shown = decoder.frame().expect("a picture");
+                assert_eq!((shown.width, shown.height), (width, height));
+                // Of the same gray everywhere, across the seam of the tiles too.
+                let y = 16 + (i32::from(shade) * 219 + 127) / 255;
+                let row = &shown.y[shown.y_stride * (height / 2)..][..width];
+                assert!(
+                    row.iter().all(|&seen| (i32::from(seen) - y).abs() <= 3),
+                    "{w}x{h}: {width}x{height} is not {y}: {:?}",
+                    &row[..8]
+                );
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A session told to keep one reference frame (`video_reference_frames`) declares a decoded
