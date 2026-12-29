@@ -303,9 +303,14 @@ impl WsService {
         let kept = link.lock().seed_floor(rtt_ms, now());
         debug!(target: "ws", "Path of {} answered its opening ping in {rtt_ms:.1} ms: the round trip floor of '{display_id}'.", client.remote);
         if let Some(kbps) = kept {
-            info!(target: "ws", "Congestion control[{display_id}]: starting at {kbps:.0} kbps, from the rate its page last held");
-            self.retarget_capture(&display_id);
+            self.start_at_kept(&display_id, kbps);
         }
+    }
+
+    /// Hold the encoder of `display_id` to `kbps`, which its link took of the rate its page kept.
+    pub(crate) fn start_at_kept(&self, display_id: &str, kbps: f64) {
+        info!(target: "ws", "Congestion control[{display_id}]: starting at {kbps:.0} kbps, from the rate its page last held");
+        self.retarget_capture(display_id);
     }
 
     /// The display's capture, running or starting: pixelflux takes rate, tunable and key-frame

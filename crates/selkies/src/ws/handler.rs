@@ -963,15 +963,18 @@ impl Connection {
             });
             let earlier =
                 stamp.is_some_and(|(_, received)| self.client.names_an_earlier_frame(received));
-            let land = {
+            let (land, kept) = {
                 let mut state = link.lock();
                 if earlier {
                     state.note_earlier_ack(frame_id);
                 } else {
                     state.note_ack_held_back(frame_id, held_ms, back_ms, now());
                 }
-                state.sounding.land_due
+                (state.sounding.land_due, state.take_kept())
             };
+            if let Some(kbps) = kept {
+                self.service.start_at_kept(&display_id, kbps);
+            }
             if land {
                 self.service.land_sounding(&display_id, &link).await;
             }
@@ -1360,7 +1363,8 @@ impl Connection {
             // A steered display starts at the rate its path last carried for this page, else
             // climbs to its ceiling from `START_KBPS`. The rate is the path's of another day, so
             // it is taken only with the floor that shows the first tick its queue: here, or as the
-            // pong comes, unless the steer has begun by then (`WsService::seed_floor`).
+            // pong comes, unless the steer has begun by then (`WsService::seed_floor`); and behind
+            // a frame already sent only as far as the acks show that the path carries it.
             if settings().congestion_control().on {
                 let (lo, hi) = settings().video_bitrate();
                 let ceiling = entry.rate_ceiling(true, hi.as_f64());

@@ -106,6 +106,13 @@ pub const LINK_SILENT_BOUNDS: f64 = 2.0;
 pub const LINK_INSTANT_S: f64 = 0.001;
 /// Bytes a frame carries for its crossing time to tell what the path carries.
 pub const LINK_MEASURE_BYTES: u64 = 4096;
+/// How finely one frame's round trip tells its crossing: a page's clock and its ack's hold are
+/// off by as much.
+const LINK_CROSSING_MS: f64 = 2.0;
+/// The most a frame gives of a higher rate the page kept, as a multiple of the rate in force. A
+/// hop that lets a burst through hides what it carries for a while, and the steer, which climbs
+/// from there, would run into its queue the faster for a larger step.
+const LINK_KEPT_STEP: f64 = 2.0;
 /// The longest train of padding a socket is written: eight segments, within the window TCP opens
 /// again with after an idle moment, past which the rest leaves a round trip later.
 pub const TRAIN_MOST: usize = 8 * 1448;
@@ -269,8 +276,13 @@ pub struct DisplayLink {
     pub(super) peak_settled: bool,
     /// The rate congestion control holds the display at, under its target.
     pub link_kbps: Option<f64>,
-    /// The rate the page kept, waiting for its opening ping's pong (`seed_floor`).
+    /// The rate the page kept, waiting for its opening ping's pong (`seed_floor`), and behind it
+    /// for frames that show the path still carries it (`weigh_kept`).
     pub kept_kbps: Option<f64>,
+    /// The least round trip those frames are weighed over, once the pong gave it.
+    kept_floor_ms: Option<f64>,
+    /// The rate they showed goes to the encoder (`take_kept`).
+    kept_due: bool,
     pub link_hold: RateHold,
     /// The padding written to the owner (counted in `sent_bytes` too), and its count at the
     /// last steer tick.
@@ -410,6 +422,11 @@ impl DisplayLink {
             }
             return true;
         }
+        // The frame's own bytes: those sent through it past the frame before.
+        let before = match index.checked_sub(1) {
+            Some(before) => self.sent_timestamps[before].2,
+            None => (self.link_acks.back()).map_or(self.link_acks_from, |ack| ack.2),
+        };
         self.sent_timestamps.remove(index);
         self.acked_sent_at = Some(send_time);
         self.acked_at = now;
@@ -435,6 +452,7 @@ impl DisplayLink {
             });
         }
         if (0.0..=RTT_SAMPLE_SANE_MAX_MS).contains(&rtt_sample_ms) {
+            self.weigh_kept(sent_bytes.saturating_sub(before), rtt_sample_ms);
             self.note_round_trip(rtt_sample_ms, sent_bytes, now);
         }
         false
@@ -538,13 +556,61 @@ impl DisplayLink {
     /// round trip among the first acked frames has the queue the stream opened with in it, and a
     /// floor learned from those alone reads that queue as the path's own. The rate the page kept
     /// waited for it: the link goes there now, and gives it, unless the steer has begun on a rate
-    /// of its own. A frame that went out meanwhile was written behind the ping and is not in its
-    /// round trip.
+    /// of its own. Where a frame went out meanwhile, written behind the ping and not in its round
+    /// trip, a rate above the one in force waits for that frame's ack (`weigh_kept`), as far as
+    /// `LINK_KEPT_STEP` goes: the path may have narrowed since, and the frame is about to say.
     pub fn seed_floor(&mut self, rtt_ms: f64, now: f64) -> Option<f64> {
         self.rtt_floor_ms = Some(self.rtt_floors.observe(rtt_ms, now));
         let kept = self.kept_kbps.take().filter(|_| self.link_steer.is_none());
+        if let (true, Some(kept), Some(current)) = (self.has_sent_any_frame, kept, self.link_kbps)
+            && kept > current
+        {
+            self.kept_kbps = Some(kept.min(current * LINK_KEPT_STEP));
+            self.kept_floor_ms = Some(rtt_ms);
+            return None;
+        }
         self.link_kbps = kept.or(self.link_kbps);
         kept
+    }
+
+    /// Go to the rate the page kept as far as a frame of `bytes` that took `rtt_ms` shows that the
+    /// path carries it, by the time it took to cross over the opening ping's round trip. The first
+    /// to show more than the rate in force decides, and the steer climbs from there; one that has
+    /// met a queue, or climbed as far by itself, needs no telling. A frame well under that round
+    /// trip says the ping was held up, by a page still loading: it is the least from there on, and
+    /// tells nothing itself.
+    fn weigh_kept(&mut self, bytes: u64, rtt_ms: f64) {
+        let (Some(kept), Some(floor_ms), Some(current)) =
+            (self.kept_kbps, self.kept_floor_ms, self.link_kbps)
+        else {
+            return;
+        };
+        if current >= kept || (self.link_steer.as_ref()).is_some_and(|steer| steer.met_queue) {
+            self.kept_kbps = None;
+            return;
+        }
+        if rtt_ms < floor_ms - LINK_CROSSING_MS {
+            self.kept_floor_ms = Some(rtt_ms);
+            return;
+        }
+        if bytes < LINK_MEASURE_BYTES {
+            return;
+        }
+        // Bits a millisecond are kbit/s. The steer's headroom, or the start itself is a queue.
+        let carried = bytes as f64 * 8.0 / (rtt_ms - floor_ms).max(LINK_CROSSING_MS)
+            * CongestionSteer::HEADROOM;
+        if carried > current {
+            self.link_kbps = Some(carried.min(kept));
+            self.kept_kbps = None;
+            self.kept_due = true;
+        }
+    }
+
+    /// The rate a frame showed of the one the page kept, once.
+    pub fn take_kept(&mut self) -> Option<f64> {
+        std::mem::take(&mut self.kept_due)
+            .then_some(self.link_kbps)
+            .flatten()
     }
 
     /// The acked frames' round trips less their own crossing times (`queued_round_trips`). The
@@ -606,6 +672,7 @@ impl DisplayLink {
         self.rtt_floors = FloorHistory::default();
         self.rtt_floor_ms = None;
         self.kept_kbps = None;
+        self.kept_due = false;
         self.link_acks.clear();
         self.link_acks_from = self.sent_bytes;
         self.link_steer = None;
@@ -1904,6 +1971,62 @@ mod tests {
                 .push_back((*fid, NOW - ms / 1000.0, 1000));
         }
         link
+    }
+
+    /// A frame that went out before the pong says how far the path still carries the rate the page
+    /// kept: a wide path takes twice the rate in force, a narrowed one no more than it carries, and
+    /// a frame of a few hundred bytes leaves it to the next. A lower rate is taken with the pong. A
+    /// ping held up while the page loaded is no floor, so the frame that shows it is not read as
+    /// crossing at once; and once the steer met a queue the kept rate is forgotten.
+    #[test]
+    fn a_kept_rate_behind_a_frame_is_taken_as_far_as_its_crossing_shows() {
+        let opened = |kept: f64, ping_ms: f64| {
+            let mut link = DisplayLink::new();
+            link.link_kbps = Some(4000.0);
+            link.kept_kbps = Some(kept);
+            link.note_send(1, 20_000, 10.0);
+            (link.seed_floor(ping_ms, 10.1), link)
+        };
+        let ack = |link: &mut DisplayLink, id: u16, sent: f64, rtt_ms: f64| {
+            link.note_ack(id, 0.0, sent + rtt_ms / 1000.0);
+            link.take_kept().map(f64::round)
+        };
+        let (taken, link) = opened(2000.0, 200.0);
+        assert_eq!((taken, link.link_kbps), (Some(2000.0), Some(2000.0)));
+
+        // 20 kB in 2 ms, in 20 ms (8 Mbit/s), and in 160 ms (1 Mbit/s).
+        for (kept, crossing_ms, shown) in [
+            (6_000.0, 2.0, Some(6_000.0)),
+            (50_000.0, 2.0, Some(8_000.0)),
+            (50_000.0, 20.0, Some(6_800.0)),
+            (50_000.0, 160.0, None),
+        ] {
+            let (taken, mut link) = opened(kept, 200.0);
+            assert_eq!((taken, link.link_kbps), (None, Some(4000.0)));
+            assert_eq!(ack(&mut link, 1, 10.0, 200.0 + crossing_ms), shown);
+            // Where that frame showed no more than the start, a later one may.
+            link.note_send(2, 20_000, 11.0);
+            let later = shown.is_none().then_some(8_000.0);
+            assert_eq!(ack(&mut link, 2, 11.0, 202.0), later, "{shown:?}");
+        }
+
+        let (_, mut link) = opened(50_000.0, 500.0);
+        assert_eq!(ack(&mut link, 1, 10.0, 360.0), None, "the ping was held up");
+        link.note_send(2, 20_000, 11.0);
+        assert_eq!(ack(&mut link, 2, 11.0, 520.0), None);
+
+        let (_, mut link) = opened(50_000.0, 200.0);
+        link.note_send(2, 500, 11.0);
+        assert_eq!(ack(&mut link, 2, 11.0, 200.0), None, "too small to tell");
+        link.link_kbps = Some(9_000.0);
+        link.note_send(4, 20_000, 11.5);
+        assert_eq!(ack(&mut link, 4, 11.5, 202.0), None, "the steer was faster");
+
+        let (_, mut link) = opened(50_000.0, 200.0);
+        link.link_steer.insert(CongestionSteer::default()).met_queue = true;
+        link.note_send(3, 20_000, 12.0);
+        assert_eq!(ack(&mut link, 3, 12.0, 202.0), None, "a queue was met");
+        assert_eq!(link.kept_kbps, None);
     }
 
     /// What a capped display's frames asked for of late is read off its largest delta frame
