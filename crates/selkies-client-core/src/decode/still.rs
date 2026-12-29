@@ -23,6 +23,14 @@ use crate::types::{ClientCoreError, Result, StillTileUpdate};
 /// Maximum memory budget allocated by `png::Decoder` for a single still tile (64 MiB).
 const MAX_PNG_DECODE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Side of the blocks PixelFlux counts damage and still tiles in, in pixels.
+const BLOCK: usize = 16;
+
+/// Frame stamps count up and wrap.
+fn later(stamp: u32, other: u32) -> bool {
+    stamp.wrapping_sub(other).cast_signed() > 0
+}
+
 /// A tile's pixels, and where in the frame they go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawnTile {
@@ -116,6 +124,10 @@ pub struct StillOverlayCompositor {
     mask: Vec<u8>,
     active_pixels: usize,
     last_stamp: u32,
+    /// A reset starts a new sequence even at the same or a lower stamp after a server restart.
+    reset_at: Option<u32>,
+    /// Last change to each block, including clears that arrived before its first tile.
+    updated_at: Vec<Option<u32>>,
 }
 
 impl StillOverlayCompositor {
@@ -162,6 +174,7 @@ impl StillOverlayCompositor {
             self.height = 0;
             self.pixels.clear();
             self.mask.clear();
+            self.updated_at.clear();
             self.active_pixels = 0;
             return Ok(());
         }
@@ -173,6 +186,9 @@ impl StillOverlayCompositor {
         self.pixels.resize(rgba_len, 0);
         self.mask.clear();
         self.mask.resize(pixel_count, 0);
+        let blocks = (width as usize).div_ceil(BLOCK) * (height as usize).div_ceil(BLOCK);
+        self.updated_at.clear();
+        self.updated_at.resize(blocks, None);
         self.active_pixels = 0;
         Ok(())
     }
@@ -194,6 +210,7 @@ impl StillOverlayCompositor {
                 let width = u32::from(*frame_width);
                 let height = u32::from(*frame_height);
                 self.reset_canvas(width, height)?;
+                self.reset_at = Some(*stamp);
                 self.last_stamp = *stamp;
                 Ok(())
             }
@@ -205,6 +222,9 @@ impl StillOverlayCompositor {
             } => {
                 let width = u32::from(*frame_width);
                 let height = u32::from(*frame_height);
+                if self.reset_at.is_some_and(|at| later(at, *stamp)) {
+                    return Ok(());
+                }
                 if width > 0 && height > 0 {
                     validate_dimensions(width, height)?;
                     if self.width != width || self.height != height {
@@ -212,7 +232,7 @@ impl StillOverlayCompositor {
                     }
                 }
                 for rect in rects {
-                    self.clear_rect(*rect);
+                    self.update_rect(*stamp, rect.map(u32::from), None);
                 }
                 self.last_stamp = *stamp;
                 Ok(())
@@ -236,67 +256,59 @@ impl StillOverlayCompositor {
 
     /// Lays a tile over the picture.
     fn draw(&mut self, tile: &DrawnTile) -> Result<()> {
+        if self.reset_at.is_some_and(|at| later(at, tile.stamp)) {
+            return Ok(());
+        }
         if (self.width, self.height) != tile.frame {
             self.reset_canvas(tile.frame.0, tile.frame.1)?;
         }
         let ((x, y), (width, height)) = (tile.at, tile.size);
-        self.blit_tile(x, y, width, height, &tile.pixels);
+        self.update_rect(tile.stamp, [x, y, width, height], Some(&tile.pixels));
         self.last_stamp = tile.stamp;
         Ok(())
     }
 
-    fn clear_rect(&mut self, rect: [u16; 4]) {
-        if self.width == 0 || self.height == 0 || self.active_pixels == 0 {
-            return;
-        }
-        let rx = u32::from(rect[0]);
-        let ry = u32::from(rect[1]);
-        let rw = u32::from(rect[2]);
-        let rh = u32::from(rect[3]);
-        if rw == 0 || rh == 0 || rx >= self.width || ry >= self.height {
+    /// Paints or clears only the blocks that have not changed since this frame.
+    ///
+    /// PixelFlux sends damage in whole blocks clipped at the frame edges. A clear can
+    /// arrive between parts of a tile, before any pixels are active. Remember it even
+    /// then so the rest of the tile can still be shown over the video.
+    fn update_rect(&mut self, stamp: u32, rect: [u32; 4], pixels: Option<&[u8]>) {
+        let [x, y, w, h] = rect.map(|v| v as usize);
+        let stride = self.width as usize;
+        let x_end = (x + w).min(stride);
+        let y_end = (y + h).min(self.height as usize);
+        if x >= x_end || y >= y_end {
             return;
         }
 
-        let x_end = rx.saturating_add(rw).min(self.width);
-        let y_end = ry.saturating_add(rh).min(self.height);
-        let canvas_w = usize::try_from(self.width).unwrap_or(0);
-        let x0 = usize::try_from(rx).unwrap_or(0);
-        let x1 = usize::try_from(x_end).unwrap_or(0);
-        let y0 = usize::try_from(ry).unwrap_or(0);
-        let y1 = usize::try_from(y_end).unwrap_or(0);
-
-        for y in y0..y1 {
-            let row_px = y * canvas_w;
-            for x in x0..x1 {
-                let idx = row_px + x;
-                if self.mask[idx] != 0 {
-                    self.mask[idx] = 0;
-                    self.active_pixels = self.active_pixels.saturating_sub(1);
-                    let byte_off = idx * 4;
-                    self.pixels[byte_off..byte_off + 4].fill(0);
+        let cols = stride.div_ceil(BLOCK);
+        for by in y / BLOCK..y_end.div_ceil(BLOCK) {
+            for bx in x / BLOCK..x_end.div_ceil(BLOCK) {
+                let at = &mut self.updated_at[by * cols + bx];
+                if at.is_some_and(|prev| later(prev, stamp)) {
+                    continue;
                 }
-            }
-        }
-    }
-
-    fn blit_tile(&mut self, rx: u32, ry: u32, tile_w: u32, tile_h: u32, tile_rgba: &[u8]) {
-        let canvas_w = usize::try_from(self.width).unwrap_or(0);
-        let x0 = usize::try_from(rx).unwrap_or(0);
-        let y0 = usize::try_from(ry).unwrap_or(0);
-        let tw = usize::try_from(tile_w).unwrap_or(0);
-        let th = usize::try_from(tile_h).unwrap_or(0);
-
-        for row in 0..th {
-            let src_row_start = row * tw * 4;
-            let src_row = &tile_rgba[src_row_start..src_row_start + tw * 4];
-            let dst_px_start = (y0 + row) * canvas_w + x0;
-            let dst_byte_start = dst_px_start * 4;
-            self.pixels[dst_byte_start..dst_byte_start + tw * 4].copy_from_slice(src_row);
-            for col in 0..tw {
-                let mask_idx = dst_px_start + col;
-                if self.mask[mask_idx] == 0 {
-                    self.mask[mask_idx] = 1;
-                    self.active_pixels += 1;
+                *at = Some(stamp);
+                if pixels.is_none() && self.active_pixels == 0 {
+                    continue;
+                }
+                let left = x.max(bx * BLOCK);
+                let len = x_end.min((bx + 1) * BLOCK) - left;
+                for row in y.max(by * BLOCK)..y_end.min((by + 1) * BLOCK) {
+                    let start = row * stride + left;
+                    let mask = &mut self.mask[start..start + len];
+                    let dst = &mut self.pixels[start * 4..(start + len) * 4];
+                    self.active_pixels -= mask.iter().filter(|&&m| m != 0).count();
+                    if let Some(src) = pixels {
+                        let offset = ((row - y) * w + left - x) * 4;
+                        dst.copy_from_slice(&src[offset..offset + len * 4]);
+                        mask.fill(1);
+                        self.active_pixels += len;
+                    } else {
+                        dst.fill(0);
+                        mask.fill(0);
+                    }
                 }
             }
         }
@@ -554,6 +566,104 @@ mod tests {
         for px in frame3.as_chunks::<4>().0 {
             assert_eq!(px, &base_px);
         }
+    }
+
+    #[test]
+    fn a_late_tile_leaves_the_cleared_block_to_the_video() {
+        let mut comp = StillOverlayCompositor::new();
+        let pixels: Vec<_> = (0..16)
+            .flat_map(|y| (0..48).map(move |x| [x, y, 0, 255]))
+            .collect();
+        let tile = |stamp| StillTileUpdate::Tile {
+            stamp,
+            frame_width: 48,
+            frame_height: 16,
+            rect: [0, 0, 48, 16],
+            more: false,
+            png: encode_test_png_rgba(48, 16, pixels.as_flattened()),
+        };
+        comp.apply(&StillTileUpdate::Clear {
+            stamp: 4,
+            frame_width: 48,
+            frame_height: 16,
+            rects: vec![[16, 0, 16, 16]],
+        })
+        .expect("clear before the tile is complete");
+        comp.apply(&tile(2)).expect("the rest of the tile");
+
+        let video = [10, 20, 30, 255];
+        let mut frame = [video; 48 * 16];
+        comp.composite_onto(frame.as_flattened_mut(), 48, 16)
+            .expect("composite");
+        for (i, pixel) in frame.iter().enumerate() {
+            let changed = (16..32).contains(&(i % 48));
+            assert_eq!(*pixel, if changed { video } else { pixels[i] }, "pixel {i}");
+        }
+        assert_eq!(comp.active_pixel_count(), 32 * 16);
+
+        comp.apply(&tile(4)).expect("a tile from the changed frame");
+        assert_eq!(comp.active_pixel_count(), 48 * 16);
+    }
+
+    #[test]
+    fn a_tile_from_before_a_reset_cannot_bring_the_old_size_back() {
+        let mut comp = StillOverlayCompositor::new();
+        comp.apply(&StillTileUpdate::Reset {
+            stamp: 0,
+            frame_width: 32,
+            frame_height: 16,
+        })
+        .expect("reset as the stamp wraps");
+        comp.apply(&StillTileUpdate::Tile {
+            stamp: u32::MAX,
+            frame_width: 16,
+            frame_height: 16,
+            rect: [0, 0, 16, 16],
+            more: false,
+            png: encode_test_png_rgba(16, 16, &[255; 16 * 16 * 4]),
+        })
+        .expect("late tile");
+        assert_eq!(comp.dimensions(), (32, 16));
+        assert!(!comp.has_active_overlay());
+    }
+
+    #[test]
+    fn a_restarted_server_can_reset_at_an_earlier_stamp() {
+        check_restarted_server(1000);
+    }
+
+    #[test]
+    fn a_restarted_server_can_repeat_the_first_stamp() {
+        check_restarted_server(1);
+    }
+
+    /// The compositor survives a reconnect, but a new server starts counting frames again.
+    fn check_restarted_server(first: u32) {
+        let reset = |stamp| StillTileUpdate::Reset {
+            stamp,
+            frame_width: 16,
+            frame_height: 16,
+        };
+        let tile = |stamp, color: [u8; 4]| StillTileUpdate::Tile {
+            stamp,
+            frame_width: 16,
+            frame_height: 16,
+            rect: [0, 0, 16, 16],
+            more: false,
+            png: encode_test_png_rgba(16, 16, &color.repeat(16 * 16)),
+        };
+        let mut comp = StillOverlayCompositor::new();
+        comp.apply(&reset(first)).expect("first server");
+        comp.apply(&tile(1001, [255, 0, 0, 255])).expect("old tile");
+        assert!(comp.has_active_overlay());
+
+        comp.apply(&reset(1)).expect("new server");
+        assert!(!comp.has_active_overlay());
+        let green = [0, 255, 0, 255];
+        comp.apply(&tile(2, green)).expect("new tile");
+        let mut frame = [0; 16 * 16 * 4];
+        comp.composite_onto(&mut frame, 16, 16).expect("composite");
+        assert!(frame.as_chunks::<4>().0.iter().all(|px| *px == green));
     }
 
     #[test]
