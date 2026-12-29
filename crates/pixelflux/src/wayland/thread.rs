@@ -3003,11 +3003,11 @@ fn host_layout_resolution(want: (i32, i32), current: Option<(i32, i32)>) -> Opti
 /// the fresh frame then waits behind.
 const HOST_QUIET_PERIODS: f64 = 1.5;
 
-/// How long a quiet host's retained frame goes on being encoded after its last change, or after
-/// the bitrate moved. A still screen's cleanup counts still frames, and a host sends none once its
-/// screen holds still, so without these the page keeps the picture the motion left. A cleanup lasts
-/// the frames of `REFINE_S` at most, which a quiet host is given one each `HOST_QUIET_PERIODS`, and
-/// starts once the screen held still for a moment.
+/// How long a quiet host's retained frame goes on being encoded after its last change, after a key
+/// frame, or after the bitrate moved. A still screen's cleanup counts still frames, and a host sends
+/// none once its screen holds still, so without these the page keeps the picture the motion left, or
+/// the one a stream opened with. A cleanup lasts the frames of `REFINE_S` at most, which a quiet host
+/// is given one each `HOST_QUIET_PERIODS`, and starts once the screen held still for a moment.
 const HOST_REFINE_S: f64 = pipeline::REFINE_S * HOST_QUIET_PERIODS + 2.0;
 
 /// Refused mode requests in a row for one display before the log says plainly what to do: a
@@ -5387,7 +5387,7 @@ fn render_node_tick(
                 );
             }
         }
-        if (have_new || merged || cursor_moved)
+        if (have_new || merged || cursor_moved || want_idr_for_host)
             && let Some(cap) = node.capture.as_mut()
         {
             cap.host_refine_until = Some(now + Duration::from_secs_f64(HOST_REFINE_S));
