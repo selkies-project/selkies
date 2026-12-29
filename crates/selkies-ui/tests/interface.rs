@@ -667,6 +667,17 @@ fn the_codec_of_the_sound_is_picked_over_websockets_alone_and_its_buffer_over_we
         ui.state.transport_in_use = carried(by);
         assert_eq!(rows(&mut ui), there, "{by}");
     }
+    let mut fallen = carried("websockets");
+    if let Some(now) = &mut fallen {
+        now.mode = "webtransport".to_owned();
+        now.fell_back = true;
+    }
+    ui.state.transport_in_use = fallen;
+    assert_eq!(
+        rows(&mut ui),
+        [false, true, true],
+        "a server in the WebTransport mode sends Opus over the WebSocket too"
+    );
     // A page is told of its transport by the setting.
     ui.state.transport_in_use = None;
     let _ = ui.state.set("transport", json!("webtransport"));

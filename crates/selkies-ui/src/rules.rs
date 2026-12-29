@@ -433,10 +433,11 @@ impl UiState {
             }
     }
 
-    /// Whether WebTransport carries the session.
-    fn over_webtransport(&self) -> bool {
+    /// Whether the server is in the WebTransport mode, in which it sends Opus to those that fell back
+    /// to the WebSocket too.
+    fn in_webtransport_mode(&self) -> bool {
         match &self.transport_in_use {
-            Some(now) => now.carries == "webtransport",
+            Some(now) => now.mode == "webtransport",
             None => self.word("transport") == "webtransport",
         }
     }
@@ -451,9 +452,9 @@ impl UiState {
         carried && !self.is_secondary_display
     }
 
-    /// Whether the codec of the sound is picked here too, which over WebTransport is Opus.
+    /// Whether the codec of the sound is picked here too, which in the WebTransport mode is Opus.
     fn picks_sound(&self) -> bool {
-        self.picks_buffer() && !self.over_webtransport()
+        self.picks_buffer() && !self.in_webtransport_mode()
     }
 
     /// Whether the sound comes as it is, which takes the same bitrate always.
