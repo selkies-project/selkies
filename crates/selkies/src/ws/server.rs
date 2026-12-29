@@ -5807,6 +5807,8 @@ impl WsService {
 
     /// X11: the server is the authority: a driver can refuse the size and leave the root as it
     /// was, and a region outside the root grabs garbage. Displays that cannot fit are dropped.
+    /// When `--agent-screen` is active, layouts are clamped against the live user-output extent
+    /// (`clamp_w`x`clamp_h`) rather than the agent-extended root framebuffer (`rw`x`rh`).
     async fn clamp_to_realized_root(
         &self,
         layouts: &mut Layouts,
@@ -5840,14 +5842,14 @@ impl WsService {
         let fit = reconcile_realized_layout(layouts, clamp_w, clamp_h);
         if fit.reanchored {
             let was = offsets.get(PRIMARY_DISPLAY).copied().unwrap_or_default();
-            error!(target: "ws", "Primary at +{}+{} does not fit the realized {rw}x{rh} root; re-anchored at the origin.", was.x, was.y);
+            error!(target: "ws", "Primary at +{}+{} does not fit the realized {clamp_w}x{clamp_h} bound (root {rw}x{rh}); re-anchored at the origin.", was.x, was.y);
             if keep.remove(PRIMARY_DISPLAY) {
                 self.stop_capture_for_display(PRIMARY_DISPLAY).await;
             }
         }
         for did in &fit.dropped {
             let was = offsets.get(did).copied().unwrap_or_default();
-            error!(target: "ws", "Display '{did}' at +{}+{} does not fit the realized {rw}x{rh} root; dropping it. The X server must allow a framebuffer covering all displays (e.g. a larger Xvfb -screen) for extended layouts.", was.x, was.y);
+            error!(target: "ws", "Display '{did}' at +{}+{} does not fit the realized {clamp_w}x{clamp_h} bound (root {rw}x{rh}); dropping it. The X server must allow a framebuffer covering all displays (e.g. a larger Xvfb -screen) for extended layouts.", was.x, was.y);
             keep.remove(did);
             self.drop_display(
                 did,
