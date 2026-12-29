@@ -2313,7 +2313,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 }
             }
             wl_keyboard::Event::Enter { surface, .. } => {
-                state.keyboard_surface = state.surface_id(&surface);
+                let id = state.surface_id(&surface);
+                if let Some(id) = id {
+                    state.events.push(Event::KeyboardEnter { surface: id });
+                }
+                state.keyboard_surface = id;
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 if let Some(id) = state.surface_id(&surface) {

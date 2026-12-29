@@ -184,6 +184,8 @@ const NOTE_LINE: i32 = 18;
 const KEYBINDS_POLL: Duration = Duration::from_secs(1);
 /// Half-period of the focused text field's caret blink.
 const CARET_BLINK: Duration = Duration::from_millis(530);
+/// How long after the last key or click the caret stops blinking, staying visible.
+const CARET_BLINK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Horizontal padding between a text field's border and its text.
 const FIELD_TEXT_PAD: i32 = 8;
 /// Side of the mark beside a warning.
@@ -841,6 +843,12 @@ pub struct SettingsState {
     pub caret_visible: bool,
     /// When the focused field's caret next toggles visibility.
     caret_blink_at: Option<Instant>,
+    /// When the focused field's caret stops blinking and stays visible.
+    caret_blink_until: Option<Instant>,
+    /// Horizontal scroll offset (logical pixels) of the focused text field.
+    field_scroll: i32,
+    /// Last known logical width of the focused text field's text area.
+    field_text_w: i32,
     /// Scroll offset of the page or the application list.
     pub scroll: f64,
     /// The slider being dragged, with its value so far.
@@ -904,6 +912,9 @@ impl Default for SettingsState {
             caret: 0,
             caret_visible: true,
             caret_blink_at: None,
+            caret_blink_until: None,
+            field_scroll: 0,
+            field_text_w: 0,
             scroll: 0.0,
             drag: None,
             picker: None,
@@ -992,6 +1003,9 @@ impl SettingsState {
         self.caret = 0;
         self.caret_visible = true;
         self.caret_blink_at = None;
+        self.caret_blink_until = None;
+        self.field_scroll = 0;
+        self.field_text_w = 0;
     }
 
     /// Clears any focused field and returns `(field, text)`.
@@ -1006,6 +1020,46 @@ impl SettingsState {
     fn reset_caret_blink(&mut self, now: Instant) {
         self.caret_visible = true;
         self.caret_blink_at = Some(now + CARET_BLINK);
+        self.caret_blink_until = Some(now + CARET_BLINK_TIMEOUT);
+    }
+
+    /// Stops any scheduled caret blink toggles.
+    fn stop_caret_blink(&mut self) {
+        self.caret_blink_at = None;
+        self.caret_blink_until = None;
+    }
+
+    /// Computes the horizontal scroll offset (logical pixels) that keeps
+    /// `caret_x` inside `[0, view_w - 2]` while avoiding trailing dead space.
+    fn scroll_for_caret(prev_scroll: i32, caret_x: i32, total_w: i32, view_w: i32) -> i32 {
+        let max_caret = (view_w - 2).max(0);
+        if total_w <= max_caret {
+            return 0;
+        }
+        let mut scroll = prev_scroll.clamp(0, (total_w - max_caret).max(0));
+        if caret_x < scroll {
+            scroll = caret_x;
+        } else if caret_x > scroll + max_caret {
+            scroll = caret_x - max_caret;
+        }
+        scroll
+    }
+
+    /// Updates [`Self::field_scroll`] for `text` inside `view_w` and returns
+    /// `(field_scroll, caret_x)`.
+    fn scroll_field_for_text(
+        &mut self,
+        fonts: &mut crate::render::Fonts,
+        text: &str,
+        view_w: i32,
+    ) -> (i32, i32) {
+        let scale = self.geometry.scale.max(1);
+        let pos = clamp_caret(text, self.caret);
+        let caret_x = ui::text_width(fonts, &text[..pos], ui::FONT_SIZE, false, scale);
+        let total_w = ui::text_width(fonts, text, ui::FONT_SIZE, false, scale);
+        self.field_text_w = view_w;
+        self.field_scroll = Self::scroll_for_caret(self.field_scroll, caret_x, total_w, view_w);
+        (self.field_scroll, caret_x)
     }
 
     /// Reads the published shortcuts again, marking the window for drawing
@@ -2990,26 +3044,44 @@ fn draw_field(d: &mut Desktop, canvas: &mut Canvas<'_>, control: &Control, hover
         control.label.clone()
     };
     let color = if empty { ui::text_dim() } else { ui::text() };
-    ui::label(
-        canvas,
-        &mut d.fonts,
-        &shown,
-        text_rect,
-        ui::FONT_SIZE,
-        false,
-        Align::Left,
-        color,
-    );
-    if control.active && d.settings.caret_visible {
+    if control.active {
+        let (scroll_x, caret_x) = d
+            .settings
+            .scroll_field_for_text(&mut d.fonts, &control.label, text_rect.w);
         let scale = d.settings.geometry.scale.max(1);
-        let pos = clamp_caret(&control.label, d.settings.caret);
-        let prefix = &control.label[..pos];
-        let max_offset = (text_rect.w - 2).max(0);
-        let caret_x =
-            text_rect.x + ui::text_width(&mut d.fonts, prefix, ui::FONT_SIZE, false, scale).min(max_offset);
-        canvas.fill_rect(
-            Rect::new(caret_x + 1, text_rect.y + 7, 1, text_rect.h - 14),
-            ui::text(),
+        if !shown.is_empty() {
+            let shaped = d.fonts.shape(&shown, ui::FONT_SIZE * scale as f32, false);
+            let text_w = (shaped.width / scale as f32).ceil() as i32;
+            canvas.clipped(text_rect, |canvas| {
+                canvas.draw_text(
+                    &mut d.fonts,
+                    &shaped,
+                    text_rect.x - scroll_x,
+                    text_rect.y + text_rect.h / 2,
+                    text_w.max(text_rect.w + scroll_x),
+                    Align::Left,
+                    color,
+                );
+            });
+        }
+        if d.settings.caret_visible {
+            let max_offset = (text_rect.w - 2).max(0);
+            let draw_x = text_rect.x + (caret_x - scroll_x).clamp(0, max_offset);
+            canvas.fill_rect(
+                Rect::new(draw_x + 1, text_rect.y + 7, 1, text_rect.h - 14),
+                ui::text(),
+            );
+        }
+    } else {
+        ui::label(
+            canvas,
+            &mut d.fonts,
+            &shown,
+            text_rect,
+            ui::FONT_SIZE,
+            false,
+            Align::Left,
+            color,
         );
     }
 }
@@ -4010,6 +4082,10 @@ pub fn pointer_button(d: &mut Desktop, x: f64, y: f64, button: Button, pressed: 
 /// * `y` - Pointer Y.
 /// * `button` - The button.
 fn click(d: &mut Desktop, x: f64, y: f64, button: Button) {
+    click_at(d, x, y, button, Instant::now());
+}
+
+fn click_at(d: &mut Desktop, x: f64, y: f64, button: Button, now: Instant) {
     let Some(hover) = hit(d, x, y) else {
         return;
     };
@@ -4051,7 +4127,7 @@ fn click(d: &mut Desktop, x: f64, y: f64, button: Button) {
     match action {
         Action::Set(changes) => d.write_config(&changes),
         Action::Focus(field) => {
-            let now = Instant::now();
+            let text_w = (control.rect.w - 2 * FIELD_TEXT_PAD).max(0);
             if d.settings.focus != Some(field) {
                 let text = field_text(d, field);
                 d.settings.focus_field(field, text, now);
@@ -4059,8 +4135,10 @@ fn click(d: &mut Desktop, x: f64, y: f64, button: Button) {
                 d.settings.reset_caret_blink(now);
             }
             let scale = d.settings.geometry.scale;
-            let text_x = control.rect.x + FIELD_TEXT_PAD;
+            let text_x = control.rect.x + FIELD_TEXT_PAD - d.settings.field_scroll;
             d.settings.caret = caret_at_x(&mut d.fonts, &d.settings.editing, text_x, scale, x);
+            let editing = d.settings.editing.clone();
+            d.settings.scroll_field_for_text(&mut d.fonts, &editing, text_w);
         }
         Action::Monitor(monitor) => d.settings.monitor = monitor,
         Action::Browse => {
@@ -4296,9 +4374,19 @@ pub fn tick(d: &mut Desktop, now: Instant) {
         && let Some(at) = d.settings.caret_blink_at
         && now >= at
     {
-        d.settings.caret_visible = !d.settings.caret_visible;
-        d.settings.caret_blink_at = Some(now + CARET_BLINK);
-        d.redraw_settings();
+        if d.settings.caret_blink_until.is_some_and(|until| now >= until) {
+            d.settings.stop_caret_blink();
+            if !d.settings.caret_visible {
+                d.settings.caret_visible = true;
+                d.redraw_settings();
+            }
+        } else {
+            d.settings.caret_visible = !d.settings.caret_visible;
+            let next = now + CARET_BLINK;
+            d.settings.caret_blink_at =
+                Some(d.settings.caret_blink_until.map_or(next, |until| next.min(until)));
+            d.redraw_settings();
+        }
     }
     if !d.settings.polls_keybinds() {
         return;
@@ -4661,10 +4749,40 @@ fn key_at(d: &mut Desktop, key: Key, now: Instant) {
         Key::Enter | Key::Tab => commit_field(d),
         _ if apply_edit_key(&mut d.settings.editing, &mut d.settings.caret, key) => {
             d.settings.reset_caret_blink(now);
+            if d.settings.field_text_w > 0 {
+                let editing = d.settings.editing.clone();
+                let view_w = d.settings.field_text_w;
+                d.settings.scroll_field_for_text(&mut d.fonts, &editing, view_w);
+            }
         }
         _ => return,
     }
     d.redraw_settings();
+}
+
+/// Stops caret blinking when the settings window loses keyboard focus,
+/// leaving the caret visible.
+pub fn keyboard_leave(d: &mut Desktop) {
+    if d.settings.focus.is_none() {
+        return;
+    }
+    d.settings.stop_caret_blink();
+    if !d.settings.caret_visible {
+        d.settings.caret_visible = true;
+        d.redraw_settings();
+    }
+}
+
+/// Restarts caret blinking when the settings window regains keyboard focus.
+pub fn keyboard_enter(d: &mut Desktop) {
+    keyboard_enter_at(d, Instant::now());
+}
+
+fn keyboard_enter_at(d: &mut Desktop, now: Instant) {
+    if d.settings.id.is_some() && d.settings.focus.is_some() {
+        d.settings.reset_caret_blink(now);
+        d.redraw_settings();
+    }
 }
 
 /// Closes the window, from its frame's close button or Escape.
@@ -5338,5 +5456,187 @@ mod tests {
 
         assert_ne!(hidden.data(), at_end.data());
         assert_ne!(at_end.data(), at_mid.data());
+    }
+
+    #[test]
+    fn caret_blink_stops_after_timeout_and_restarts_on_input() {
+        let mut d = Desktop::load(false);
+        d.config.show_clock = false;
+        d.settings.id = Some(1);
+        d.settings.geometry = Geometry {
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1,
+            configured: true,
+        };
+        d.settings.page = Page::Panel;
+        let t0 = Instant::now();
+
+        d.settings
+            .focus_field(Field::ClockFormat, "%H:%M".to_string(), t0);
+        assert_eq!(d.settings.next_caret_blink(), Some(t0 + CARET_BLINK));
+
+        tick(&mut d, t0 + CARET_BLINK);
+        assert!(!d.settings.caret_visible);
+        assert!(d.settings.next_caret_blink().is_some());
+
+        let t_end = t0 + CARET_BLINK_TIMEOUT;
+        tick(&mut d, t_end);
+        assert!(d.settings.caret_visible);
+        assert_eq!(d.settings.next_caret_blink(), None);
+        assert_eq!(d.next_deadline(t_end), None);
+
+        let t_key = t_end + Duration::from_secs(1);
+        key_at(&mut d, Key::Left, t_key);
+        assert!(d.settings.caret_visible);
+        assert_eq!(d.settings.next_caret_blink(), Some(t_key + CARET_BLINK));
+
+        tick(&mut d, t_key + CARET_BLINK_TIMEOUT);
+        assert!(d.settings.caret_visible);
+        assert_eq!(d.settings.next_caret_blink(), None);
+
+        let initial = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.action == Action::Focus(Field::ClockFormat))
+            .expect("clock format field")
+            .rect;
+        let page = scroll_rect_in(frame(&d), view(&d));
+        if initial.bottom() > page.bottom() {
+            d.settings.scroll = f64::from(initial.bottom() - page.bottom() + 8);
+        }
+        let rect = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.action == Action::Focus(Field::ClockFormat))
+            .expect("scrolled clock format field")
+            .rect;
+        let t_click = t_key + CARET_BLINK_TIMEOUT + Duration::from_secs(1);
+        click_at(
+            &mut d,
+            f64::from(rect.x + FIELD_TEXT_PAD),
+            f64::from(rect.y + 4),
+            Button::Left,
+            t_click,
+        );
+        assert_eq!(d.settings.next_caret_blink(), Some(t_click + CARET_BLINK));
+    }
+
+    #[test]
+    fn caret_blink_stops_on_keyboard_leave_and_restarts_on_enter() {
+        let mut d = Desktop::load(false);
+        d.settings.id = Some(42);
+        let t0 = Instant::now();
+        d.settings
+            .focus_field(Field::ClockFormat, "%H:%M".to_string(), t0);
+
+        tick(&mut d, t0 + CARET_BLINK);
+        assert!(!d.settings.caret_visible);
+        assert!(d.settings.next_caret_blink().is_some());
+
+        d.handle(crate::event::Event::KeyboardLeave {
+            surface: crate::event::SurfaceId::Window(42),
+        });
+        assert!(d.settings.caret_visible);
+        assert_eq!(d.settings.next_caret_blink(), None);
+
+        d.handle(crate::event::Event::KeyboardEnter {
+            surface: crate::event::SurfaceId::Window(42),
+        });
+        assert!(d.settings.caret_visible);
+        assert!(d.settings.next_caret_blink().is_some());
+    }
+
+    #[test]
+    fn long_field_scrolls_to_keep_caret_visible_and_maps_clicks() {
+        let mut d = Desktop::load(false);
+        d.settings.id = Some(1);
+        d.settings.geometry = Geometry {
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1,
+            configured: true,
+        };
+        d.settings.page = Page::Panel;
+        let long = "START_/usr/local/bin/very-long-command_--with-many-flags-and-arguments_END";
+        d.config.clock_format = long.to_string();
+
+        let initial = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.action == Action::Focus(Field::ClockFormat))
+            .expect("clock format field")
+            .rect;
+        let page = scroll_rect_in(frame(&d), view(&d));
+        if initial.bottom() > page.bottom() {
+            d.settings.scroll = f64::from(initial.bottom() - page.bottom() + 8);
+        }
+        let rect = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.action == Action::Focus(Field::ClockFormat))
+            .expect("scrolled clock format field")
+            .rect;
+
+        // Click at the left edge to focus with scroll = 0.
+        click_at(
+            &mut d,
+            f64::from(rect.x + FIELD_TEXT_PAD),
+            f64::from(rect.y + 4),
+            Button::Left,
+            Instant::now(),
+        );
+        assert_eq!(d.settings.caret, 0);
+        assert_eq!(d.settings.field_scroll, 0);
+
+        let control = Control {
+            rect,
+            action: Action::Focus(Field::ClockFormat),
+            label: long.to_string(),
+            active: true,
+            kind: Kind::Text,
+            color: None,
+            app: None,
+            look: None,
+            wallpaper: None,
+            clip: None,
+        };
+        let mut pix_start = Pixmap::new(WIDTH as u32, HEIGHT as u32).expect("pixmap");
+        let mut canvas_start = Canvas::new(pix_start.as_mut(), 1);
+        draw_field(&mut d, &mut canvas_start, &control, false);
+
+        // Move caret to the end; field must scroll so the tail is visible.
+        key_at(&mut d, Key::End, Instant::now());
+        assert_eq!(d.settings.caret, long.len());
+        assert!(d.settings.field_scroll > 0);
+        let scrolled = d.settings.field_scroll;
+
+        let mut pix_end = Pixmap::new(WIDTH as u32, HEIGHT as u32).expect("pixmap");
+        let mut canvas_end = Canvas::new(pix_end.as_mut(), 1);
+        draw_field(&mut d, &mut canvas_end, &control, false);
+        assert_ne!(pix_start.data(), pix_end.data());
+
+        // Clicking the left edge of the scrolled field must land in the scrolled
+        // portion, not at byte 0.
+        click_at(
+            &mut d,
+            f64::from(rect.x + FIELD_TEXT_PAD + 2),
+            f64::from(rect.y + 4),
+            Button::Left,
+            Instant::now(),
+        );
+        assert!(d.settings.caret > 0);
+        assert!(d.settings.caret < long.len());
+        assert_eq!(d.settings.field_scroll, scrolled);
+
+        // Clicking the right edge of the scrolled field lands at the end.
+        click_at(
+            &mut d,
+            f64::from(rect.right() - FIELD_TEXT_PAD),
+            f64::from(rect.y + 4),
+            Button::Left,
+            Instant::now(),
+        );
+        assert_eq!(d.settings.caret, long.len());
     }
 }

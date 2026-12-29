@@ -2482,6 +2482,13 @@ impl Desktop {
                 pressed,
             } if self.is_settings(id) => settings::key_sym(self, keysym, modifiers, pressed),
             Event::KeySym { .. } => {}
+            Event::KeyboardEnter { surface } => {
+                if let SurfaceId::Window(id) = surface
+                    && self.is_settings(id)
+                {
+                    settings::keyboard_enter(self);
+                }
+            }
             Event::KeyboardLeave { surface } => {
                 if surface == SurfaceId::Panel && matches!(self.popup, Popup::Menu | Popup::Launcher) {
                     self.close_popup();
@@ -2490,6 +2497,7 @@ impl Desktop {
                     && self.is_settings(id)
                 {
                     settings::cancel_capture(self);
+                    settings::keyboard_leave(self);
                 }
             }
             Event::WindowCloseRequested { window } => {

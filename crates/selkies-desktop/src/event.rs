@@ -125,6 +125,8 @@ pub enum Event {
         modifiers: Modifiers,
         pressed: bool,
     },
+    /// A surface gained keyboard focus.
+    KeyboardEnter { surface: SurfaceId },
     /// A surface lost keyboard focus.
     KeyboardLeave { surface: SurfaceId },
     /// The window manager asked one of the shell's windows to close.
@@ -177,6 +179,7 @@ impl Event {
             | Event::PointerLeave { surface }
             | Event::Key { surface, .. }
             | Event::KeySym { surface, .. }
+            | Event::KeyboardEnter { surface }
             | Event::KeyboardLeave { surface }
             | Event::DragEnter { surface, .. }
             | Event::DragMotion { surface, .. }
