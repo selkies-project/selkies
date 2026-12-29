@@ -212,6 +212,38 @@ impl DisplayListener {
     }
 }
 
+/// The pixels of an inline `Scanout`, `Update`, or `CursorDefine`, decoded as one byte buffer.
+///
+/// A `Vec<u8>` parameter goes through serde's sequence path, which zvariant decodes one element
+/// at a time, growing the vector as it goes: tens of milliseconds for a full-screen frame, on the
+/// thread that serves the listener. Asking the deserializer for a byte buffer takes zvariant's bulk
+/// path for `ay`, one copy. The D-Bus signature stays `ay`, so QEMU sees the same interface.
+struct Pixels(Vec<u8>);
+
+impl zbus::zvariant::Type for Pixels {
+    const SIGNATURE: &'static zbus::Signature = <Vec<u8> as zbus::zvariant::Type>::SIGNATURE;
+}
+
+impl<'de> serde::Deserialize<'de> for Pixels {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Takes the buffer zvariant hands over, owned or borrowed from the message.
+        struct Bytes;
+        impl serde::de::Visitor<'_> for Bytes {
+            type Value = Pixels;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte array")
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Pixels, E> {
+                Ok(Pixels(v.to_vec()))
+            }
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Pixels, E> {
+                Ok(Pixels(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Bytes)
+    }
+}
+
 #[zbus::interface(name = "org.qemu.Display1.Listener", spawn = false)]
 impl DisplayListener {
     fn scanout(
@@ -220,9 +252,9 @@ impl DisplayListener {
         height: u32,
         stride: u32,
         pixman_format: u32,
-        data: Vec<u8>,
+        data: Pixels,
     ) -> Result<(), ListenerError> {
-        let event = inline_scanout(self.console, width, height, stride, pixman_format, data)
+        let event = inline_scanout(self.console, width, height, stride, pixman_format, data.0)
             .map_err(ListenerError::failed)?;
         self.send(event)?;
         self.state.set_size(self.console, width, height);
@@ -241,14 +273,14 @@ impl DisplayListener {
         height: i32,
         stride: u32,
         pixman_format: u32,
-        data: Vec<u8>,
+        data: Pixels,
     ) -> Result<(), ListenerError> {
         let event = inline_update(
             self.console,
             (x, y, width, height),
             stride,
             pixman_format,
-            data,
+            data.0,
         )
         .map_err(ListenerError::failed)?;
         if self.sender.push_waiting(event).await {
@@ -326,8 +358,9 @@ impl DisplayListener {
         height: i32,
         hot_x: i32,
         hot_y: i32,
-        data: Vec<u8>,
+        data: Pixels,
     ) -> Result<(), ListenerError> {
+        let Pixels(data) = data;
         validate_cursor(width, height, &data).map_err(ListenerError::failed)?;
         self.send(DisplayEvent::CursorDefine {
             console: self.console,
@@ -709,6 +742,28 @@ mod tests {
     use super::*;
     use crate::event::PIXMAN_X8R8G8B8;
     use std::io::Write;
+
+    #[test]
+    fn inline_pixels_decode_to_the_bytes_sent_under_the_same_signature() {
+        use zbus::wire::{LE, serialized::Context, to_bytes};
+        use zbus::zvariant::Type;
+        assert_eq!(Pixels::SIGNATURE, <Vec<u8> as Type>::SIGNATURE);
+        let sent: Vec<u8> = (0..=255).cycle().take(64 * 48 * 4).collect();
+        let message = to_bytes(
+            Context::new(LE, 0),
+            &(64u32, 48u32, 256u32, PIXMAN_X8R8G8B8, &sent[..]),
+        )
+        .unwrap();
+        let ((width, height, stride, format, Pixels(received)), _): (
+            (u32, u32, u32, u32, Pixels),
+            usize,
+        ) = message.deserialize().unwrap();
+        assert_eq!(
+            (width, height, stride, format),
+            (64, 48, 256, PIXMAN_X8R8G8B8)
+        );
+        assert_eq!(received, sent);
+    }
 
     #[test]
     fn a_gpu_buffer_smaller_than_its_planes_is_refused() {
