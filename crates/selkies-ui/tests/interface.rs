@@ -2195,15 +2195,30 @@ fn classic_sidebar_folds_sections_and_switches_back_to_standard_themes() {
     let _ = press(&mut ui, "section:video:head");
     assert!(ui.scene().find("set:framerate").is_none());
 
-    // Hovering an enabled Classic icon tile shows its tooltip without blocking clicks.
+    // Hovering an enabled Classic icon tile waits for the browser-like dwell delay before showing
+    // its tooltip, then clears immediately when the pointer moves away.
     let video_tile = ui.scene().find("stream:video").expect("video tile").rect;
     let _ = ui.handle_input(&UiInput::PointerMove {
         x: video_tile[0] + video_tile[2] * 0.5,
         y: video_tile[1] + video_tile[3] * 0.5,
     });
     ui.rebuild();
-    let tip = ui.scene().find("why").expect("hover tooltip");
+    assert!(
+        ui.scene().find("why").is_none(),
+        "enabled tooltip must not pop up instantly on hover"
+    );
+    let _ = ui.tick(300, false);
+    ui.rebuild();
+    assert!(ui.scene().find("why").is_none());
+    assert!(ui.next_wake_ms().is_some());
+    let _ = ui.tick(400, false);
+    ui.rebuild();
+    let tip = ui.scene().find("why").expect("hover tooltip after dwell");
     assert!(!tip.node.name.is_empty());
+    assert_eq!(ui.next_wake_ms(), None);
+    let _ = ui.handle_input(&UiInput::PointerMove { x: 400.0, y: 200.0 });
+    ui.rebuild();
+    assert!(ui.scene().find("why").is_none());
 
     // Screen settings puts Add Screen first and Audio omits the inline codec paragraph.
     ui.state.settings.set_server_setting(

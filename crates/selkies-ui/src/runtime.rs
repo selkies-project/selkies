@@ -48,6 +48,8 @@ const DRAG_AFTER: f32 = 8.0;
 const LONGEST_STEP: u32 = 100;
 /// For how many milliseconds the handle says to a new user what it is.
 const TELLING: u32 = 12_000;
+/// Resting hover delay before an enabled control's tooltip appears, matching browser `title` tips.
+const TOOLTIP_DELAY_MS: u32 = 650;
 
 /// What a point is on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +130,8 @@ pub struct SelkiesUi {
     newest_toast: u64,
     /// Whether the user has just been told where the controls are.
     handle_told: bool,
+    /// Pending hover tooltip for an enabled control: `(control_id, remaining_ms)`.
+    pending_tooltip: Option<(String, u32)>,
 }
 
 /// Metrics without a value that could not be a window's.
@@ -164,6 +168,7 @@ impl SelkiesUi {
             keyboard_captured: state.dashboard_open || state.is_in_hub(),
             newest_toast: 0,
             handle_told: false,
+            pending_tooltip: None,
             state,
             metrics,
             clock: AnimClock::new(true),
@@ -554,9 +559,10 @@ impl SelkiesUi {
             .map(|toast| toast.ttl_ms.max(1))
             .min();
         let handle = self.state.activator.next_wake_ms(self.is_at_rest());
+        let tooltip = self.pending_tooltip.as_ref().map(|(_, ms)| (*ms).max(1));
         self.clock
             .next_wake_ms()
-            .or_else(|| toast.into_iter().chain(handle).min())
+            .or_else(|| toast.into_iter().chain(handle).chain(tooltip).min())
     }
 
     /// Lets `dt_ms` pass, which may be the whole of a long sleep, and returns whether there is something
@@ -623,13 +629,24 @@ impl SelkiesUi {
         let toasts = self.state.toasts.len();
         self.state.tick_toasts(dt_ms, self.newest_toast);
         self.newest_toast = self.state.toasts_made;
+        let mut tip_shown = false;
+        if let Some((id, rem)) = self.pending_tooltip.take() {
+            if dt_ms >= rem {
+                if self.state.hovered_id.as_deref() == Some(id.as_str()) && self.has_tooltip(&id) {
+                    self.state.asked_why = Some(id);
+                    tip_shown = true;
+                }
+            } else {
+                self.pending_tooltip = Some((id, rem - dt_ms));
+            }
+        }
         let closed = self.tell_of_the_handle(dt_ms);
         let at_rest = self.is_at_rest();
         let faded = closed | self.state.activator.tick_auto_hide(dt_ms, at_rest, moves);
         if faded && moves {
             self.clock.mark_active();
         }
-        if moved || faded || before != after || toasts != self.state.toasts.len() {
+        if moved || faded || tip_shown || before != after || toasts != self.state.toasts.len() {
             self.dirty = true;
         }
         self.changed()
@@ -904,6 +921,8 @@ impl SelkiesUi {
         if !dy.is_finite() || dy.abs() <= 0.01 {
             return;
         }
+        self.pending_tooltip = None;
+        self.state.asked_why = None;
         if let Some(axis) = self.axis_at(x, y).and_then(|id| self.scrolls.get_mut(id)) {
             if touch {
                 axis.apply_touch_delta(dy, now);
@@ -973,6 +992,11 @@ impl SelkiesUi {
     /// Notes which control the pointer is over.
     fn hover(&mut self, id: Option<String>) {
         if self.state.hovered_id == id {
+            // Reset the dwell timer while the pointer is still moving across the control, matching
+            // native browser `title` tooltips.
+            if let Some((_, rem)) = &mut self.pending_tooltip {
+                *rem = TOOLTIP_DELAY_MS;
+            }
             return;
         }
         let on_handle = id.as_deref() == Some("activator");
@@ -984,7 +1008,19 @@ impl SelkiesUi {
             .activator_hover
             .set_target(f32::from(u8::from(on_handle && !self.metrics.touch)));
         self.state.motion.set_hovered(id.as_deref());
-        self.state.asked_why = id.clone().filter(|id| self.has_tooltip(id));
+        self.pending_tooltip = None;
+        match id.as_deref() {
+            Some(target) if self.is_off(target) => {
+                self.state.asked_why = Some(target.to_owned());
+            }
+            Some(target) if self.has_tooltip(target) => {
+                self.state.asked_why = None;
+                self.pending_tooltip = Some((target.to_owned(), TOOLTIP_DELAY_MS));
+            }
+            _ => {
+                self.state.asked_why = None;
+            }
+        }
         self.state.hovered_id = id;
         self.clock.mark_active();
         self.dirty = true;
@@ -1088,6 +1124,7 @@ impl SelkiesUi {
             return Vec::new();
         }
         self.dirty = true;
+        self.pending_tooltip = None;
         self.state.asked_why = None;
         if let Some(bar) = self.bar_at(x, y) {
             self.scrub(bar, y);
