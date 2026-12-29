@@ -66,6 +66,8 @@ export class SpokenInterface {
   private readonly live: HTMLDivElement;
   /** Shows where the focus is while the handle has it, which the interface draws only for a control it has the keyboard for. */
   private readonly ring: HTMLDivElement;
+  /** The notices it holds the words of. */
+  private told: string[] = [];
   private readonly elements = new Map<string, HTMLElement>();
   private timer: number | null = null;
 
@@ -162,8 +164,16 @@ export class SpokenInterface {
     if (!words) return;
     const left = new Set(this.elements.keys());
     // A notice is said as it comes, not at every percent of what it tells of.
-    const news = words.said.filter((node) => node.role === 'alert' && !left.has(node.id)).map((node) => node.name);
-    if (news.length > 0) this.live.textContent = news.join('. ');
+    const alerts = words.said.filter((node) => node.role === 'alert');
+    const news = alerts.filter((node) => !left.has(node.id));
+    if (news.length > 0) {
+      this.told = news.map((node) => node.id);
+      this.live.textContent = news.map((node) => node.name).join('. ');
+    } else if (this.told.length > 0 && !alerts.some((node) => this.told.includes(node.id))) {
+      // A screen reader that goes through the page finds no notice that is gone.
+      this.told = [];
+      this.live.textContent = '';
+    }
     const open: { depth: number; element: HTMLElement; next: ChildNode | null }[] = [
       { depth: -1, element: this.root, next: this.root.firstChild },
     ];

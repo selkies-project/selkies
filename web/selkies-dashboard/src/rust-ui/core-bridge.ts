@@ -81,6 +81,8 @@ const MAX_TICK_DT_MS = 100;
 const SHOWN_AHEAD = ['picks', 'theme', 'touch_gamepad', 'place_screen'] as const;
 /** How long after the last of what was asked for the page's own state is shown, by when it has taken it. */
 const SHOW_AGAIN_MS = 100;
+/** How long the browser has to name the audio devices before it is asked for the leave to. */
+const RELIST_MS = 200;
 /** How often the position of a track that plays is told while its player is on the screen. */
 const TRACK_MS = 1000;
 /** How long the pointer rests before the track goes to where it was moved, and the least time between two volumes. */
@@ -210,7 +212,7 @@ export class CoreBridge {
   private lastCaptured = false;
   private lastOpen = false;
   /** What the user may have asked the device for: less motion, more contrast, less glass. */
-  private readonly wishes = ['(prefers-reduced-motion: reduce)', '(prefers-contrast: more)', '(prefers-reduced-transparency: reduce)']
+  private readonly wishes = ['(prefers-reduced-motion: reduce)', '(prefers-contrast: more), (forced-colors: active)', '(prefers-reduced-transparency: reduce)']
     .map((query) => window.matchMedia(query));
   private lastStatsActive = false;
   private lastMediaPanelOpen = false;
@@ -319,6 +321,7 @@ export class CoreBridge {
       selected_output: s.selectedOutputDeviceId,
       error: s.audioDeviceError ?? '',
     });
+    this.listOpenDevices();
     this.tell({ type: 'media_players', players: session.players.map(({ id, name }) => ({ id, label: name })) });
     this.tellPlayer(player);
     this.cover.show(player?.artwork ?? '');
@@ -935,21 +938,40 @@ export class CoreBridge {
 
   /** Which list of audio devices is open. */
   private openDevices: 'input' | 'output' | null = null;
+  /** Whether the browser was asked for the leave to name them since it opened. */
+  private askedForNames = false;
 
   /**
-   * Asks the browser for the audio devices as one of their lists is opened and
-   * holds none. Their names take the leave to use the microphone, which merely
-   * opening the interface must not ask for.
+   * Has the audio devices listed as one of their lists is opened and holds
+   * none, which merely opening the interface must not ask the browser for.
    * @param shows Whether the control of an id is there.
    */
   followDeviceLists(shows: (id: string) => boolean): void {
     const open = (['input', 'output'] as const).find((kind) => shows(`set:audio_${kind}:`)) ?? null;
     if (open === this.openDevices) return;
     this.openDevices = open;
+    this.askedForNames = false;
+    if (!open || !this.session?.settings.audioDeviceError) {
+      this.listOpenDevices();
+      return;
+    }
+    // The leave may have been given since it was refused; else it is asked for once more.
+    this.session.settings.relistAudioDevices();
+    setTimeout(() => { if (this.openDevices === open && this.session?.settings.audioDeviceError) this.askForNames(); }, RELIST_MS);
+  }
+
+  /** Lists the devices for the list that is open; where the browser names no speakers without the microphone's leave, opening the list asks for it, once. */
+  private listOpenDevices(): void {
     const settings = this.session?.settings;
-    if (!open || !settings) return;
-    const held = open === 'input' ? settings.audioInputDevices : settings.audioOutputDevices;
-    if (held.length === 0) settings.askForAudioOutputs();
+    if (!this.openDevices || !settings) return;
+    if (settings.audioOutputsUnnamed) this.askForNames();
+    else settings.ensureAudioDevices();
+  }
+
+  private askForNames(): void {
+    if (this.askedForNames) return;
+    this.askedForNames = true;
+    this.session?.settings.askForAudioOutputs();
   }
 
   private syncInputCapture(): void {

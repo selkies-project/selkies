@@ -315,6 +315,7 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await press(page, 'notice:letter.txt:close');
         await sleep(400);
         res.check('and goes when it is closed', await said.count() === 0);
+        res.check('with nothing of it left for a screen reader', !/letter\.txt/.test(await page.locator('[role="status"]').allTextContents().then((all) => all.join(' '))));
         // Its time runs while the page is seen, which a download or a chooser may have covered.
         await page.bringToFront();
         await say({ status: 'end' });
@@ -997,7 +998,7 @@ async function displays(host: Host, most: number): Promise<Checks> {
     return res;
 }
 
-/** What the interface is drawn on at a screen's scale: a pixel for each of the screen's, and with a graphics card again after its context was lost. */
+/** What the interface is drawn on at a screen's scale: a pixel for each of the screen's, solid under a system's high contrast, and with a graphics card again after its context was lost. */
 async function crisp(host: Host): Promise<Checks> {
     const res = new Checks('rust-interface-crisp');
     const { url } = await host.start({ label: 'crisp', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
@@ -1021,6 +1022,18 @@ async function crisp(host: Host): Promise<Checks> {
         })()`);
         res.check('it has a pixel for each of the screen\'s', width > 1500 && height > 1050
             && Math.abs(width - across) < 0.05 && Math.abs(height - down) < 0.05, [width, height, across, down]);
+        /** How much of it is glass, or null where a graphics card draws it, whose picture is gone once it shows. */
+        const glass = (): Promise<number | null> => ev(page, `(() => {
+          const canvas = document.getElementById('selkies-rust-ui-canvas');
+          const seen = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height).data;
+          return seen ? seen.reduce((sum, alpha, i) => sum + (i % 4 === 3 && alpha > 150 && alpha < 250 ? 1 : 0), 0) : null;
+        })()`);
+        const usual = await glass();
+        await page.emulateMedia({ forcedColors: 'active' });
+        await sleep(500);
+        const plain = await glass();
+        res.check('it is solid under a system\'s high contrast', usual === null || (usual > 50_000 && plain !== null && plain < usual / 5), [usual, plain]);
+        await page.emulateMedia({ forcedColors: null });
         const lost = await ev<boolean>(page, `(() => {
           const gl = document.getElementById('selkies-rust-ui-canvas').getContext('webgl2');
           window.__loss = gl?.getExtension('WEBGL_lose_context');

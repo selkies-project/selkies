@@ -268,6 +268,10 @@ fn a_slider_follows_the_pointer_and_the_arrow_keys_by_its_stops() {
     });
     let out = key(&mut ui, KeyCode::ArrowRight);
     assert_eq!(set(&out, "audio_volume"), Some(json!(1)));
+    let out = key(&mut ui, KeyCode::PageUp);
+    assert_eq!(set(&out, "audio_volume"), Some(json!(11)));
+    let out = key(&mut ui, KeyCode::PageDown);
+    assert_eq!(set(&out, "audio_volume"), Some(json!(1)));
 }
 
 #[test]

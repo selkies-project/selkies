@@ -134,6 +134,17 @@ pub fn step(node: &Node, steps: f32, state: &mut UiState) -> Vec<UiCommand> {
     }
 }
 
+/// Moves the slider `node` by a tenth of its way or a stop, whichever is more, as its page keys do.
+pub fn leap(node: &Node, up: bool, state: &mut UiState) -> Vec<UiCommand> {
+    match node.what {
+        What::Slider { at, step, .. } => {
+            let way = step.max(0.1);
+            slide(node, at + if up { way } else { -way }, state)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Moves one of the media player's sliders.
 fn slide_player(name: &str, at: f32, state: &mut UiState) -> Vec<UiCommand> {
     let Some(player) = state.media_player.as_mut() else {

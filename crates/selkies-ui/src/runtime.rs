@@ -1498,8 +1498,14 @@ impl SelkiesUi {
                 }
             }
             KeyCode::PageUp | KeyCode::PageDown => {
+                let up = key == KeyCode::PageUp;
+                if let Some(id) = self.focused_slider()
+                    && let Some(node) = self.scene.find(&id).map(|item| item.node.clone())
+                {
+                    return act::leap(&node, up, &mut self.state);
+                }
                 let [x, y, w, h] = self.metrics.safe_rect();
-                let step = h * 0.7 * if key == KeyCode::PageUp { -1.0 } else { 1.0 };
+                let step = h * 0.7 * if up { -1.0 } else { 1.0 };
                 let at = self
                     .focused_id
                     .as_ref()
