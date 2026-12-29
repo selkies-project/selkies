@@ -55,6 +55,8 @@ libloading = "0.9"
 # Every default format but AVIF, whose feature is an encoder (rav1e) nothing calls: the overlay opens
 # whatever image it is given.
 image = { version = "=0.25.10", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+# Indexed still tiles need an explicit PNG palette.
+png = "0.18"
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
