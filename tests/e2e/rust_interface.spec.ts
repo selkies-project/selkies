@@ -442,6 +442,15 @@ async function touched(host: Host): Promise<Checks> {
         await page.mouse.click(handle[0] + 6, middle);
         res.check('and closes it', await shows(page, 'classic:menu', true));
         await page.mouse.move(800, 400);
+        /** Whether what a client's input method composes reaches the session, for which the stream's own input has to have the focus. */
+        const composes = async (text: string): Promise<boolean> => {
+            await sleep(300);
+            await ev(page, 'window.__wireSent.length = 0');
+            await screen.send('Input.imeSetComposition', { text, selectionStart: 1, selectionEnd: 1 });
+            await screen.send('Input.insertText', { text });
+            return sent(page, `kd,${0x1000000 + (text.codePointAt(0) ?? 0)}`);
+        };
+        res.check('shut, the session is composed for', await composes('\ud55c'));
         await sleep(600);
         // A finger does not hit so slim a bar, and does not have to.
         await tap(30, middle);
@@ -449,6 +458,11 @@ async function touched(host: Host): Promise<Checks> {
         await sleep(600);
         const after = await sizes();
         res.check('with everything as large as for the mouse', after === before && before.length > 40, `${before} ${after}`);
+        await tap(800, 400);
+        res.check('a touch of the stream has it composed for beside the open interface', await composes('\uae00'));
+        await ev(page, 'window.__wireSent.length = 0');
+        await page.keyboard.press('b');
+        res.check('and typed for', await sent(page, 'kd,98'));
         await ctx.close();
     } finally {
         await browser.close();

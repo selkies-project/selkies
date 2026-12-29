@@ -22,7 +22,7 @@ import { clientTranslations } from '@/translations-client';
 import { isSecondaryDisplay } from '@/utils';
 import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouchGamepad.ts';
-import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
+import { CoreBridge, fetchPresetsJson, focusStream, resolveRustShell } from './core-bridge';
 import { flattenDictionary } from './dictionary';
 import { SpokenInterface } from './access';
 import { coverCutouts } from './cutouts';
@@ -861,6 +861,13 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     return true;
   };
 
+  /** Leaves the session a press on the stream, by whatever pointer, and the keyboard with it. */
+  const letGo = (x: number, y: number): void => {
+    if (bridge.pressedBeside()) coreBridge?.scheduleFrame();
+    if (bridge.inputCaptured()) coreBridge?.dispatchInput({ kind: 'pointer_down', x, y, button: 'left' });
+    if (document.activeElement === canvas) focusStream();
+  };
+
   const onPointerDown = (event: PointerEvent): void => {
     if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
@@ -875,8 +882,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       }
       if (beginTouchGesture(event.pointerId, 'pointer', x, y)) {
         event.stopImmediatePropagation();
-      } else if (bridge.pressedBeside()) {
-        coreBridge?.scheduleFrame();
+      } else {
+        letGo(x, y);
       }
       return;
     }
@@ -884,20 +891,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     const hit = bridge.hitTest(x, y);
 
     if (hit === HIT_PASS_THROUGH && !ownsDrag) {
-      if (bridge.pressedBeside()) coreBridge?.scheduleFrame();
       syncCursor(HIT_PASS_THROUGH);
-      if (document.activeElement === canvas) {
-        canvas.blur();
-      }
-      if (bridge.inputCaptured()) {
-        // Release keyboard capture back to the remote desktop without blocking this click.
-        coreBridge?.dispatchInput({
-          kind: 'pointer_down',
-          x,
-          y,
-          button: mouseButtonOf(event.button),
-        });
-      }
+      letGo(x, y);
       return;
     }
 

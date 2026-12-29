@@ -100,6 +100,14 @@ function textScale(): number {
   return size > 0 ? size / 16 : 1;
 }
 
+/**
+ * Gives the keyboard back to the session: to the stream's own input, where a client's input method
+ * composes. With the focus on nothing the keys would still arrive, and none of what it composes.
+ */
+export function focusStream(): void {
+  document.getElementById('overlayInput')?.focus({ preventScroll: true });
+}
+
 /** Posts a same-origin control message to `selkies-web-core`. */
 function postToCore(message: Record<string, unknown>): void {
   window.postMessage(message, window.location.origin);
@@ -798,7 +806,7 @@ export class CoreBridge {
     this.lastCaptured = captured;
     if (captured) this.session?.settings.relistAudioDevices();
     if (captured && !this.bridge.wantsTextInput()) this.canvas.focus({ preventScroll: true });
-    else if (!captured && document.activeElement === this.canvas) this.canvas.blur();
+    else if (!captured && document.activeElement === this.canvas) focusStream();
     this.session?.dashboard.reportChromeOpen(captured);
     this.onCaptureChange(captured);
   }

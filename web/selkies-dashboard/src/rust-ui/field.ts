@@ -14,6 +14,7 @@
  * Escape, Tab, and the arrows up and down as keys.
  * @module
  */
+import { focusStream } from './core-bridge';
 import type { WasmField, WasmUiBridge, WasmUiInput } from './wasm-bridge';
 
 /** The keys that are the interface's while a field is written in. */
@@ -89,7 +90,9 @@ export class FieldInput {
       this.field = null;
       const had = document.activeElement === element;
       element.style.display = 'none';
-      if (had && this.bridge.inputCaptured()) this.canvas.focus({ preventScroll: true });
+      if (!had) return;
+      if (this.bridge.inputCaptured()) this.canvas.focus({ preventScroll: true });
+      else focusStream();
       return;
     }
     const other = next.id !== this.field?.id;
