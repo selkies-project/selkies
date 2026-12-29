@@ -2847,6 +2847,9 @@ impl Desktop {
         if let Some(due) = self.settings.next_poll() {
             deadline = Some(deadline.map_or(due, |d: Instant| d.min(due)));
         }
+        if let Some(due) = self.settings.next_caret_blink() {
+            deadline = Some(deadline.map_or(due, |d: Instant| d.min(due)));
+        }
         let paced = self
             .backgrounds
             .iter()
