@@ -380,15 +380,9 @@ pub fn layout_point(x: i32, y: i32, display_id: &str, layouts: &Layouts) -> Opti
         return Some((rx, ry));
     };
     if layouts.is_empty() {
-        let gap = crate::display::AGENT_SCREEN_DEAD_ZONE;
-        if agent.x > gap && agent.y > gap {
-            if rx >= agent.x - gap && ry >= agent.y - gap {
-                return Some((rx.min(agent.x - gap - 1), ry.min(agent.y - gap - 1)));
-            }
-        } else if agent.x > gap && rx >= agent.x - gap {
-            return Some((agent.x - gap - 1, ry));
-        } else if agent.y > gap && ry >= agent.y - gap {
-            return Some((rx, agent.y - gap - 1));
+        let end = agent.x - crate::display::AGENT_SCREEN_DEAD_ZONE;
+        if end > 0 {
+            return Some((rx.min(end - 1), ry));
         }
         return Some((rx, ry));
     }

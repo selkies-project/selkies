@@ -134,12 +134,14 @@ pub fn select_agent_output(pluggable: &[(u32, String)]) -> Option<u32> {
 /// `((7680 + 8).max(user_w + 8), 0)` = `(7688, 0)` for `user_w <= 7680`, so single-display and
 /// `<= 7680`-wide multi-display resizes never move `screen_2` or its windows. Rounds root width up
 /// to an 8-pixel boundary, sets `root_h = user_h.max(ah)`, and caps root dimensions within
-/// `16384x16384`.
+/// `16384x16384` and `most`, the largest root the X server takes. One that ends sooner than the
+/// anchor allows has the agent screen at its right end, where it does not move either.
 pub fn compute_agent_screen_placement(
     user_w: i32,
     user_h: i32,
     agent_w: i32,
     agent_h: i32,
+    most: (i32, i32),
 ) -> Option<(Rect, (i32, i32))> {
     if user_w <= 0 || user_h <= 0 || agent_w <= 0 || agent_h <= 0 {
         return None;
@@ -148,10 +150,11 @@ pub fn compute_agent_screen_placement(
     if aw < 2 || ah < 2 {
         return None;
     }
-    let ax = AGENT_SCREEN_ANCHOR_X.max(user_w.saturating_add(AGENT_SCREEN_DEAD_ZONE));
+    let max_root_w = AGENT_SCREEN_MAX_ROOT.min(most.0) & !7;
+    let max_root_h = AGENT_SCREEN_MAX_ROOT.min(most.1);
+    let anchor = AGENT_SCREEN_ANCHOR_X.min((max_root_w - aw) & !7);
+    let ax = anchor.max(user_w.saturating_add(AGENT_SCREEN_DEAD_ZONE));
     let ay = 0;
-    let max_root_w = AGENT_SCREEN_MAX_ROOT & !7;
-    let max_root_h = AGENT_SCREEN_MAX_ROOT;
     let root_w = (i64::from(ax) + i64::from(aw) + 7) & !7;
     let root_h = user_h.max(ah);
     if root_w > i64::from(max_root_w) || root_h > max_root_h {
@@ -242,20 +245,12 @@ pub fn outer_edge_barriers(user_rects: &[Rect]) -> Vec<(i32, i32, i32, i32, u8)>
 /// Recover the primary display's bounding size from a full X11 `root` size when `agent` is active
 /// and no per-CRTC query is available.
 pub fn crop_root_for_agent_screen(root: (i32, i32), agent: Option<Rect>) -> (i32, i32) {
-    let Some((ax, ay, _aw, _ah)) = agent else {
-        return root;
-    };
-    let w = if ax > AGENT_SCREEN_DEAD_ZONE && root.0 >= ax {
-        ax - AGENT_SCREEN_DEAD_ZONE
-    } else {
-        root.0
-    };
-    let h = if ay > AGENT_SCREEN_DEAD_ZONE && root.1 >= ay {
-        ay - AGENT_SCREEN_DEAD_ZONE
-    } else {
-        root.1
-    };
-    (w, h)
+    match agent {
+        Some((ax, ..)) if ax > AGENT_SCREEN_DEAD_ZONE && root.0 >= ax => {
+            (ax - AGENT_SCREEN_DEAD_ZONE, root.1)
+        }
+        _ => root,
+    }
 }
 
 /// Cursor pixel size scaled from its 96-DPI base; both transports derive the X cursor
@@ -1189,41 +1184,56 @@ mod tests {
 
     #[test]
     fn agent_screen_anchored_placement_and_cap() {
+        const MOST: (i32, i32) = (32767, 32767);
         assert_eq!(
-            compute_agent_screen_placement(1920, 1080, 1920, 1080),
+            compute_agent_screen_placement(1920, 1080, 1920, 1080, MOST),
             Some(((7688, 0, 1920, 1080), (9608, 1080)))
         );
         assert_eq!(
-            compute_agent_screen_placement(1600, 900, 1920, 1080),
+            compute_agent_screen_placement(1600, 900, 1920, 1080, MOST),
             Some(((7688, 0, 1920, 1080), (9608, 1080)))
         );
         // Dual 2560x1404 + 1800x1080 -> anchored at (7688, 0) with 9488x1404 root.
         assert_eq!(
-            compute_agent_screen_placement(5120, 1404, 1800, 1080),
+            compute_agent_screen_placement(5120, 1404, 1800, 1080, MOST),
             Some(((7688, 0, 1800, 1080), (9488, 1404)))
         );
         // Non-8-multiple total width rounds root width up to multiple of 8.
         assert_eq!(
-            compute_agent_screen_placement(1366, 768, 1922, 1080),
+            compute_agent_screen_placement(1366, 768, 1922, 1080, MOST),
             Some(((7688, 0, 1922, 1080), (9616, 1080)))
         );
         // User width past 7680 shifts agent horizontally past user_w + 8.
         assert_eq!(
-            compute_agent_screen_placement(8000, 1080, 1920, 1080),
+            compute_agent_screen_placement(8000, 1080, 1920, 1080, MOST),
             Some(((8008, 0, 1920, 1080), (9928, 1080)))
         );
         // Clamped within 16384x16384 ceiling.
         assert_eq!(
-            compute_agent_screen_placement(15000, 15500, 1920, 1080),
-            None
-        );
-        assert_eq!(compute_agent_screen_placement(15000, 400, 1920, 1080), None);
-        assert_eq!(
-            compute_agent_screen_placement(16380, 1080, 1920, 1080),
+            compute_agent_screen_placement(15000, 15500, 1920, 1080, MOST),
             None
         );
         assert_eq!(
-            compute_agent_screen_placement(1920, 16385, 1920, 1080),
+            compute_agent_screen_placement(15000, 400, 1920, 1080, MOST),
+            None
+        );
+        assert_eq!(
+            compute_agent_screen_placement(16380, 1080, 1920, 1080, MOST),
+            None
+        );
+        assert_eq!(
+            compute_agent_screen_placement(1920, 16385, 1920, 1080, MOST),
+            None
+        );
+        // A server that ends at 8192 has it at its right end, for as long as it fits there.
+        for user_w in [1280, 1920, 6264] {
+            assert_eq!(
+                compute_agent_screen_placement(user_w, 1080, 1920, 1080, (8192, 8192)),
+                Some(((6272, 0, 1920, 1080), (8192, 1080)))
+            );
+        }
+        assert_eq!(
+            compute_agent_screen_placement(6272, 1080, 1920, 1080, (8192, 8192)),
             None
         );
     }
@@ -1309,10 +1319,6 @@ mod tests {
         assert_eq!(
             crop_root_for_agent_screen((9928, 1080), Some((8008, 0, 1920, 1080))),
             (8000, 1080)
-        );
-        assert_eq!(
-            crop_root_for_agent_screen((3848, 2168), Some((1928, 1088, 1920, 1080))),
-            (1920, 1080)
         );
         assert_eq!(crop_root_for_agent_screen((1920, 1080), None), (1920, 1080));
     }

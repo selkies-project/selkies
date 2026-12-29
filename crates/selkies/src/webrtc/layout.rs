@@ -672,18 +672,8 @@ impl WebRtcService {
                             .filter(|&(w, h)| w > 0 && h > 0)
                     {
                         (cw, ch)
-                    } else if agent.0 > gap || agent.1 > gap {
-                        let safe_w = if agent.0 > gap {
-                            p_w.min(agent.0 - gap)
-                        } else {
-                            p_w
-                        };
-                        let safe_h = if agent.1 > gap {
-                            p_h.min(agent.1 - gap)
-                        } else {
-                            p_h
-                        };
-                        (safe_w, safe_h)
+                    } else if agent.0 > gap {
+                        (p_w.min(agent.0 - gap), p_h)
                     } else {
                         let (prev_w, prev_h, _) = pipeline.geometry();
                         (prev_w.max(1), prev_h.max(1))

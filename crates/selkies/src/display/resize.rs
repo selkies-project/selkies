@@ -290,7 +290,13 @@ pub async fn setup_agent_screen() {
         Err(e) if dims.is_none() => {
             debug!(target: "display", "No look at a former agent screen ({e}).");
         }
-        Err(e) => warn!(target: "display", "Could not configure agent screen ({e})."),
+        Err(e @ DisplayError::Connection(_)) => {
+            warn!(target: "display", "Could not configure agent screen ({e}).");
+        }
+        Err(e) => {
+            x11::give_up_agent_screen();
+            warn!(target: "display", "The X server refused --agent-screen, so there is none in this session ({e}).");
+        }
     }
 }
 

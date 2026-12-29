@@ -83,6 +83,15 @@ pub(crate) fn is_server_agent_screen_authoritative() -> bool {
     SERVER_AGENT_SCREEN_AUTHORITATIVE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Set where the X server refused the agent screen as this server started: the session goes on
+/// without one, and no resize asks for it again.
+static AGENT_SCREEN_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn give_up_agent_screen() {
+    AGENT_SCREEN_REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The output property a server offers on an output a client may plug in and out; its
 /// presence is how the capability is detected.
 const CONNECTED_PROP: &str = "Connected";
@@ -929,6 +938,12 @@ impl X11 {
         Ok(())
     }
 
+    /// The largest root this X server takes.
+    fn root_limit(&self) -> Result<(i32, i32)> {
+        let range = self.conn.randr_get_screen_size_range(self.root)?.reply()?;
+        Ok((i32::from(range.max_width), i32::from(range.max_height)))
+    }
+
     /// Plan the reserved agent output and its rectangle for `(user_w, user_h)`, returning `None`
     /// (with a warning if configured) when no output is available or it does not fit.
     fn plan_agent_screen(
@@ -948,7 +963,7 @@ impl X11 {
             return Ok(None);
         };
         let Some((agent_rect, (aroot_w, aroot_h))) =
-            compute_agent_screen_placement(user_w, user_h, aw, ah)
+            compute_agent_screen_placement(user_w, user_h, aw, ah, self.root_limit()?)
         else {
             warn!(
                 target: "display",
@@ -1016,6 +1031,9 @@ impl X11 {
     /// first, or when running outside the server's startup authority (such as `selkies resize`
     /// invoked against a running session) the dimensions already stamped in `_SELKIES_AGENT_SCREEN`.
     fn effective_agent_screen_dims(&mut self) -> Result<Option<(i32, i32)>> {
+        if AGENT_SCREEN_REFUSED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
         if let Some(s) = crate::settings::try_settings() {
             if let Some(dims) = parse_agent_screen_dims(s.agent_screen()) {
                 return Ok(Some(dims));
@@ -1105,7 +1123,7 @@ impl X11 {
                 (mw.max(x + w), mh.max(y + h))
             });
         let Some((agent_rect, (aroot_w, aroot_h))) =
-            compute_agent_screen_placement(user_w, user_h, aw, ah)
+            compute_agent_screen_placement(user_w, user_h, aw, ah, self.root_limit()?)
         else {
             warn!(
                 target: "display",
