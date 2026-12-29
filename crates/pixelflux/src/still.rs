@@ -705,7 +705,28 @@ static GRAY_PALETTE: [u8; 256 * 3] = {
 /// Skip the gray check when dropping two channels cannot recover those bytes before compression.
 const PALETTE_BYTES: usize = GRAY_PALETTE.len() + 12;
 
+/// Use the same filter and compression for palette indices and RGB triples.
+fn tile_png(w: usize, h: usize, data: &[u8], palette: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, w as u32, h as u32);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Adaptive);
+    if let Some(colors) = palette {
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_palette(colors);
+    } else {
+        encoder.set_color(png::ColorType::Rgb);
+    }
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(data).ok()?;
+    writer.finish().ok()?;
+    Some(png)
+}
+
 /// A job's tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
+/// When a full palette accounts for at least half the indexed file, also encode RGB
+/// and keep the smaller file. This covers sparse tiles even on a large desktop.
 fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
     let tiles: Option<Vec<_>> = job
         .tiles
@@ -722,40 +743,35 @@ fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
                 let at = row * job.stride + x;
                 &job.pixels[at..at + 4 * w]
             });
-            let mut png = Vec::new();
-            let mut encoder = png::Encoder::new(&mut png, w as u32, h as u32);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            encoder.set_filter(png::Filter::Adaptive);
-            let data = if w * h * 2 > PALETTE_BYTES && rows.clone().all(gray_row) {
-                encoder.set_color(png::ColorType::Indexed);
+            let indexed = if w * h * 2 > PALETTE_BYTES && rows.clone().all(gray_row) {
                 let mut gray = Vec::with_capacity(w * h);
-                for row in rows {
+                for row in rows.clone() {
                     gray.extend(row.as_chunks::<4>().0.iter().map(|p| p[1]));
                 }
                 let level = gray[0];
                 if gray.iter().all(|&g| g == level) {
                     let at = usize::from(level) * 3;
-                    encoder.set_palette(&GRAY_PALETTE[at..at + 3]);
                     gray.fill(0);
-                } else {
-                    encoder.set_palette(&GRAY_PALETTE[..]);
+                    let png = tile_png(w, h, &gray, Some(&GRAY_PALETTE[at..at + 3]))?;
+                    return Some((*tile, png));
                 }
-                gray
+                let png = tile_png(w, h, &gray, Some(&GRAY_PALETTE))?;
+                if png.len() > PALETTE_BYTES * 2 {
+                    return Some((*tile, png));
+                }
+                Some(png)
             } else {
-                encoder.set_color(png::ColorType::Rgb);
-                let mut rgb = Vec::with_capacity(w * h * 3);
-                let (r, b) = if job.rgba { (0, 2) } else { (2, 0) };
-                for row in rows {
-                    for px in row.as_chunks::<4>().0 {
-                        rgb.extend_from_slice(&[px[r], px[1], px[b]]);
-                    }
-                }
-                rgb
+                None
             };
-            let mut writer = encoder.write_header().ok()?;
-            writer.write_image_data(&data).ok()?;
-            writer.finish().ok()?;
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            let (r, b) = if job.rgba { (0, 2) } else { (2, 0) };
+            for row in rows {
+                for px in row.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&[px[r], px[1], px[b]]);
+                }
+            }
+            let rgb = tile_png(w, h, &rgb, None)?;
+            let png = indexed.filter(|p| p.len() < rgb.len()).unwrap_or(rgb);
             Some((*tile, png))
         })
         .collect();
@@ -863,7 +879,7 @@ mod tests {
             for y in 0..5 {
                 for x in 0..541 {
                     let i = y * stride + x * 4;
-                    pixels[i..i + 3].fill((x + y) as u8);
+                    pixels[i..i + 3].fill(((x * x + 17 * x * y) >> 3) as u8);
                     pixels[i + 3] = x as u8;
                 }
                 let pad = (y + 1) * stride - 3;
@@ -908,6 +924,19 @@ mod tests {
     }
 
     #[test]
+    fn indexed_and_rgb_ramps_decode_to_the_same_256_levels() {
+        let gray: Vec<u8> = (0..=255).cycle().take(3840 * 16).collect();
+        let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v; 3]).collect();
+        let indexed = tile_png(3840, 16, &gray, Some(&GRAY_PALETTE)).unwrap();
+        let color = tile_png(3840, 16, &rgb, None).unwrap();
+        assert_eq!(indexed[25], 3);
+        assert_eq!(color[25], 2);
+        let decode = |png: &[u8]| image::load_from_memory(png).unwrap().to_rgb8().into_raw();
+        assert_eq!(decode(&indexed), rgb);
+        assert_eq!(decode(&color), rgb);
+    }
+
+    #[test]
     fn small_gray_tiles_use_rgb_and_solid_tiles_need_one_palette_entry() {
         for level in [0, 128, 255] {
             let job = Job {
@@ -929,6 +958,24 @@ mod tests {
                 assert!(rgb.as_raw().iter().all(|&v| v == level));
             }
         }
+    }
+
+    #[test]
+    fn a_sparse_gray_tile_keeps_the_smaller_rgb_file() {
+        let mut pixels = vec![0; 1024 * 4];
+        pixels[..3].fill(255);
+        let job = Job {
+            stamp: 1,
+            rect: rect(0, 0, 64, 16),
+            tiles: vec![rect(0, 0, 64, 16)],
+            pixels,
+            stride: 64 * 4,
+            rgba: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let encoded = encode(&job, PALETTE_BYTES).unwrap();
+        assert_eq!(encoded[0].1[25], 2);
+        assert!(encode(&job, encoded[0].1.len() - 1).is_none());
     }
 
     #[test]

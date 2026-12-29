@@ -587,6 +587,39 @@ mod tests {
     }
 
     #[test]
+    fn still_overlay_expands_an_identity_palette_to_exact_opaque_grays() {
+        let ramp: Vec<u8> = (0..=255).collect();
+        let palette: Vec<u8> = ramp.iter().flat_map(|&v| [v; 3]).collect();
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 256, 1);
+            encoder.set_color(ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(palette);
+            let mut writer = encoder.write_header().expect("write indexed PNG header");
+            writer.write_image_data(&ramp).expect("write gray ramp");
+        }
+
+        let mut comp = StillOverlayCompositor::new();
+        comp.apply(&StillTileUpdate::Tile {
+            stamp: 1,
+            frame_width: 256,
+            frame_height: 1,
+            rect: [0, 0, 256, 1],
+            more: false,
+            png: Bytes::from(out),
+        })
+        .expect("apply indexed tile");
+
+        let mut dst = [0; 256 * 4];
+        comp.composite_onto(&mut dst, 256, 1)
+            .expect("composite ramp");
+        for (v, pixel) in ramp.into_iter().zip(dst.as_chunks::<4>().0) {
+            assert_eq!(pixel, &[v, v, v, 255], "gray level {v}");
+        }
+    }
+
+    #[test]
     fn still_overlay_decodes_rgb_png_tiles_and_clamps_clear_rects() {
         let mut out = Vec::new();
         {
