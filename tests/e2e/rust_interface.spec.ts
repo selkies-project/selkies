@@ -373,6 +373,7 @@ async function phone(host: Host): Promise<Checks> {
         await page.goto(`${url}/`, { waitUntil: 'load' });
         res.check('video flowing', Boolean(await waitWsVideo(page, 45, 300)));
         await page.touchscreen.tap(200, 300);
+        await shows(page, 'activator');
         const handle = await find(page, 'activator');
         const [x, y, w, h] = handle?.rect ?? [0, 0, 0, 0];
         await page.touchscreen.tap(x + w / 2, y + h / 2);
