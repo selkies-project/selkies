@@ -145,8 +145,8 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
 /// One node of a part in words, in `depth` others, or nothing for one that only lays others out.
 fn said(item: &Placed, depth: u8) -> Option<Said> {
     let node = &item.node;
-    // The words beside it say what it is of.
-    if matches!(node.what, What::Cover(..)) {
+    // The words beside a track's say what it is of.
+    if matches!(node.what, What::Cover(..)) && node.name.is_empty() {
         return None;
     }
     // Its value is a letter for each mark that is drawn, no word.

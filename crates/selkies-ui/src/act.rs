@@ -397,11 +397,13 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         "apps:installed_only" => state.apps.installed_only = !state.apps.installed_only,
         "apps:back" => state.apps.selected_app = None,
         "clipboard:send" => {
-            let text = state.text(CLIPBOARD_BOX).to_owned();
-            return if text.is_empty() {
-                Vec::new()
+            // Leaving the box for its button has sent it already.
+            return if std::mem::take(&mut state.copy_written) {
+                vec![UiCommand::SetClipboardText(
+                    state.text(CLIPBOARD_BOX).to_owned(),
+                )]
             } else {
-                vec![UiCommand::SetClipboardText(text)]
+                Vec::new()
             };
         }
         "size:apply" => {

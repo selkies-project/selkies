@@ -34,6 +34,9 @@ pub struct FieldView {
     pub ink: String,
     /// Whether what stands in it is not shown.
     pub secret: bool,
+    /// Whether it can be read and copied from, but not changed: a part of a longer text would
+    /// take the whole one's place.
+    pub fixed: bool,
     /// How many lines it shows; one of several takes line breaks.
     pub lines: u8,
     /// Whether the interface is written from the right.
@@ -202,6 +205,9 @@ impl UiState {
 
     /// Takes the whole of a field as the page's input element has it.
     pub fn replace_text(&mut self, id: &str, text: &str, caret: usize, anchor: usize) {
+        if id == CLIPBOARD_BOX && !self.clipboard.truncated {
+            self.copy_written |= text != self.text(id);
+        }
         self.set_text(id, text);
         if self.editing.as_ref().is_some_and(|held| held.id == id) {
             self.editing = Some(Editing {

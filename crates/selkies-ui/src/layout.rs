@@ -716,8 +716,11 @@ impl<'a> Flow<'a> {
                 }
             }
             What::Disclosure { .. } => look.px(if look.touch { 48.0 } else { 42.0 }),
-            // Its card places it beside what is there without it.
-            What::Cover(..) => 0.0,
+            // Its card places it beside what is there without it, unless it has a width of its own.
+            What::Cover(_, [w, h]) => match node.width {
+                Width::Own(wide) => look.px(wide) * *h as f32 / (*w).max(1) as f32,
+                _ => 0.0,
+            },
             What::Group => self.stack_height(&node.children, width),
             What::Bar => {
                 let widths = self.on_a_line(&node.children, width);

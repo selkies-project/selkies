@@ -245,6 +245,8 @@ export interface WasmField {
   size: number;
   ink: string;
   secret: boolean;
+  /** Whether it can be read and copied from, but not changed. */
+  fixed: boolean;
   /** How many lines it shows; one of several takes line breaks. */
   lines: number;
   right_to_left: boolean;
@@ -254,7 +256,7 @@ export interface WasmField {
 /** Whether what the module wrote is a field. */
 function isField(value: unknown): value is WasmField {
   return hasFields(value, {
-    id: 'string', name: 'string', text: 'string', size: 'number', ink: 'string', secret: 'boolean',
+    id: 'string', name: 'string', text: 'string', size: 'number', ink: 'string', secret: 'boolean', fixed: 'boolean',
     lines: 'number', right_to_left: 'boolean', touch: 'boolean',
   }) && 'rect' in value && Array.isArray(value.rect) && value.rect.length === 4;
 }

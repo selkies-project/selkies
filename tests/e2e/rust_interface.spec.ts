@@ -752,7 +752,9 @@ async function beside(host: Host, engine: Engine): Promise<Checks> {
         res.check('a field is pressed', await press(page, 'clipboard:box'));
         await page.mouse.move(700, 450);
         res.check('a field keeps it', !(await typed('q')));
+        await ev(page, 'window.__wireSent = []');
         await page.mouse.click(700, 450);
+        res.check('and sends what was written in it as it is left', await sent(page, Buffer.from('q').toString('base64')));
         res.check('until a press on the stream', await typed('q'));
         await ctx.close();
     } finally {

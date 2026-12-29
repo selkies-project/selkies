@@ -23,6 +23,7 @@ use crate::contract::{
     ConnectionStatus, DisplayMode, InputOwnership, Rect, SessionSnapshot, ShellPolicy,
     TransportKind, UiCommand, UiShellId,
 };
+use crate::field::CLIPBOARD_BOX;
 use crate::i18n::{Locale, Translator};
 use crate::playable::Playable;
 use crate::presets::PresetCatalog;
@@ -2294,6 +2295,9 @@ pub struct UiState {
     /// Latest synchronized remote clipboard preview.
     #[serde(default)]
     pub clipboard: ClipboardState,
+    /// Whether the user wrote in the clipboard's box since its text last came or was sent.
+    #[serde(skip)]
+    pub copy_written: bool,
     /// Directional placement picker for launching `#display2`.
     #[serde(default)]
     pub screen_placement: ScreenPlacementState,
@@ -2413,6 +2417,7 @@ impl UiState {
             apps: AppsState::default(),
             audio_devices: AudioDevicesState::default(),
             clipboard: ClipboardState::default(),
+            copy_written: false,
             screen_placement: ScreenPlacementState::default(),
             pelorus_enabled: false,
             is_secondary_display: false,
@@ -2470,6 +2475,25 @@ impl UiState {
         tex_id
     }
 
+    /// Takes what the session has on its clipboard, which a page shows in the box it is written in:
+    /// a text that can be selected there and changed, over whatever was being written.
+    pub fn take_copy(&mut self, held: ClipboardState) {
+        self.set_text(CLIPBOARD_BOX, if held.secret { "" } else { &held.text });
+        self.copy_written = false;
+        self.clipboard = held;
+        if self.editing.as_ref().is_some_and(|e| e.id == CLIPBOARD_BOX) {
+            self.edit(CLIPBOARD_BOX);
+        }
+    }
+
+    /// The picture the user put on the session's clipboard last, by its texture and its size.
+    pub fn sent_picture(&self) -> Option<(u32, [u32; 2])> {
+        // The page hands it over under a name no application has.
+        let texture = *self.icon_textures.by_app.get("\0picture")?;
+        let image = self.icon_textures.textures.get(&texture)?;
+        Some((texture, [image.width, image.height]))
+    }
+
     /// Shows a picture of straight RGBA `pixels` for the track that plays.
     pub fn set_cover(&mut self, width: u32, height: u32, pixels: Vec<u8>) {
         // No application has a name like this.
@@ -2490,7 +2514,7 @@ impl UiState {
             installed_only: self.apps.installed_only,
             ..AppsState::default()
         };
-        self.clipboard = ClipboardState::default();
+        self.take_copy(ClipboardState::default());
         self.stream_info = StreamPipelineInfo::default();
         self.media_player = None;
         self.media_players.clear();

@@ -110,6 +110,7 @@ export class FieldInput {
     element.style.textAlign = next.right_to_left ? 'right' : '';
     element.setAttribute('aria-label', next.name);
     element.placeholder = '';
+    element.readOnly = next.fixed;
     if (other && element instanceof HTMLInputElement) element.type = next.secret ? 'password' : 'text';
     if (!this.composing && element.value !== next.text) element.value = next.text;
     if (document.activeElement !== element) {

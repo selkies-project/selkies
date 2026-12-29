@@ -14,7 +14,7 @@ use crate::field::CLIPBOARD_BOX;
 use crate::icons::ui as icon;
 use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Told};
 use crate::theme::Translucency;
-use crate::tree::{Act, Node, Prose, Tone, What, clean};
+use crate::tree::{Act, Node, Prose, Tone, What, Width, clean};
 
 /// The chord that opens and closes the interface.
 pub const OPENS: &str = "Ctrl + Shift + M";
@@ -30,6 +30,10 @@ const CHORDS: [(&str, &str); 5] = [
         "Ctrl + Shift + Left Click",
     ),
 ];
+
+/// How high and how wide the picture sent to the clipboard is shown at most.
+const PICTURE_HIGH: f32 = 96.0;
+const PICTURE_WIDE: f32 = 200.0;
 
 /// How much of a long text the clipboard's box draws, in characters.
 const BOX_SHOWS: usize = 600;
@@ -515,7 +519,7 @@ pub(super) fn clipboard(make: &Make<'_>) -> Vec<Node> {
             )
             .with_icon(icon::CLIPBOARD),
         );
-    } else if !held.text.is_empty() {
+    } else if !held.text.is_empty() && !make.s.device.browser {
         out.push(Node::text("clipboard:text", clean(&held.text), Prose::Body));
     }
     // A program shares its device's own clipboard; a page may not be let at it.
@@ -540,15 +544,26 @@ pub(super) fn clipboard(make: &Make<'_>) -> Vec<Node> {
         );
         out.push(
             send.with_icon(icon::CLIPBOARD)
-                .disabled_if(written.is_empty())
+                .disabled_if(!make.s.copy_written)
                 .sharing(150.0),
         );
     }
     let own = make.s.page_tools.iter();
-    out.extend(own.filter(|tool| tool.card == "clipboard").map(|tool| {
+    for tool in own.filter(|tool| tool.card == "clipboard") {
         let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
-        Node::button(format!("tool:{}", tool.id), clean(&tool.name), act).sharing(150.0)
-    }));
+        let button = Node::button(format!("tool:{}", tool.id), clean(&tool.name), act);
+        out.push(button.sharing(150.0));
+        // The picture that was sent stands under what takes it out of sight.
+        if tool.id == "clipboard:clear"
+            && let Some((texture, [w, h])) = make.s.sent_picture()
+        {
+            let wide = (PICTURE_HIGH * w as f32 / h.max(1) as f32).clamp(1.0, PICTURE_WIDE);
+            let name = make.t.t("clipboard.previewAlt");
+            let picture = Node::new("clipboard:sent", name, What::Cover(texture, [w, h]));
+            let row = vec![picture.wide(Width::Own(wide))];
+            out.push(Node::bar("clipboard:sent_row", row));
+        }
+    }
     out
 }
 

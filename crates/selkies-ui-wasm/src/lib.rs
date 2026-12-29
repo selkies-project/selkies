@@ -1088,11 +1088,11 @@ impl WasmUi {
                 truncated,
                 secret,
             } => {
-                self.ui.state.clipboard = ClipboardState {
+                self.ui.state.take_copy(ClipboardState {
                     text,
                     truncated,
                     secret,
-                };
+                });
                 self.ui.mark_dirty();
                 true
             }
@@ -1675,6 +1675,10 @@ pub extern "C" fn selkies_ui_take_commands() -> usize {
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
+        // The page may have shut the interface over the box.
+        wasm_ui
+            .pending_commands
+            .extend(wasm_ui.ui.take_written_copy());
         let bytes =
             serde_json::to_vec(&wasm_ui.pending_commands).unwrap_or_else(|_| b"[]".to_vec());
         wasm_ui.pending_commands.clear();

@@ -22,7 +22,7 @@ import { picksOf, type Session } from './session';
 import type { WasmPageTool } from './wasm-bridge';
 
 /** One of the page's tools with what it does. */
-interface Tool extends WasmPageTool { run: () => void }
+interface Tool extends WasmPageTool { run: (sent: (picture: File) => void) => void }
 
 /** The keys that stay down until pressed again or used. */
 const HELD = [['Control', 'ControlLeft', 'CTRL'], ['Alt', 'AltLeft', 'ALT'], ['Meta', 'MetaLeft', 'WIN']] as const;
@@ -65,13 +65,24 @@ function streamTools({ dashboard: d }: Session): Tool[] {
   return [{ card: 'streams', id: 'stream:midi', name: t('topMenu.midi'), on: d.midi, run: d.toggleMidi }];
 }
 
-/** What puts a picture on the session's clipboard, where it takes pictures. */
+/** The picture put on the session's clipboard last, until it is taken out of sight. */
+let sentPicture: File | null = null;
+
+/** What puts a picture on the session's clipboard, where it takes pictures, and what puts the last one out of sight. */
 function clipboardTools(session: Session): Tool[] {
   if (!session.dashboard.renderable.binaryClipboard || picksOf(session).enable_binary_clipboard !== true) return [];
   return [{
     card: 'clipboard', id: 'clipboard:picture', name: t('clipboard.uploadImage'), on: null,
-    run: () => { pickClipboardImage(sendClipboardImage); },
-  }];
+    run: (sent) => {
+      pickClipboardImage((file) => {
+        if (!sendClipboardImage(file)) return;
+        sentPicture = file;
+        sent(file);
+      });
+    },
+  }, ...(sentPicture ? [{
+    card: 'clipboard', id: 'clipboard:clear', name: t('clipboard.clearImage'), on: null, run: () => { sentPicture = null; },
+  } as const] : [])];
 }
 
 /** The documents the session printed, to print or to save, and the switch that prints each as it arrives. */
@@ -148,13 +159,17 @@ export function pageTools(session: Session): WasmPageTool[] {
  * Uses one of them, or adds or removes a chord of the user's own.
  * @param session The page's state.
  * @param id Its id.
+ * @param sent Told of a picture once it is put on the session's clipboard.
  */
-export function runPageTool(session: Session, id: string): void {
+export function runPageTool(session: Session, id: string, sent: (picture: File) => void): void {
   const [, change, words] = /^chord:(add|remove):(.*)$/.exec(id) ?? [];
   if (words !== undefined) {
     if (change === 'add') session.dashboard.addChord(words);
     else session.dashboard.removeChord(words);
     return;
   }
-  all(session).find((tool) => tool.id === id)?.run();
+  all(session).find((tool) => tool.id === id)?.run(sent);
 }
+
+/** @returns The picture put on the session's clipboard last, for an interface that starts over. */
+export const lastSentPicture = (): File | null => sentPicture;

@@ -37,11 +37,11 @@ import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
 import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/lib/session-token.ts';
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { AppsFeed } from './apps';
-import { CoverFeed } from './cover';
+import { CoverFeed, showSentPicture } from './cover';
 import { figureEvents } from './figures';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 import { applyPick, deviceOf, picksOf, restoreVolume, type Session } from './session';
-import { pageTools, runPageTool } from './page-tools';
+import { lastSentPicture, pageTools, runPageTool } from './page-tools';
 import {
   RUST_SHELL_IDS,
   type RustShellId,
@@ -267,8 +267,18 @@ export class CoreBridge {
     restoreVolume();
     const clipboard = getLastClipboardContent();
     if (clipboard) this.tell({ type: 'clipboard', ...clipboard });
+    const picture = lastSentPicture();
+    if (picture) void this.showSent(picture);
     this.tellFigures();
     this.settle();
+  }
+
+  /** Shows a picture that was put on the session's clipboard, beside what takes it out of sight. */
+  private async showSent(picture: File): Promise<void> {
+    await showSentPicture(this.bridge, picture);
+    if (this.disposed) return;
+    if (this.session) this.tell({ type: 'page_tools', tools: pageTools(this.session) });
+    this.scheduleFrame();
   }
 
   /**
@@ -698,7 +708,7 @@ export class CoreBridge {
       case 'close_page_notice': this.session?.notices.close(stringOr(data) ?? ''); break;
       case 'page_tool':
         if (!session) break;
-        runPageTool(session, stringOr(data) ?? '');
+        runPageTool(session, stringOr(data) ?? '', (picture) => { void this.showSent(picture); });
         this.tell({ type: 'page_tools', tools: pageTools(session) });
         break;
       case 'copy_text': this.copy(stringOr(data) ?? ''); break;

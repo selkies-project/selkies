@@ -23,7 +23,7 @@ use crate::arrange;
 use crate::batch::UiFrame;
 use crate::contract::{ConnectionStatus, DisplayMode, UiCommand, UiShellId};
 use crate::draw::{Canvas, CpuSurface};
-use crate::field::FieldView;
+use crate::field::{CLIPBOARD_BOX, FieldView};
 use crate::font;
 use crate::input::{
     DisplayMetrics, FocusCandidate, InputSource, KeyCode, Modifiers, MouseButton, NavDir,
@@ -499,6 +499,7 @@ impl SelkiesUi {
             size: self.look.body(),
             ink: format!("#{:02x}{:02x}{:02x}", ink.r, ink.g, ink.b),
             secret,
+            fixed: editing.id == CLIPBOARD_BOX && self.state.clipboard.truncated,
             lines,
             right_to_left: self.state.locale.is_rtl(),
             touch: self.metrics.touch,
@@ -877,7 +878,7 @@ impl SelkiesUi {
             self.state.apps.selected_app.clone(),
             self.state.files.cwd.clone(),
         );
-        let out = match input {
+        let mut out = match input {
             UiInput::Resize(metrics) => {
                 self.metrics = sane(*metrics);
                 self.state.device.touch |= self.metrics.touch;
@@ -973,7 +974,21 @@ impl SelkiesUi {
             self.scrolls.remove("dialog");
         }
         self.rebuild();
+        out.extend(self.take_written_copy());
         out
+    }
+
+    /// The text of the clipboard's box, once, when the user has written in it and left it.
+    pub fn take_written_copy(&mut self) -> Option<UiCommand> {
+        let state = &self.state;
+        let writing = state.editing.as_ref().map(|held| held.id.as_str());
+        if !state.copy_written || (state.dashboard_open && writing == Some(CLIPBOARD_BOX)) {
+            return None;
+        }
+        self.state.copy_written = false;
+        self.dirty = true;
+        let text = self.state.text(CLIPBOARD_BOX).to_owned();
+        Some(UiCommand::SetClipboardText(text))
     }
 
     /// The scrolling region that scrolls for a pointer at `(x, y)`: the one under it, else the one

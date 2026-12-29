@@ -25,9 +25,9 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab,
-    LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageFigures, PageNotice, PageTool,
-    StatsOverlayMode, TelemetrySample, ToastLevel, Told, TransportUse, Unfinished,
+    ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, ClipboardState, FileEntry, FilePrompt,
+    HomeAsk, HubTab, LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageFigures, PageNotice,
+    PageTool, StatsOverlayMode, TelemetrySample, ToastLevel, Told, TransportUse, Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -1428,6 +1428,99 @@ fn the_search_chord_is_the_sessions_while_the_interface_is_shut() {
     assert_eq!(ui.state.modal, ModalKind::CommandPalette);
 }
 
+/// Writes in the clipboard's box as the page's own element has it.
+fn write_in_box(ui: &mut SelkiesUi, text: &str) {
+    let id = "clipboard:box".to_owned();
+    let _ = ui.handle_input(&UiInput::FocusOn { id: id.clone() });
+    let (caret, anchor) = (text.len(), text.len());
+    let sent = ui.handle_input(&UiInput::EditField {
+        id,
+        text: text.to_owned(),
+        caret,
+        anchor,
+    });
+    assert_eq!(sent, Vec::new(), "nothing is sent while it is written in");
+}
+
+#[test]
+fn the_clipboards_box_holds_what_the_session_has_and_sends_what_was_written_as_it_is_left() {
+    let copy = |text: &str| ClipboardState {
+        text: text.to_owned(),
+        ..ClipboardState::default()
+    };
+    let focus = |ui: &mut SelkiesUi, id: &str| ui.handle_input(&UiInput::FocusOn { id: id.into() });
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 4);
+        ui.state.device.browser = true;
+        ui.state.take_copy(copy("one\ntwo"));
+        ui.rebuild();
+        let _ = focus(&mut ui, "clipboard:box");
+        let field = ui.field().expect("written in");
+        assert_eq!((field.text.as_str(), field.fixed), ("one\ntwo", false));
+        let left = focus(&mut ui, "set:clipboard_send");
+        assert_eq!(left, Vec::new(), "{look}: left as it was");
+
+        write_in_box(&mut ui, "one\ntwo and more");
+        let left = focus(&mut ui, "set:clipboard_send");
+        let sent = |text: &str| vec![UiCommand::SetClipboardText(text.to_owned())];
+        assert_eq!(left, sent("one\ntwo and more"), "{look}");
+        assert_eq!(focus(&mut ui, "clipboard:box"), Vec::new(), "{look}: once");
+
+        // The page shuts the interface without an input of its own.
+        write_in_box(&mut ui, "shut over");
+        ui.toggle_beside();
+        let left: Vec<_> = ui.take_written_copy().into_iter().collect();
+        assert_eq!(left, sent("shut over"), "{look}");
+
+        // A copy made in the session takes the place of what was being written.
+        ui.toggle_beside();
+        write_in_box(&mut ui, "stale");
+        ui.state.take_copy(copy("newer"));
+        ui.rebuild();
+        assert_eq!(ui.field().map(|f| f.text).as_deref(), Some("newer"));
+        assert_eq!(focus(&mut ui, "set:clipboard_send"), Vec::new(), "{look}");
+
+        // A part of a longer text is there to be read, and would take the whole one's place.
+        ui.state.take_copy(ClipboardState {
+            truncated: true,
+            ..copy("the start of")
+        });
+        write_in_box(&mut ui, "the start of it");
+        assert!(ui.field().is_some_and(|f| f.fixed), "{look}");
+        assert_eq!(focus(&mut ui, "set:clipboard_send"), Vec::new(), "{look}");
+    }
+}
+
+#[test]
+fn a_picture_sent_to_the_clipboard_is_shown_under_what_takes_it_away() {
+    let tool = |id: &str| PageTool {
+        card: "clipboard".to_owned(),
+        id: id.to_owned(),
+        name: id.to_owned(),
+        ..PageTool::default()
+    };
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let place = format!("{look} {}", preset.as_str());
+            let mut ui = open_at(look, preset.metrics(), 4);
+            ui.state.device.browser = true;
+            ui.state.page_tools = vec![tool("clipboard:picture"), tool("clipboard:clear")];
+            ui.state
+                .register_app_icon("\0picture", 40, 20, vec![255; 40 * 20 * 4]);
+            ui.rebuild();
+            let picture = ui.scene().find("clipboard:sent").expect("shown").rect;
+            let ratio = picture[2] / picture[3];
+            assert!((ratio - 2.0).abs() < 0.01, "{place}: {picture:?}");
+            let away = ui.scene().find("tool:clipboard:clear").expect("offered");
+            assert!(picture[1] >= away.rect[1] + away.rect[3], "{place}");
+            assert!(ui.words().said.iter().any(|w| w.id == "clipboard:sent"));
+            ui.state.page_tools.pop();
+            ui.rebuild();
+            assert!(ui.scene().find("clipboard:sent").is_none(), "{place}");
+        }
+    }
+}
+
 #[test]
 fn a_text_written_in_the_clipboards_box_is_sent_whole() {
     let off = |ui: &SelkiesUi| ui.scene().find("clipboard:send").map(|b| b.node.disabled);
@@ -1440,8 +1533,7 @@ fn a_text_written_in_the_clipboards_box_is_sent_whole() {
             ui.rebuild();
             assert_eq!(off(&ui), Some(true), "{place}");
             let text = "one\n\ttwo\nand a third that is longer than any phone is wide, by far\n";
-            ui.state.set_text("clipboard:box", text);
-            ui.rebuild();
+            write_in_box(&mut ui, text);
             assert_eq!(off(&ui), Some(false), "{place}");
             // What scrolls is cut at the edge of its region on purpose.
             let cut = [LayoutLintKind::FocusOccluded, LayoutLintKind::TextClipped];
