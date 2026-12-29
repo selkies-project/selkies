@@ -5101,11 +5101,11 @@ fn pings(page: &RigPage) -> Vec<Bytes> {
         .collect()
 }
 
-/// The rate a page kept starts its display only where the socket's opening ping was answered
-/// before the first frame, the round trip then the link's floor: with the page's SETTINGS, or
-/// once its pong comes behind them, the running capture then moved to it. One answered later is
-/// the floor still, no video having gone out before the ping. What waited for one page's pong is
-/// not the next one's.
+/// The rate a page kept starts its display only once the socket's opening ping was answered, the
+/// round trip then the link's floor: with the page's SETTINGS, or as its pong comes behind them,
+/// the running capture then moved to it. A frame sent before the pong changes nothing, no video
+/// having gone out before the ping. A rate the steer has begun on stands, and what waited for one
+/// page's pong is not the next one's.
 #[tokio::test]
 async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
     use crate::ws::steer::START_KBPS;
@@ -5130,7 +5130,12 @@ async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
     owner.say(KEPT).await;
     assert_eq!((started(&rig), coded(&rig)), ((Some(2000.0), true), 2000));
 
-    for (sent, handed) in [(false, false), (true, false), (false, true)] {
+    for (sent, steered, handed) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let rig = Rig::new();
         let mut owner = rig.controller().await;
         owner.say(KEPT).await;
@@ -5143,16 +5148,23 @@ async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
         if sent {
             link.lock().note_send(1, 1000, crate::ws::now());
         }
+        if steered {
+            link.lock().link_steer = Some(crate::ws::steer::CongestionSteer::default());
+        }
         if handed {
             link.lock().forget_path();
         }
         let opening = pings(&owner).first().cloned().expect("an opening ping");
         owner.client().note_pong(&opening);
-        let kbps = if sent || handed { START_KBPS } else { 2000.0 };
+        let kbps = if steered || handed {
+            START_KBPS
+        } else {
+            2000.0
+        };
         assert_eq!(
             (started(&rig), coded(&rig)),
             ((Some(kbps), true), kbps as i32),
-            "a frame sent before the pong: {sent}, the display handed on: {handed}"
+            "a frame sent before the pong: {sent}, steered: {steered}, handed on: {handed}"
         );
     }
 }

@@ -537,10 +537,12 @@ impl DisplayLink {
     /// Fold the round trip of a ping written before any video was into the floor. The least
     /// round trip among the first acked frames has the queue the stream opened with in it, and a
     /// floor learned from those alone reads that queue as the path's own. The rate the page kept
-    /// waited for it: the link goes there now, and gives it, where no frame has gone out yet.
+    /// waited for it: the link goes there now, and gives it, unless the steer has begun on a rate
+    /// of its own. A frame that went out meanwhile was written behind the ping and is not in its
+    /// round trip.
     pub fn seed_floor(&mut self, rtt_ms: f64, now: f64) -> Option<f64> {
         self.rtt_floor_ms = Some(self.rtt_floors.observe(rtt_ms, now));
-        let kept = self.kept_kbps.take().filter(|_| !self.has_sent_any_frame);
+        let kept = self.kept_kbps.take().filter(|_| self.link_steer.is_none());
         self.link_kbps = kept.or(self.link_kbps);
         kept
     }
