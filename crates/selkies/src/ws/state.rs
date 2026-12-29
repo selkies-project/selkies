@@ -162,6 +162,14 @@ impl Seeds {
     }
 }
 
+/// The captures of a display that asked for a hardware encoder and came to software, in a row.
+#[derive(Clone, Copy, Debug)]
+pub struct FellBack {
+    pub times: u32,
+    /// When the last one did.
+    pub at: f64,
+}
+
 /// One display's entry: what it streams with and how its page sized it. The link state lives
 /// beside it in `Registry::links`.
 #[derive(Clone, Debug)]
@@ -185,6 +193,9 @@ pub struct DisplayState {
     /// time (`WsService::settle_paced_depth`), and how long on time that takes.
     pub deepened_for_path: Option<f64>,
     pub paced_depth_hold_s: f64,
+    /// Where the display's captures asked for a hardware encoder and came to software, until one
+    /// gets it (`WsService::asks_for_hardware_again`).
+    pub fell_back: Option<FellBack>,
     pub position: String,
     pub video_active: bool,
     pub encoder: String,
@@ -294,6 +305,7 @@ impl DisplayState {
             deepened: false,
             deepened_for_path: None,
             paced_depth_hold_s: crate::ws::server::PACED_DEPTH_HOLD_S,
+            fell_back: None,
             position: "right".into(),
             video_active,
             encoder: seeds.encoder.clone(),

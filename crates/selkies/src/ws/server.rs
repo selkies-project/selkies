@@ -80,7 +80,7 @@ use crate::ws::relay::{
     VIDEO_RELAY_BUDGET_SECONDS, VIDEO_RELAY_LOST_RECOVERY_SECONDS, VideoRelay, cleanup_goes,
 };
 use crate::ws::state::{
-    CaptureInstance, DisplayState, Registry, ServerState, json_f64, json_i64, sanitize,
+    CaptureInstance, DisplayState, FellBack, Registry, ServerState, json_f64, json_i64, sanitize,
     with_live_stream_settings,
 };
 use crate::ws::uplink::Gauge;
@@ -129,6 +129,10 @@ const REPAIR_FLOOR_S: f64 = 1.0;
 /// most the depth stays, so a path that narrows again and again settles deep.
 pub const PACED_DEPTH_HOLD_S: f64 = 10.0;
 pub const PACED_DEPTH_HOLD_MAX_S: f64 = 80.0;
+/// After how many captures in a row that came to software a resize asks for a hardware encoder
+/// only once in `HARDWARE_AGAIN_S`.
+const HARDWARE_REFUSALS: u32 = 3;
+pub const HARDWARE_AGAIN_S: f64 = 60.0;
 
 /// The periods the suites shorten; the defaults are the module's.
 #[derive(Clone, Copy, Debug)]
@@ -603,6 +607,29 @@ impl WsService {
         watch
             .and_then(|w| w.info())
             .is_some_and(|info| info.get("encoder").and_then(Json::as_str) == Some(name))
+    }
+
+    /// Whether a display on software because no hardware encoder opened is to start anew at another
+    /// size, where one may: a driver can refuse a single size, or have had no session left. Where it
+    /// refuses throughout, a resize asks only once `HARDWARE_AGAIN_S` have passed, since each
+    /// refusal costs a start; and where no engine takes the picture's format, none does.
+    fn asks_for_hardware_again(&self, display_id: &str) -> bool {
+        // A capture on Windows looks for its encoder itself as it opens.
+        if self.deps.display.host_monitors() {
+            return false;
+        }
+        let st = self.st.lock();
+        let Some(d) = st.displays.get(display_id).filter(|d| !d.use_cpu) else {
+            return false;
+        };
+        let due = d.fell_back.is_some_and(|fell| {
+            fell.times < HARDWARE_REFUSALS || now() - fell.at >= HARDWARE_AGAIN_S
+        });
+        due && settings().encoder_backends().is_none_or(|backends| {
+            backends
+                .get(codec_for_encoder(&d.encoder))
+                .is_some_and(|served| served.hardware_takes(d.video_fullcolor, d.video_10bit))
+        })
     }
 
     /// A resize reopens a software encoder anyway: a depth it took for pages since gone, or for
@@ -1949,7 +1976,16 @@ impl WsService {
             .wayland_size_screen(w, h, scale, true)
             .await;
         let layout = Layout::new(0, 0, w, h);
-        let alive = self.capture_of(display_id).filter(|c| c.is_capturing());
+        let resized = self
+            .st
+            .lock()
+            .instances
+            .get(display_id)
+            .is_some_and(|i| (i.settings.width, i.settings.height) != (w, h));
+        let anew = resized && self.asks_for_hardware_again(display_id);
+        let alive = self
+            .capture_of(display_id)
+            .filter(|c| c.is_capturing() && !anew);
         let fresh = self.capture_settings(display_id, layout).map(|mut cs| {
             self.settle_depth_on_resize(display_id, &mut cs);
             cs
@@ -3800,6 +3836,14 @@ impl WsService {
                 st.displays.get(display_id).is_some_and(|d| d.deepened),
             )
         };
+        if let Some(d) = self.st.lock().displays.get_mut(display_id) {
+            if !software {
+                d.fell_back = None;
+            } else if current.is_some_and(|c| !c.software) {
+                let times = d.fell_back.map_or(1, |fell| fell.times.saturating_add(1));
+                d.fell_back = Some(FellBack { times, at: now() });
+            }
+        }
         // A session that took its own depth for pages since gone, or for a paced path, keeps
         // it until its capture next starts (`deepen_references`).
         let kept =
@@ -5593,7 +5637,11 @@ impl WsService {
                     ..old.clone()
                 })
             });
-            match fresh.filter(|f| structurally_same(f, &old)) {
+            let kept = fresh.filter(|f| {
+                let resized = (f.width, f.height) != (old.width, old.height);
+                structurally_same(f, &old) && !(resized && self.asks_for_hardware_again(&did))
+            });
+            match kept {
                 Some(mut fresh) => {
                     if self.deps.display.host_monitors() {
                         // The layout names the size asked for; what the monitor makes of it is

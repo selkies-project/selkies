@@ -58,6 +58,8 @@ pub struct FakeCapture {
     pub info: Mutex<Option<StreamInfo>>,
     /// Select the encoder afresh from every start's settings.
     pub reselect_backend: Mutex<bool>,
+    /// The sizes its hardware encoder refuses.
+    pub hardware_refuses: Mutex<fn(i32, i32) -> bool>,
     /// Delay the actual encoder report read.
     pub info_delay: Mutex<Duration>,
     /// Desktop pixels per stream pixel, for a capture that scales.
@@ -78,6 +80,7 @@ impl Default for FakeCapture {
             state: Mutex::new(("running".into(), None)),
             info: Mutex::new(None),
             reselect_backend: Mutex::new(false),
+            hardware_refuses: Mutex::new(|_, _| false),
             info_delay: Mutex::new(Duration::ZERO),
             native_scale: Mutex::new(None),
         }
@@ -167,7 +170,8 @@ impl CaptureHandle for FakeCapture {
         if *self.reselect_backend.lock() {
             let software = settings.use_cpu
                 || settings.encode_node_index == -1
-                || settings.video_bit_depth >= 10;
+                || settings.video_bit_depth >= 10
+                || (self.hardware_refuses.lock())(settings.width, settings.height);
             *self.info.lock() = Some(StreamInfo {
                 info: pixelflux::report::StreamInfo {
                     encoder: if software { "x264" } else { "NVENC" }.into(),

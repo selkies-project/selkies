@@ -485,6 +485,19 @@ pub struct CodecBackends {
     pub cbr_streams: bool,
 }
 
+impl CodecBackends {
+    /// Whether the hardware engine takes a session of this chroma and depth.
+    pub fn hardware_takes(&self, fullcolor: bool, ten_bit: bool) -> bool {
+        let deep = self.ten_bit.hardware.as_ref();
+        match (fullcolor, ten_bit) {
+            (false, false) => self.hardware.is_some(),
+            (true, false) => self.fullcolor.hardware == Some(true),
+            (false, true) => deep.is_some_and(|formats| formats.chroma_420),
+            (true, true) => deep.is_some_and(|formats| formats.chroma_444),
+        }
+    }
+}
+
 /// A value for each side a codec may run on.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Sides<T> {

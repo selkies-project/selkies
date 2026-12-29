@@ -2886,6 +2886,65 @@ fn settled_encoder(name: &str, hardware: bool) -> pixelflux::StreamInfo {
     }
 }
 
+/// Resizes the primary, has its capture tell which encoder it came to, and returns the starts since
+/// `before` and whether the display is on hardware.
+async fn resized_on(rig: &Rig, size: &str) -> (usize, bool) {
+    let capture = rig.primary_capture();
+    let before = capture.count("start");
+    rig.service.handle_resize(size, PRIMARY_DISPLAY).await;
+    settle().await;
+    for _ in 0..2 {
+        let info = capture.info.lock().clone().unwrap();
+        rig.service
+            .publish_stream_info(PRIMARY_DISPLAY, crate::stats::stream_info_message(&info))
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let hardware = capture.info.lock().as_ref().unwrap().info.hardware;
+    (capture.count("start") - before, hardware)
+}
+
+#[tokio::test]
+async fn a_resize_asks_for_the_hardware_encoder_a_size_was_refused() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    *capture.reselect_backend.lock() = true;
+    *capture.hardware_refuses.lock() = |w, _| w == 1600;
+    *capture.info.lock() = Some(settled_encoder("x264", false));
+    let refused = crate::stats::stream_info_message(&settled_encoder("x264", false));
+    rig.service
+        .publish_stream_info(PRIMARY_DISPLAY, refused)
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!capture.info.lock().as_ref().unwrap().info.hardware);
+
+    assert!(resized_on(&rig, "1400x800").await.1, "another size");
+    assert_eq!(resized_on(&rig, "1200x800").await, (0, true), "in place");
+
+    // One that refuses throughout is asked three times in a row, then once a minute.
+    *capture.hardware_refuses.lock() = |_, _| true;
+    *capture.info.lock() = Some(settled_encoder("x264", false));
+    let mut starts = Vec::new();
+    for size in ["1300x800", "1320x800", "1340x800", "1360x800", "1380x800"] {
+        let (more, hardware) = resized_on(&rig, size).await;
+        assert!(!hardware);
+        starts.push(more);
+    }
+    assert_eq!(starts, [1, 2, 2, 0, 0]);
+    advance(crate::ws::server::HARDWARE_AGAIN_S);
+    *capture.hardware_refuses.lock() = |_, _| false;
+    // The second start is for the reference depth, which no probe foretold here.
+    assert_eq!(resized_on(&rig, "1420x800").await, (2, true), "a minute on");
+    assert!(
+        rig.service.st.lock().displays[PRIMARY_DISPLAY]
+            .fell_back
+            .is_none()
+    );
+    reset_clock();
+}
+
 #[tokio::test]
 async fn an_nvenc_planned_capture_that_settles_on_software_restores_one_reference() {
     let rig = Rig::new();

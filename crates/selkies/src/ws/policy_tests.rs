@@ -358,6 +358,32 @@ fn encoder_names_and_their_codecs() {
 }
 
 #[test]
+fn a_hardware_engine_takes_the_formats_its_probe_lists() {
+    let mut s = parse(&[]);
+    s.narrow_encoders(crate::settings::HardwareProbe {
+        encoders: [("h264", "nvenc"), ("h265", "nvenc")].into(),
+        fullcolor: vec!["h264", "h265"],
+        formats: [
+            ("h264", vec!["420-8".to_string(), "444-8".into()]),
+            (
+                "h265",
+                vec!["420-8".into(), "420-10".into(), "444-8".into()],
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let table = s.encoder_backends().unwrap();
+    let takes = |codec| {
+        [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(fullcolor, ten_bit)| table[codec].hardware_takes(fullcolor, ten_bit))
+    };
+    assert_eq!(takes("h264"), [true, true, false, false]);
+    assert_eq!(takes("h265"), [true, true, true, false]);
+    assert_eq!(takes("vp8"), [false; 4]);
+}
+
+#[test]
 fn the_encode_node_and_the_backends_the_host_serves() {
     use crate::settings::AUTO_ENCODE_NODE;
     assert_eq!(parse(&[]).encode_node_index(), Some(AUTO_ENCODE_NODE));
