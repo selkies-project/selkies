@@ -17,7 +17,9 @@
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
 //! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
 //! first time the whole frame, then only what changed. A refresh compressing past its byte limit is
-//! skipped and its region left to the video until it changes again. Where the GPU holds the
+//! skipped and its region left to the video until it changes again. Damage cancels a refresh
+//! and brings all its tiles back for another try. If that retry is too large, the worker tries
+//! the change alone when it fits in one tile, using the pixels it already has. Where the GPU holds the
 //! frames, the rectangle is read back in bands, one a render tick that changed nothing
 //! ([`StillRead`]): the renderer draws the next frame only once the band before it crossed, so a
 //! band bounds what a refresh can cost a change arriving meanwhile, and that change gives the
@@ -144,9 +146,13 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
-/// A refresh for the encode thread, with the bands its pixels are still to be read from, in order,
-/// where the GPU held the frame.
-type Asked = (Job, Option<mpsc::Receiver<GpuReadback>>);
+/// A refresh for the encode thread, its readback bands where the GPU held the frame, and the
+/// change to try alone if the whole retry is too large.
+type Asked = (
+    Job,
+    Option<mpsc::Receiver<GpuReadback>>,
+    Option<Rectangle<i32, Physical>>,
+);
 
 /// The rectangle of a refresh to read off the GPU, for the thread that renders: it reads
 /// [`next_band`](Self::next_band) from a frame that changed nothing since the refresh was asked
@@ -201,10 +207,12 @@ impl Drop for StillRead {
 /// A refresh's tiles: where each lies in the frame, and its PNG.
 type Encoded = Vec<(Rectangle<i32, Physical>, Vec<u8>)>;
 
-/// What a refresh came to: its tiles, or none where damage canceled it or it was too large.
+/// What a refresh came to, including any change that fit on its own.
 struct Done {
     stamp: u32,
     tiles: Option<Encoded>,
+    /// Damage before collection still cancels the whole retry, even if its small change fit.
+    over_budget: bool,
 }
 
 /// A refresh in flight: the frame it was read from, its tiles, and the flag that cancels it.
@@ -227,6 +235,8 @@ pub struct StillRefresh {
     stamp: u32,
     last_change: Instant,
     last_refresh: Option<Instant>,
+    /// The frame of the first canceled refresh whose tiles we are trying again.
+    retry_since: Option<u32>,
     in_flight: Option<InFlight>,
     /// A finished refresh taken off the worker ahead of `collect` (`settle`).
     ready: Option<Done>,
@@ -253,6 +263,7 @@ impl StillRefresh {
             stamp: 0,
             last_change: Instant::now(),
             last_refresh: None,
+            retry_since: None,
             in_flight: None,
             ready: None,
             worker: None,
@@ -357,6 +368,7 @@ impl StillRefresh {
 
     /// Give the refresh in flight up: it finishes for no one.
     fn abandon(&mut self) {
+        self.retry_since = None;
         if let Some(job) = self.in_flight.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -422,14 +434,15 @@ impl StillRefresh {
         let Some(job) = self.in_flight.take() else {
             return;
         };
-        let Some(tiles) = done.tiles else {
-            // Too large stays to the video; a canceled one was reached by damage, which marked
-            // its blocks, but its other tiles were never covered.
-            if job.cancel.load(Ordering::Relaxed) {
-                for tile in job.tiles {
-                    self.blocks(tile).for_each(|i| self.dirty[i] = true);
-                }
+        if (done.tiles.is_none() || done.over_budget) && job.cancel.load(Ordering::Relaxed) {
+            self.retry_since.get_or_insert(job.stamp);
+            for tile in job.tiles {
+                self.blocks(tile).for_each(|i| self.dirty[i] = true);
             }
+            return;
+        }
+        self.retry_since = None;
+        let Some(tiles) = done.tiles else {
             return;
         };
         for (rect, png) in tiles {
@@ -492,7 +505,7 @@ impl StillRefresh {
     /// blocks dirty no more.
     #[expect(clippy::type_complexity, reason = "one caller's pair")]
     fn plan(&mut self) -> Option<(Rectangle<i32, Physical>, Vec<Rectangle<i32, Physical>>)> {
-        let rect = self.dirty_bounds()?;
+        let rect = self.bounds((0..self.dirty.len()).filter(|&i| self.dirty[i]))?;
         // Rows of whole blocks, and a picture wider than a tile of one block row cut across.
         let rows = ((TILE_PIXELS / rect.size.w.max(1) / BLOCK).max(1) * BLOCK)
             .min(in_blocks(rect.size.h) * BLOCK);
@@ -550,6 +563,12 @@ impl StillRefresh {
     /// Hand `job` to the encode thread as the refresh in flight, its pixels in `bands` where the
     /// GPU holds them.
     fn start(&mut self, job: Job, bands: Option<mpsc::Receiver<GpuReadback>>, now: Instant) {
+        let change = self.retry_since.and_then(|since| {
+            let age = job.stamp.wrapping_sub(since);
+            let blocks = job.tiles.iter().flat_map(|&tile| self.blocks(tile));
+            self.bounds(blocks.filter(|&i| job.stamp.wrapping_sub(self.changed_at[i]) < age))
+                .filter(|r| i64::from(r.size.w) * i64::from(r.size.h) <= i64::from(TILE_PIXELS))
+        });
         let in_flight = InFlight {
             stamp: job.stamp,
             tiles: job.tiles.clone(),
@@ -558,17 +577,17 @@ impl StillRefresh {
         let (tx, _) = self
             .worker
             .get_or_insert_with(|| spawn_worker(self.max_bytes));
-        if tx.send((job, bands)).is_ok() {
+        if tx.send((job, bands, change)).is_ok() {
             self.in_flight = Some(in_flight);
             self.last_refresh = Some(now);
         }
     }
 
-    /// The bounding rectangle of the dirty blocks, within the frame.
-    fn dirty_bounds(&self) -> Option<Rectangle<i32, Physical>> {
+    /// The bounding rectangle of the given blocks, within the frame.
+    fn bounds(&self, blocks: impl Iterator<Item = usize>) -> Option<Rectangle<i32, Physical>> {
         let cols = self.cols.max(1);
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-        for (i, _) in self.dirty.iter().enumerate().filter(|(_, d)| **d) {
+        for i in blocks {
             let (x, y) = (i % cols, i / cols);
             x0 = x0.min(x);
             y0 = y0.min(y);
@@ -609,11 +628,24 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
     let _ = std::thread::Builder::new()
         .name("pxf-still".into())
         .spawn(move || {
-            while let Ok((mut job, bands)) = job_rx.recv() {
+            while let Ok((mut job, bands, change)) = job_rx.recv() {
                 let read = bands.is_none_or(|bands| gather(&mut job, &bands));
                 let start = Instant::now();
-                let tiles = read.then(|| encode(&job, max_bytes)).flatten();
-                let r = job.rect;
+                let result = if read {
+                    encode(&job, max_bytes)
+                } else {
+                    Err(Skip::Unavailable)
+                };
+                let over_budget = matches!(result, Err(Skip::OverBudget));
+                let mut r = job.rect;
+                let tiles = if over_budget && let Some(tile) = change {
+                    job.tiles.clear();
+                    job.tiles.push(tile);
+                    r = tile;
+                    encode(&job, max_bytes).ok()
+                } else {
+                    result.ok()
+                };
                 match &tiles {
                     Some(t) => crate::log::debug!(
                         "[Still] Refresh of {}x{} at {},{}: {} tiles, {} bytes, encoded in {:.1} ms.",
@@ -633,8 +665,10 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                         r.loc.y,
                         if job.cancel.load(Ordering::Relaxed) {
                             "the picture changed under it"
+                        } else if over_budget {
+                            "past its bound"
                         } else {
-                            "past its bound, or not to be read"
+                            "could not read or encode it"
                         }
                     ),
                 }
@@ -642,6 +676,7 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                     .send(Done {
                         stamp: job.stamp,
                         tiles,
+                        over_budget,
                     })
                     .is_err()
                 {
@@ -724,10 +759,17 @@ fn tile_png(w: usize, h: usize, data: &[u8], palette: Option<&[u8]>) -> Option<V
     Some(png)
 }
 
-/// A job's tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
+/// Why a refresh produced no tiles.
+#[derive(Debug)]
+enum Skip {
+    Unavailable,
+    OverBudget,
+}
+
+/// A job's tiles as PNGs, subject to the combined limit on the final files.
 /// When a full palette accounts for at least half the indexed file, also encode RGB
 /// and keep the smaller file. This covers sparse tiles even on a large desktop.
-fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
+fn encode(job: &Job, max_bytes: usize) -> Result<Encoded, Skip> {
     let tiles: Option<Vec<_>> = job
         .tiles
         .par_iter()
@@ -775,10 +817,13 @@ fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
             Some((*tile, png))
         })
         .collect();
-    tiles.filter(|t| {
-        !job.cancel.load(Ordering::Relaxed)
-            && t.iter().map(|(_, p)| p.len()).sum::<usize>() <= max_bytes
-    })
+    let tiles = tiles
+        .filter(|_| !job.cancel.load(Ordering::Relaxed))
+        .ok_or(Skip::Unavailable)?;
+    if tiles.iter().map(|(_, p)| p.len()).sum::<usize>() > max_bytes {
+        return Err(Skip::OverBudget);
+    }
+    Ok(tiles)
 }
 
 #[cfg(test)]
@@ -916,10 +961,10 @@ mod tests {
                 }
             }
             let bytes = encoded.iter().map(|(_, png)| png.len()).sum::<usize>();
-            assert!(encode(&job, bytes).is_some());
-            assert!(encode(&job, bytes - 1).is_none());
+            assert!(encode(&job, bytes).is_ok());
+            assert!(matches!(encode(&job, bytes - 1), Err(Skip::OverBudget)));
             job.cancel.store(true, Ordering::Relaxed);
-            assert!(encode(&job, bytes).is_none());
+            assert!(matches!(encode(&job, bytes), Err(Skip::Unavailable)));
         }
     }
 
@@ -975,7 +1020,10 @@ mod tests {
         };
         let encoded = encode(&job, PALETTE_BYTES).unwrap();
         assert_eq!(encoded[0].1[25], 2);
-        assert!(encode(&job, encoded[0].1.len() - 1).is_none());
+        assert!(matches!(
+            encode(&job, encoded[0].1.len() - 1),
+            Err(Skip::OverBudget)
+        ));
     }
 
     #[test]
@@ -1148,9 +1196,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_refresh_past_its_bound_is_left_to_the_video() {
-        let (w, h) = (1920, 1080);
+    fn noise(w: i32, h: i32) -> Vec<u8> {
         let mut noise = vec![0u8; (w * h * 4) as usize];
         let mut x = 0x9e37_79b9u32;
         for b in &mut noise {
@@ -1159,6 +1205,66 @@ mod tests {
             x ^= x << 5;
             *b = x as u8;
         }
+        noise
+    }
+
+    /// Each change lands after the worker finishes but before its result is collected.
+    fn retry_after_damage(changes: &[Rectangle<i32, Physical>]) -> Vec<[u16; 4]> {
+        let (w, h) = (768, 512);
+        let mut frame = noise(w, h);
+        let mut still = StillRefresh::with_max_mib(1);
+        let t = Instant::now();
+        still.frame(w, h, None, None, false, t);
+        let mut t = t + STILL_AFTER;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        for &change in changes {
+            for y in change.loc.y..change.loc.y + change.size.h {
+                let at = ((y * w + change.loc.x) * 4) as usize;
+                frame[at..at + change.size.w as usize * 4].fill(0);
+            }
+            assert!(
+                still
+                    .frame(w, h, Some(&[change]), None, false, t)
+                    .is_empty()
+            );
+            t += REFRESH_EVERY;
+            still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+            still.settle();
+        }
+        let updates = still.frame(w, h, Some(&[]), None, false, t);
+        assert!(!still.wants_pixels(t + REFRESH_EVERY));
+        for (i, update) in updates.iter().enumerate() {
+            assert!(
+                matches!(update, StillUpdate::Tile { more, .. } if *more == (i + 1 < updates.len()))
+            );
+        }
+        tiles_of(&updates, &frame, w)
+    }
+
+    #[test]
+    fn a_small_change_survives_a_retry_that_is_still_too_large() {
+        assert_eq!(
+            retry_after_damage(&[rect(51, 70, 1, 1)]),
+            [[48, 64, 16, 16]]
+        );
+    }
+
+    #[test]
+    fn a_retry_that_now_fits_covers_the_whole_picture() {
+        assert_eq!(area(&retry_after_damage(&[rect(0, 0, 768, 80)])), 768 * 512);
+    }
+
+    #[test]
+    fn damage_before_the_small_tile_is_collected_retries_the_whole_picture() {
+        let changes = [rect(51, 70, 1, 1), rect(0, 96, 768, 80)];
+        assert_eq!(area(&retry_after_damage(&changes)), 768 * 512);
+    }
+
+    #[test]
+    fn a_refresh_past_its_bound_is_left_to_the_video() {
+        let (w, h) = (1920, 1080);
+        let mut noise = noise(w, h);
         let px = Some(StillPixels {
             data: &noise,
             stride: (w * 4) as usize,
