@@ -105,11 +105,16 @@ pub fn check_for_one_user(path: &Path, others: Others) -> io::Result<()> {
     }
 }
 
-/// The state directory of this user, `%LOCALAPPDATA%\Selkies`, made where missing and closed to
-/// every other account: the certificate and its key, the print spool, and the saved display layout.
+/// The variable that names another state directory, for a server that is to leave nothing in the
+/// profile.
+pub const STATE_VARIABLE: &str = "SELKIES_DATA_DIR";
+
+/// The state directory of this user, `%LOCALAPPDATA%\Selkies` or the one [`STATE_VARIABLE`] names,
+/// made where missing and closed to every other account: the certificate and its key, the print spool,
+/// and the saved display layout.
 ///
 /// # Errors
-/// The environment names no profile, or the folder is another account's or cannot be closed.
+/// The environment names no profile, or no whole path, or the folder is another account's or cannot be closed.
 pub fn state_dir() -> io::Result<PathBuf> {
     let dir = state_dir_in(|name| std::env::var_os(name)).ok_or_else(|| {
         io::Error::new(
@@ -117,12 +122,25 @@ pub fn state_dir() -> io::Result<PathBuf> {
             "neither LOCALAPPDATA nor USERPROFILE names a folder",
         )
     })?;
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{STATE_VARIABLE} is to begin with a drive: {}",
+                dir.display()
+            ),
+        ));
+    }
     private_dir(&dir)?;
     Ok(dir)
 }
 
-/// Where the state directory is in the environment `get` reads, made or not.
+/// Where the state directory is in the environment `get` reads, made or not. One that is named is
+/// given as it is written, so that a name which is no whole path is not passed over for the profile.
 pub fn state_dir_in(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(named) = get(STATE_VARIABLE).filter(|named| !named.is_empty()) {
+        return Some(PathBuf::from(named));
+    }
     let folder = |name: &str| get(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
     let local = folder("LOCALAPPDATA")
         .or_else(|| folder("USERPROFILE").map(|home| home.join("AppData").join("Local")))?;
@@ -428,6 +446,16 @@ mod tests {
         );
         assert_eq!(of(&[("USERPROFILE", r"C:\Users\u")]), Some(local));
         assert_eq!(of(&[("LOCALAPPDATA", "")]), None);
+        let named = |named: &str| {
+            state_dir_in(|name| match name {
+                STATE_VARIABLE => Some(named.into()),
+                "LOCALAPPDATA" => Some(r"C:\l".into()),
+                _ => None,
+            })
+        };
+        for (name, dir) in [(r"D:\s", r"D:\s"), ("s", "s"), ("", r"C:\l\Selkies")] {
+            assert_eq!(named(name), Some(PathBuf::from(dir)));
+        }
         assert_eq!(of(&[("LOCALAPPDATA", r"\etc")]), None);
         assert_eq!(of(&[]), None);
     }

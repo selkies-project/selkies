@@ -191,6 +191,16 @@ The server ends in order on Ctrl-C, when its console closes, and when Windows si
 
 What the server keeps is in `%LOCALAPPDATA%\Selkies`, which no account but yours, SYSTEM, and the Administrators may open: the self-signed certificate and its key, the password that `selkies service password` asked for (`password.txt`), the models set up for [Pelorus](usage.md#pelorus) with their keys (`pelorus.json`) and the agents let in (`pelorus-agents.json`), the logs of a server the service started, the print spool, and the saved display layout. `rtc.json`, the file of `--rtc-config-json`, is looked for there too.
 
+The variable `SELKIES_DATA_DIR` names another folder for all of it, from its drive on, such as one beside a program you run without installing it:
+
+```
+set SELKIES_DATA_DIR=D:\selkies\data
+selkies.exe service password
+selkies.exe --port 8080
+```
+
+Every command of `selkies.exe` goes by it, so set it for `service forget` too. For a server the service starts, set it in the environment settings of the user; the installer's removal clears the usual folder alone. The folder is closed to other accounts, which takes NTFS: on a stick without it the server keeps nothing, and says so. The printer of `printer install` prints into the usual folder.
+
 The server removes what an earlier one left that was ended by force: it puts the display layout back as it starts, and an upload that stopped halfway, `.selkies-upload-` and a number, goes with the next upload into the same folder once it is a day old.
 
 A file with a secret in it that another account may read, change, or owns is refused: the password file, a `--tokens-file`, a TLS key, and an RTC configuration file, which may name the login of a TURN server. So is a certificate that another account may change or owns. Files made at the root of a drive let every signed-in account change them, and files made in Program Files let every account read them. Take the inherited rights away and grant your own:

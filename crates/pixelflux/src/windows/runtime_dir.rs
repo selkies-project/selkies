@@ -15,12 +15,16 @@ pub fn path() -> String {
     fallback().to_string_lossy().into_owned()
 }
 
-/// `%LOCALAPPDATA%\selkies`, else a folder of that name under the user's temporary one.
+/// The folder the server keeps its state in: the one `SELKIES_DATA_DIR` names, or
+/// `%LOCALAPPDATA%\Selkies`, else a folder of that name under the user's temporary one.
 pub fn fallback() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|dir| !dir.is_empty())
+    let folder = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
+    if let Some(named) = folder("SELKIES_DATA_DIR") {
+        return PathBuf::from(named);
+    }
+    folder("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("selkies")
+        .join("Selkies")
 }
 
 /// Make `dir` where it is missing.
