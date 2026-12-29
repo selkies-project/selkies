@@ -1629,6 +1629,7 @@ impl VideoRelay {
                 .await
             {
                 Ok(()) => {
+                    self.client.ping_opening_frame();
                     let gauged = {
                         let inner = self.inner.lock();
                         if !inner.stopped && video_header(&data).is_some() {

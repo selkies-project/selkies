@@ -1361,6 +1361,22 @@ impl Client {
         self.flight.lock().open();
     }
 
+    /// Ping behind a video frame just written, while the path is being opened and no stamp has
+    /// counted any of it: its pong counts what went before it for a page that has not acked yet,
+    /// or never does (`Flight::arrived`).
+    pub fn ping_opening_frame(&self) {
+        let Some(through) = self.flight.lock().uncounted() else {
+            return;
+        };
+        let me = self.me.clone();
+        self.ping_apart_answered(Box::new(move |_| {
+            if let Some(client) = me.upgrade() {
+                client.flight.lock().arrived(through);
+                client.flight_wake.notify_one();
+            }
+        }));
+    }
+
     /// An ack of the page's carried no stamp (`Flight::stamps_nothing`).
     pub fn stamps_nothing(&self) {
         self.flight.lock().stamps_nothing();

@@ -84,7 +84,8 @@
 //! belongs to is opened as TCP opens one (`Flight::open`): `FLIGHT_OPENING_BYTES` in flight, and
 //! as many more as the page has counted since, which doubles with each round trip of a path that
 //! carries the stream. One frame goes with none in flight, however large. A path read late ends
-//! it, as do `FLIGHT_UNANSWERED_S` and an ack that stamps nothing.
+//! it, as do `FLIGHT_UNANSWERED_S` and an ack that stamps nothing. A page that has not stamped yet,
+//! or never acks, is counted for by the pongs of pings written behind its frames (`arrived`).
 //!
 //! A queue that builds slowly, under a path carrying most of the stream, is left to the
 //! display's congestion steer, which reads it over its own windows.
@@ -347,6 +348,8 @@ pub struct Flight {
     /// What was written when the path began to be opened, and when the first bulk frame after
     /// that went (`open`); `None` once it is open.
     opening: Option<(u64, Option<f64>)>,
+    /// How far a pong has said that what was written has reached the page (`arrived`).
+    ponged: u64,
 }
 
 /// Where a stream's frame ids stand after they started over.
@@ -387,6 +390,17 @@ impl Flight {
         self.opening = None;
     }
 
+    /// How much was written so far, where the path is being opened and no stamp of the page's
+    /// has counted any of it: a ping behind it says when it arrived (`arrived`).
+    pub fn uncounted(&self) -> Option<u64> {
+        (self.opening.is_some() && !self.trusted).then_some(self.written)
+    }
+
+    /// The pong of a ping written behind the first `through` bytes came.
+    pub fn arrived(&mut self, through: u64) {
+        self.ponged = self.ponged.max(through);
+    }
+
     /// Whether the opening allowance has no room for `more` bytes at `now`. With no bulk frame in
     /// flight one goes whatever its size: nothing would be counted meanwhile, so no wait would
     /// make room for it.
@@ -394,10 +408,11 @@ impl Flight {
         let Some((from, Some(began))) = self.opening else {
             return false;
         };
-        if self.delivered >= self.bulk_written {
+        let arrived = self.delivered.max(self.ponged);
+        if arrived >= self.bulk_written {
             return false;
         }
-        let counted = from.max(self.delivered);
+        let counted = from.max(arrived);
         now - began <= FLIGHT_UNANSWERED_S
             && self.written - counted + more as u64 > FLIGHT_OPENING_BYTES + (counted - from)
     }
@@ -2340,6 +2355,24 @@ mod tests {
             flight.clear(2.0, FLIGHT_LATE_S, true),
             "acks without a stamp"
         );
+    }
+
+    #[test]
+    fn a_page_that_never_counts_is_sent_what_its_pongs_say_has_arrived() {
+        let mut flight = Flight::default();
+        assert_eq!(flight.uncounted(), None);
+        flight.open();
+        flight.wrote(60_000, 1.0, true, Some(1), true, false);
+        let first = flight.uncounted().unwrap();
+        flight.wrote(4_000, 1.02, true, Some(2), false, false);
+        assert!(!flight.would_clear(1.03, 8_192));
+        flight.arrived(first);
+        assert!(flight.would_clear(1.04, 100_000), "as many more");
+        assert!(!flight.would_clear(1.04, 130_000));
+        flight.arrived(flight.uncounted().unwrap());
+        assert!(flight.would_clear(1.05, 1_000_000), "none in flight");
+        flight.stamps_nothing();
+        assert_eq!(flight.uncounted(), None);
     }
 
     #[test]
