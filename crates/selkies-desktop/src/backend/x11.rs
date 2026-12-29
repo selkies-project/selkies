@@ -1339,6 +1339,7 @@ impl X11Backend {
                 | xproto::EventMask::LEAVE_WINDOW
                 | xproto::EventMask::KEY_PRESS
                 | xproto::EventMask::KEY_RELEASE
+                | xproto::EventMask::FOCUS_CHANGE
                 | xproto::EventMask::STRUCTURE_NOTIFY,
         ) else {
             return;
@@ -2068,6 +2069,20 @@ impl X11Backend {
             XEvent::KeyRelease(e) => {
                 let surface = self.surface_of(e.event);
                 self.push_keysym(surface, e.detail, modifiers_of(e.state), false);
+            }
+            XEvent::FocusIn(e) => {
+                if e.detail != xproto::NotifyDetail::POINTER
+                    && let surface @ SurfaceId::Window(_) = self.surface_of(e.event)
+                {
+                    self.events.push(Event::KeyboardEnter { surface });
+                }
+            }
+            XEvent::FocusOut(e) => {
+                if e.detail != xproto::NotifyDetail::POINTER
+                    && let surface @ SurfaceId::Window(_) = self.surface_of(e.event)
+                {
+                    self.events.push(Event::KeyboardLeave { surface });
+                }
             }
             XEvent::ClientMessage(e) if e.type_ == self.atoms.XdndStatus => {
                 let data = e.data.as_data32();

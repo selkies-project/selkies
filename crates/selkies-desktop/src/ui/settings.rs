@@ -988,11 +988,13 @@ impl SettingsState {
     }
 
     /// Focuses a text field with `text`, placing the caret at the end and
-    /// resetting the blink phase to visible.
+    /// resetting the blink phase to visible and horizontal scroll to 0.
     fn focus_field(&mut self, field: Field, text: String, now: Instant) {
         self.caret = text.len();
         self.focus = Some(field);
         self.editing = text;
+        self.field_scroll = 0;
+        self.field_text_w = 0;
         self.reset_caret_blink(now);
     }
 
@@ -5638,5 +5640,57 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(d.settings.caret, long.len());
+    }
+
+    #[test]
+    fn switching_fields_after_scrolling_resets_scroll_before_click() {
+        let mut d = Desktop::load(false);
+        d.settings.id = Some(1);
+        d.settings.geometry = Geometry {
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1,
+            configured: true,
+        };
+        d.settings.page = Page::Panel;
+        let long = "START_/usr/local/bin/very-long-icon-path-that-scrolls-past-the-right-edge_END";
+        d.config.start_icon = Some(long.to_string());
+        d.config.start_label = Some("Apps".to_string());
+
+        let icon_rect = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.action == Action::Focus(Field::StartIcon))
+            .expect("start icon field")
+            .rect;
+        let label_rect = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.action == Action::Focus(Field::StartLabel))
+            .expect("start label field")
+            .rect;
+
+        click_at(
+            &mut d,
+            f64::from(icon_rect.x + FIELD_TEXT_PAD),
+            f64::from(icon_rect.y + 4),
+            Button::Left,
+            Instant::now(),
+        );
+        key_at(&mut d, Key::End, Instant::now());
+        assert!(d.settings.field_scroll > 0);
+
+        // Clicking the left edge of a different, short field must place the
+        // caret at byte 0 rather than using the previous field's scroll offset.
+        click_at(
+            &mut d,
+            f64::from(label_rect.x + FIELD_TEXT_PAD),
+            f64::from(label_rect.y + 4),
+            Button::Left,
+            Instant::now(),
+        );
+        assert_eq!(d.settings.focus, Some(Field::StartLabel));
+        assert_eq!(d.settings.field_scroll, 0);
+        assert_eq!(d.settings.caret, 0);
     }
 }
