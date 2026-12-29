@@ -132,6 +132,11 @@ pub struct FullAgent {
     nomination: Option<(SocketAddr, SocketAddr, Protocol, Vec<u8>)>,
 }
 
+/// How long a relayed pair leaves a direct one to answer. A selected pair stays, so a relay is not
+/// taken at once; `rtc_ice` waits longer where the relayed
+/// pair's own round trip is long, up to its two seconds.
+const RELAY_WAIT: Duration = Duration::from_millis(500);
+
 impl FullAgent {
     fn new(
         now: Instant,
@@ -158,6 +163,10 @@ impl FullAgent {
             // A browser hides its host candidates behind mDNS, so its direct path usually
             // arrives as peer-reflexive and must not wait a second to be nominated.
             prflx_acceptance_min_wait: Some(Duration::ZERO),
+            // Behind a router the page's address is the one its candidate names. A better pair, on
+            // the same network, has answered by the time this one can.
+            srflx_acceptance_min_wait: Some(Duration::ZERO),
+            relay_acceptance_min_wait: Some(RELAY_WAIT),
             ..AgentConfig::default()
         };
         let agent = Agent::new(now, Arc::new(config), stun::crypto()).map_err(|e| e.to_string())?;

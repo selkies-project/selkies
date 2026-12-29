@@ -713,6 +713,54 @@ fn a_dtls_handshake_and_a_record_each_way_succeed_under_every_suite() {
     }
 }
 
+/// A server told its transport has proven the client's address answers the first ClientHello
+/// with its ServerHello, one round trip sooner than the HelloVerifyRequest it sends otherwise.
+#[test]
+fn a_server_over_a_checked_path_answers_the_first_hello_with_its_own() {
+    const HELLO_VERIFY_REQUEST: u8 = 3;
+    const SERVER_HELLO: u8 = 2;
+    /// The record header, which the handshake message's type follows.
+    const RECORD_HEADER: usize = 13;
+
+    let client_addr = SocketAddr::from(([127, 0, 0, 1], 4444));
+    let server_addr = SocketAddr::from(([127, 0, 0, 1], 4445));
+    let suite = CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256;
+    for (skip, answer) in [(false, HELLO_VERIFY_REQUEST), (true, SERVER_HELLO)] {
+        let provider: Arc<dyn RTCCryptoProvider> = Arc::new(AwsLcProvider::new());
+        let certificate =
+            Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())
+                .unwrap();
+        let config = ConfigBuilder::default()
+            .with_crypto_provider(provider)
+            .with_cipher_suites(vec![suite])
+            .with_certificates(vec![certificate])
+            .with_skip_hello_verify(skip)
+            .build(false, None)
+            .unwrap();
+        let mut server = Endpoint::new(server_addr, TransportProtocol::UDP, Some(Arc::new(config)));
+        let mut client = Endpoint::new(client_addr, TransportProtocol::UDP, None);
+        client
+            .connect(Instant::now(), server_addr, dtls_config(suite, true), None)
+            .unwrap();
+        deliver(&mut client, &mut server, client_addr);
+        let first = server.poll_transmit().expect("the server answers");
+        assert_eq!(first.message[RECORD_HEADER], answer, "skip {skip}");
+        client
+            .read(Instant::now(), server_addr, None, first.message)
+            .unwrap();
+        let (mut client_done, mut server_done) = (false, false);
+        for _ in 0..32 {
+            client_done |= deliver(&mut server, &mut client, server_addr)
+                .iter()
+                .any(|event| matches!(event, EndpointEvent::HandshakeComplete));
+            server_done |= deliver(&mut client, &mut server, client_addr)
+                .iter()
+                .any(|event| matches!(event, EndpointEvent::HandshakeComplete));
+        }
+        assert!(client_done && server_done, "skip {skip}: no handshake");
+    }
+}
+
 /// A client that offers no AES-GCM SRTP profile is given SRTP_AES128_CM_HMAC_SHA1_80 by a
 /// server offering Selkies' three, and the keys both sides export from the handshake carry
 /// RTP and RTCP each way: the profile's whole path, AES-CM keystream included, on this
