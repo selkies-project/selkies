@@ -429,7 +429,9 @@ pub(super) fn gamepads_rows(make: &Make<'_>) -> Vec<Node> {
             .with_hint(make.t.t("sections.gamepads.rumbleTitle"))
             .sharing(200.0),
         );
-        for pad in &s.live_gamepads {
+        // The one that is drawn on a phone's screen is seen there.
+        let drawn = s.device.mobile && s.touch_gamepad_open;
+        for pad in s.live_gamepads.iter().filter(|_| !drawn) {
             let number = (pad.index + 1).to_string();
             let name = if pad.name.is_empty() {
                 make.t
@@ -443,12 +445,13 @@ pub(super) fn gamepads_rows(make: &Make<'_>) -> Vec<Node> {
                 What::Pad(Box::new(pad.clone())),
             ));
         }
-        if s.live_gamepads.is_empty() {
-            pads.push(Node::text(
-                "pads:none",
-                make.t.t("sections.gamepads.noActivity"),
-                Prose::Body,
-            ));
+        if drawn || s.live_gamepads.is_empty() {
+            let why = match (drawn, s.device.mobile) {
+                (true, _) => "sections.gamepads.physicalHiddenForTouch",
+                (_, true) => "sections.gamepads.noActivityMobileOrEnableTouch",
+                _ => "sections.gamepads.noActivity",
+            };
+            pads.push(Node::text("pads:none", make.t.t(why), Prose::Body));
         }
     }
     pads

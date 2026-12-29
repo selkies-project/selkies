@@ -2104,6 +2104,8 @@ pub struct Device {
     pub speakers: bool,
     /// Whether it is used by touch.
     pub touch: bool,
+    /// Whether it is a phone or a tablet.
+    pub mobile: bool,
     /// The page's address as it is handed to others, or empty where the host is none.
     pub address: String,
 }
@@ -2124,6 +2126,7 @@ impl Default for Device {
             webcam: true,
             speakers: true,
             touch: false,
+            mobile: false,
             address: String::new(),
         }
     }

@@ -20,7 +20,7 @@ import type { Translucency } from '@/layouts/actions';
 import type { DashboardState } from '@/state/dashboard';
 import type { StreamSettings } from '@/state/settings';
 import { setHideOnBlur } from '@/state/hide-on-blur';
-import { getPrefixedKey, storeItem, storedBool, type ServerSettings } from '@/utils';
+import { getPrefixedKey, isMobileClient, storeItem, storedBool, type ServerSettings } from '@/utils';
 import type { PlayerChoice, PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { numberOr, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
@@ -169,6 +169,7 @@ export function deviceOf({ dashboard: d, settings: s }: Session): WasmDevice {
     webcam: navigator.mediaDevices !== undefined,
     speakers: s.isOutputSelectionSupported,
     touch: d.isTouch,
+    mobile: isMobileClient,
     address: shareablePageURL(),
   };
 }

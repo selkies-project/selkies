@@ -3182,3 +3182,26 @@ fn a_page_lists_the_way_to_the_interface_by_key_as_its_keyboard_has_it() {
         "{click}: in the user's language"
     );
 }
+
+#[test]
+fn a_phone_is_told_of_the_pad_on_its_screen() {
+    let mut ui = open_at(
+        UiShellId::Classic,
+        ViewportPreset::Desktop1080p.metrics(),
+        3,
+    );
+    ui.state.device.browser = true;
+    ui.state.live_gamepads.clear();
+    let mut said = |mobile, drawn| {
+        ui.state.device.mobile = mobile;
+        ui.state.touch_gamepad_open = drawn;
+        ui.rebuild();
+        let words = ui.scene().find("pads:none").map(|t| t.node.name.clone());
+        words.expect("said")
+    };
+    let desktop = said(false, false);
+    assert_eq!(said(false, true), desktop);
+    let phone = said(true, false);
+    let drawn = said(true, true);
+    assert!(phone != desktop && drawn != phone && drawn != desktop);
+}

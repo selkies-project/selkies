@@ -325,6 +325,8 @@ export interface WasmDevice {
   macos: boolean;
   /** Whether its keyboard is one of Apple's, as an iPad's is too. */
   apple: boolean;
+  /** Whether it is a phone or a tablet. */
+  mobile: boolean;
   density: number;
   refresh: number | null;
   modes: string[];
