@@ -286,8 +286,8 @@ impl WsService {
 
     /// Give the link of the display `client` owns the round trip of its socket's opening ping for
     /// its floor: as the page takes the display, or as the pong comes behind that, its ping still
-    /// written before any video. A display that waited for it and has sent no frame yet goes to
-    /// the rate its page kept.
+    /// written before any video. A display that waited for it and is not steered yet goes to the
+    /// rate its page kept.
     pub(crate) fn seed_floor(&self, client: &Client) {
         let Some(rtt_ms) = client.opening_rtt_ms() else {
             return;

@@ -1355,8 +1355,8 @@ impl Connection {
             let entry = DisplayState::new(&seeds, self.tab_id.clone(), video_active, Some(dpi));
             // A steered display starts at the rate its path last carried for this page, else
             // climbs to its ceiling from `START_KBPS`. The rate is the path's of another day, so
-            // it is taken only with the floor that shows the first tick its queue: here, or with
-            // a pong that comes before the first frame (`WsService::seed_floor`).
+            // it is taken only with the floor that shows the first tick its queue: here, or as the
+            // pong comes, unless the steer has begun by then (`WsService::seed_floor`).
             if settings().congestion_control().on {
                 let (lo, hi) = settings().video_bitrate();
                 let ceiling = entry.rate_ceiling(true, hi.as_f64());
