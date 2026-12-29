@@ -18,15 +18,19 @@ HERE="$(dirname "$(readlink -f "$0")")"
 mkdir "${OUT}"
 cd "${OUT}"
 # A pre-release that is just being made may not have its files yet, so a later attempt asks again
-# which is the newest one
+# which is the newest one. The files come from their addresses: GitHub's API at times has no release
+# under a tag that it lists
 # shellcheck disable=SC2016  # the inner shell expands them
-"${HERE}/retry.sh" 5 60 sh -euc '
+FETCH_ATTEMPTS=1 "${HERE}/retry.sh" 5 60 sh -euc '
     tag="$(gh release list --repo "$1" --limit 30 --json tagName,isPrerelease,isDraft \
         --jq "[.[] | select(.isPrerelease and (.isDraft | not))][0].tagName // empty")"
     [ -n "${tag}" ]
-    gh release download "${tag}" --repo "$1" --clobber --pattern "selkies-[0-9]*-x86_64-linux-gnu.tar.gz" --pattern SHA256SUMS
+    from="https://github.com/$1/releases/download/${tag}"
+    "$2/fetch.sh" "${from}/SHA256SUMS" SHA256SUMS
+    file="$(sed -n "s/^[0-9a-f]*  \(selkies-[0-9][^ ]*-x86_64-linux-gnu\.tar\.gz\)\$/\1/p" SHA256SUMS)"
+    "$2/fetch.sh" "${from}/${file}" "${file}"
     sha256sum --check --strict --ignore-missing SHA256SUMS
-    echo "the server of pre-release ${tag}"' sh "${REPOSITORY}"
+    echo "the server of pre-release ${tag}"' sh "${REPOSITORY}" "${HERE}"
 mkdir server
 tar -xzf selkies-[0-9]*-x86_64-linux-gnu.tar.gz -C server --strip-components=1
 server/bin/selkies --version
