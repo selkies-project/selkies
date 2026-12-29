@@ -23,9 +23,10 @@ import { test } from '@playwright/test';
 
 import { launchBrowser, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { openVideoSettings } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { choices, openVideoSettings } from '../lib/dashboard.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { layoutEnv, RUST } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within, type VideoSize } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
@@ -92,9 +93,8 @@ function waitVideo(page: Page, mode: string): Promise<VideoSize | null> {
 async function encoderMenu(page: Page, layout: string): Promise<[string, boolean][] | null> {
     if (!(await openVideoSettings(page, layout, '#encoderSelect'))) return null;
     for (const until = Date.now() + 10_000; Date.now() < until;) {
-        const options = await within(page.evaluate(() => [...document.querySelectorAll('#encoderSelect option')]
-            .map((o): [string, boolean] => [o.textContent, o instanceof HTMLOptionElement && o.disabled])));
-        if (options.length) return options;
+        const options = await choices(page, '#encoderSelect');
+        if (options.length) return options.map((one) => [one.text, one.disabled]);
         await sleep(300);
     }
     return null;
@@ -102,7 +102,7 @@ async function encoderMenu(page: Page, layout: string): Promise<[string, boolean
 
 async function menuBlock(host: Host, dashboard: string, mode: string): Promise<Checks> {
     const res = new Checks(`encoder-menu-${dashboard}-${mode}`);
-    const { url } = await host.start({ label: `menu-${dashboard}-${mode}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: dashboard } });
+    const { url } = await host.start({ label: `menu-${dashboard}-${mode}`, mode, env: layoutEnv(dashboard) });
     try {
         const browser = await launchChromium();
         try {
@@ -229,6 +229,7 @@ for (const which of ['menu', 'pinned', 'handover']) {
                 for (const dashboard of LAYOUTS) {
                     for (const mode of MODES) ran(await menuBlock(host, dashboard, mode));
                 }
+                ran(await menuBlock(host, RUST, 'websockets'));
             } else if (which === 'handover') {
                 ran(await handoverBlock(host));
             } else {

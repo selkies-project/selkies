@@ -18,7 +18,8 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 import { fields, isRecord, numberOr, stringOr, type Fields } from '../../web/selkies-web-core/lib/narrow.ts';
-import { REPO } from './env.ts';
+import { DASHBOARD_DIST, REPO } from './env.ts';
+import { layoutEnv, RUST } from './rust-interface.ts';
 
 /** A server to start, as `server.start` takes it. */
 export interface ServerOptions {
@@ -48,6 +49,17 @@ export interface Started {
     log: string;
     /** `http://127.0.0.1:<port>`. */
     url: string;
+}
+
+/**
+ * With `E2E_RUST`, the Rust interface in the place of the dashboard's sidebar, so that a suite written for the sidebar runs on it. One that
+ * reads the sidebar's own elements says so with `SELKIES_UI_RUST=false`.
+ * @param env What a suite starts its server with.
+ * @returns What is set over that.
+ */
+function rustInstead(env: Record<string, string> = {}): Record<string, string> {
+    const sidebar = env.SELKIES_WEB_ROOT === DASHBOARD_DIST && (env.SELKIES_UI_LAYOUT ?? 'default') === 'default' && env.SELKIES_UI_RUST === undefined;
+    return process.env.E2E_RUST && sidebar ? layoutEnv(RUST) : {};
 }
 
 let found: string | undefined;
@@ -246,7 +258,7 @@ export class Host {
      * @returns Where it is.
      */
     async start(options: ServerOptions): Promise<Started> {
-        const ok = fields(await this.request('server.start', { ...options }));
+        const ok = fields(await this.request('server.start', { ...options, env: { ...options.env, ...rustInstead(options.env) } }));
         const port = numberOr(ok.port) ?? 0;
         return { port, pid: numberOr(ok.pid) ?? 0, log: stringOr(ok.log) ?? '', url: `http://127.0.0.1:${port}` };
     }

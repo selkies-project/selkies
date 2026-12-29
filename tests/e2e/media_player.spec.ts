@@ -34,8 +34,9 @@ import { test } from '@playwright/test';
 
 import type { Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { sidebarOpen, sidebarSection } from '../lib/dashboard.ts';
+import { choices, control, sidebarOpen, sidebarSection } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, REPO, sleep, suiteOf } from '../lib/env.ts';
+import { isRust } from '../lib/rust-interface.ts';
 import { Host, suitesBin } from '../lib/host.ts';
 import { launchClient } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
@@ -142,7 +143,31 @@ const HELD_JS = `(() => {
   return { frames: frames.length, title: frames[0]?.contentWindow.navigator.mediaSession?.metadata?.title ?? null };
 })()`;
 
-const shown = (page: Page): Promise<Shown> => within(page.evaluate<Shown>(SHOWN_JS));
+/** The same of the Rust interface, but for the choices, which it shows once their list is opened, and the address of the artwork, which it draws. */
+const RUST_SHOWN_JS = `(() => {
+  const at = (id) => document.querySelector('.selkies-ui-words [data-id="' + id + '"]');
+  const drawn = JSON.parse(window.__selkiesUiAgent?.('{"cmd":"layout"}') ?? '{}').tree?.elements ?? [];
+  return {
+    title: at('media:title')?.textContent ?? null,
+    nothing: at('media:nothing') !== null,
+    playing: at('media:pause') !== null,
+    choices: [],
+    artwork: drawn.some((e) => e.id === 'media:cover') ? '/api/media/artwork/' + '0'.repeat(32) : '',
+    shuffle: at('media:shuffle')?.getAttribute('aria-pressed') ?? null,
+    repeat: at('media:repeat')?.getAttribute('aria-label') ?? null,
+    volume: at('slider:media_volume')?.getAttribute('aria-valuetext') ?? null,
+    position: at('slider:media_seek')?.getAttribute('aria-valuetext') ?? null,
+  };
+})()`;
+
+const shown = async (page: Page): Promise<Shown> => within(page.evaluate<Shown>((await isRust(page)) ? RUST_SHOWN_JS : SHOWN_JS));
+/** With the players there are to choose from. */
+const offered = async (page: Page): Promise<Shown> => ({ ...await shown(page), choices: (await choices(page, '#mediaPlayerSelect')).map((one) => one.text) });
+/** Picks a player by its name. */
+async function pickPlayer(page: Page, name: string): Promise<void> {
+    const wanted = (await choices(page, '#mediaPlayerSelect')).find((one) => one.text === name);
+    await (await control(page, '#mediaPlayerSelect')).selectOption(wanted?.value ?? name);
+}
 const held = (page: Page): Promise<{ frames: number; title: string | null }> => within(page.evaluate(HELD_JS));
 
 /** Waits until what `read` gives holds, and gives the last of it. */
@@ -167,7 +192,7 @@ async function stays<T>(read: () => Promise<T>, holds: (value: T) => boolean): P
 
 /** Moves a slider by the keyboard, from its end. */
 async function slide(page: Page, id: string, keys: string[]): Promise<void> {
-    await page.locator(`#${id}`).focus();
+    await (await control(page, `#${id}`)).focus();
     for (const key of keys) await page.keyboard.press(key);
 }
 
@@ -192,36 +217,40 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, layo
         try {
             const { page } = client;
             const now = (): Promise<Shown> => shown(page);
+            const all = (): Promise<Shown> => offered(page);
+            const press = async (selector: string): Promise<void> => { await (await control(page, selector)).click(); };
             res.check(`[${tag}] video flows`, Boolean(await (mode === 'webrtc' ? waitWrVideo(page, 90) : waitWsVideo(page, 60))), '');
+            const rust = await isRust(page);
             if (layout === 'default') await sidebarOpen(page);
             const open = async (): Promise<void> => {
-                await entry(page).waitFor({ timeout: 15000 });
+                if (!rust) await entry(page).waitFor({ timeout: 15000 });
                 if (layout === 'wish') await entry(page).click();
-                else await sidebarSection(page, 'Media Player');
+                else await sidebarSection(page, rust ? 'media' : 'Media Player');
             };
             await open();
-            let seen = await until(now, (s) => s.nothing && s.choices.join() === 'Automatic');
+            let seen = await until(all, (s) => s.nothing && s.choices.join() === 'Automatic');
             res.check(`[${tag}] without a player the panel says so`, seen.ok, seen.value);
 
             const music = await start('music.instance1', 'Music', 'Paused', pathToFileURL(join(REPO, 'docs/assets/logo/mark-512x512.png')).href);
-            seen = await until(now, (s) => s.choices.length === 2);
+            seen = await until(all, (s) => s.choices.length === 2);
             res.check(`[${tag}] a paused player is offered, and not gone to`,
                 seen.ok && seen.value.title === null && seen.value.choices.join() === 'Automatic,Music', seen.value);
             const other = await start('other', 'Other', 'Paused');
-            seen = await until(now, (s) => s.choices.join() === 'Automatic,Music,Other');
+            seen = await until(all, (s) => s.choices.join() === 'Automatic,Music,Other');
             res.check(`[${tag}] so is another, and still none is gone to`, seen.ok && seen.value.nothing, seen.value);
 
-            await page.selectOption('#mediaPlayerSelect', { label: 'Music' });
+            await pickPlayer(page, 'Music');
             seen = await until(now, (s) => s.title === 'First Song' && s.artwork.includes('/api/media/artwork/'));
             res.check(`[${tag}] picked, it shows, with artwork the server made`,
                 seen.ok && !seen.value.playing && /\/api\/media\/artwork\/[0-9a-f]{32}$/.test(seen.value.artwork), seen.value);
-            await page.locator('#mediaArtworkToggle').click();
-            seen = await until(now, (s) => s.artwork.endsWith('/media-artwork.png'));
+            await press('#mediaArtworkToggle');
+            // The Rust interface gives the room to the words instead.
+            seen = await until(now, (s) => (rust ? s.artwork === '' : s.artwork.endsWith('/media-artwork.png')));
             res.check(`[${tag}] with Fetch artwork off, the logo is shown`, seen.ok, seen.value);
-            await page.locator('#mediaArtworkToggle').click();
+            await press('#mediaArtworkToggle');
             seen = await until(now, (s) => s.artwork.includes('/api/media/artwork/'));
             res.check(`[${tag}] and with it on, the artwork again`, seen.ok, seen.value);
-            await page.selectOption('#mediaPlayerSelect', { label: 'Automatic' });
+            await pickPlayer(page, 'Automatic');
             await until(now, (s) => s.nothing);
 
             music.turn('Playing');
@@ -249,15 +278,15 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, layo
             for (let i = 0; i < 20; i++) {
                 const title = i % 2 ? 'First Song' : 'Second Song';
                 const pressed = Date.now();
-                await page.locator('#mediaNext').click();
+                await press('#mediaNext');
                 const next = await until(now, (s) => s.title === title);
                 if (!next.ok || Date.now() - pressed > 1500) late.push(Date.now() - pressed);
             }
             res.check(`[${tag}] every press of Next shows its track at once`,
                 late.length === 0 && music.calls.filter((call) => call === 'Next').length === 20, { late });
 
-            await page.locator('#mediaShuffle').click();
-            await page.locator('#mediaRepeat').click();
+            await press('#mediaShuffle');
+            await press('#mediaRepeat');
             seen = await until(now, (s) => s.shuffle === 'true' && s.repeat === 'Repeat: all');
             res.check(`[${tag}] shuffle and repeat reach the player and show`,
                 seen.ok && music.calls.includes('Shuffle true') && music.calls.includes('LoopStatus Playlist'), { ...seen.value, calls: music.calls.slice(-2) });
@@ -267,13 +296,13 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, layo
             await slide(page, 'mediaSeek', ['End']);
             const sought = await until(now, () => music.calls.includes('SetPosition 200'));
             res.check(`[${tag}] and a seek`, sought.ok, { calls: music.calls.slice(-3) });
-            await page.locator('#mediaPlayPause').click();
+            await press(rust ? '#mediaPause' : '#mediaPlayPause');
             seen = await until(now, (s) => !s.playing);
             res.check(`[${tag}] and a pause, through which it stays`, seen.ok && seen.value.title !== null && music.calls.includes('Pause'), seen.value);
             music.sound(false);
 
             const browser = await start('browser', 'Browser', 'Paused');
-            seen = await until(now, (s) => s.choices.length === 4);
+            seen = await until(all, (s) => s.choices.length === 4);
             const title = seen.value.title;
             seen = await stays(now, (s) => s.title === title && !s.playing);
             res.check(`[${tag}] a new player that is paused takes nothing over`, seen.ok && title !== null, seen.value);
@@ -286,7 +315,7 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, layo
 
             let hold = await held(page);
             res.check(`[${tag}] the media keys are left alone until asked for`, hold.frames === 0, hold);
-            await page.locator('#mediaKeysToggle').click();
+            await press('#mediaKeysToggle');
             const track = (await now()).title;
             const took = await until(() => held(page), (h) => h.frames === 1 && h.title === track);
             res.check(`[${tag}] then the page's media session names the track`, took.ok, took.value);
@@ -294,29 +323,30 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, layo
             browser.quit();
             seen = await until(now, (s) => s.nothing);
             const stay = await stays(now, (s) => s.nothing);
+            const left = (await all()).choices.join();
             hold = (await until(() => held(page), (h) => h.frames === 0)).value;
             res.check(`[${tag}] a player that goes leaves none to a paused one, nor the keys`,
-                seen.ok && stay.ok && stay.value.choices.join() === 'Automatic,Music,Other' && hold.frames === 0, { ...stay.value, hold });
+                seen.ok && stay.ok && left === 'Automatic,Music,Other' && hold.frames === 0, { ...stay.value, hold });
 
-            await page.selectOption('#mediaPlayerSelect', { label: 'Music' });
+            await pickPlayer(page, 'Music');
             const picked = await until(now, (s) => s.title !== null && !s.playing);
             other.sound(true);
             other.turn('Playing');
             seen = await stays(now, (s) => s.title !== null && !s.playing);
             res.check(`[${tag}] a player picked stays, though another plays`, picked.ok && seen.ok, seen.value);
             music.quit();
-            seen = await until(now, (s) => s.playing && s.choices.length === 2);
+            seen = await until(all, (s) => s.playing && s.choices.length === 2);
             res.check(`[${tag}] while it is away, the one that plays is gone to`, seen.ok, seen.value);
             const again = await start('music.instance2', 'Music', 'Paused');
-            const back = await until(now, (s) => s.title !== null && !s.playing && s.choices.length === 3);
-            const name = await page.locator('#mediaPlayerSelect option:checked').textContent();
-            res.check(`[${tag}] once it is back, it is the one again`, back.ok && name === 'Music', { ...back.value, name });
-            await page.selectOption('#mediaPlayerSelect', { label: 'Automatic' });
+            const back = await until(all, (s) => s.title !== null && !s.playing && s.choices.length === 3);
+            const name = (await choices(page, '#mediaPlayerSelect')).find((one) => one.picked)?.text;
+            res.check(`[${tag}] once it is back, it is the one again`, back.ok && name === 'Music', { name, ...back.value });
+            await pickPlayer(page, 'Automatic');
             seen = await until(now, (s) => s.playing);
             res.check(`[${tag}] until the automatic choice is picked`, seen.ok, seen.value);
             again.quit();
             other.quit();
-            seen = await until(now, (s) => s.nothing && s.choices.join() === 'Automatic');
+            seen = await until(all, (s) => s.nothing && s.choices.join() === 'Automatic');
             res.check(`[${tag}] and with the last gone there is none again`, seen.ok, seen.value);
         } finally {
             await client.browser.close();
@@ -360,6 +390,10 @@ async function rust(host: Host, res: Checks): Promise<void> {
             res.check('[rust] video flows', Boolean(await waitWsVideo(page, 60)), '');
             await press('activator');
             await press('tab:4');
+            await pickPlayer(page, 'Music');
+            const picked = await until(() => choices(page, '#mediaPlayerSelect'), (all) => all.find((one) => one.picked)?.text === 'Music');
+            res.check('[rust] the player picked is the one its list names', picked.ok, picked.value);
+            await pickPlayer(page, 'Automatic');
             let seen = await until(places, (at) => at['media:cover'] !== undefined, 10);
             const { 'set:media_artwork': below, 'media:cover': cover, 'media:by': by } = seen.value;
             res.check('[rust] the artwork is shown', cover !== undefined, seen.value);

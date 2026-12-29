@@ -29,6 +29,7 @@
 // picker.
 // alone: no window manager, the server's own portal, over websockets, the
 // toolbar layout, no save picker.
+// rust: as websockets, on the Rust interface.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,9 +41,10 @@ import { test } from '@playwright/test';
 
 import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
 import { Checks } from '../lib/checks.ts';
-import { sidebarSection } from '../lib/dashboard.ts';
+import { control, named, sidebarSection } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin } from '../lib/host.ts';
+import { layoutEnv, RUST } from '../lib/rust-interface.ts';
 import { launchClient } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
@@ -249,8 +251,8 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
             // The sidebar's Files section opens the Files dialog, which takes it back.
             if (!('SELKIES_UI_LAYOUT' in ui) && !('SELKIES_UI_SHOW_SIDEBAR' in ui)) {
                 await sidebarSection(page, 'Files');
-                await page.locator('#files-content button:has-text("Download Files")').click();
-                await (await button(page, 'Let it ask again')).click();
+                await (await control(page, '#files-content button:has-text("Download Files")')).click();
+                await (await named(page, 'Let it ask again')).click();
                 const says = page.getByText('You let this session ask for no more files.');
                 const gone = await says.waitFor({ state: 'detached', timeout: 5000 }).then(() => true, () => false);
                 await page.keyboard.press('Escape');
@@ -293,6 +295,7 @@ const ROUNDS: Record<string, Round> = {
     webrtc: { mode: 'webrtc', wayland: false, wm: true, ui: { SELKIES_UI_SHOW_SIDEBAR: 'false' }, picker: false },
     wayland: { mode: 'websockets', wayland: true, wm: true, ui: { SELKIES_UI_LAYOUT: 'edge' }, picker: true },
     alone: { mode: 'websockets', wayland: false, wm: false, ui: { SELKIES_UI_LAYOUT: 'wish' }, picker: false },
+    rust: { mode: 'websockets', wayland: false, wm: true, ui: layoutEnv(RUST), picker: true },
 };
 
 for (const [which, round_] of Object.entries(ROUNDS)) {

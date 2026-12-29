@@ -29,14 +29,15 @@ import { accessSync, constants, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
 import { CutRelay } from '../lib/cut.ts';
-import { sidebarOpen } from '../lib/dashboard.ts';
+import { control, sidebarOpen } from '../lib/dashboard.ts';
 import { onPath } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, suiteOf } from '../lib/env.ts';
+import { isRust } from '../lib/rust-interface.ts';
 import { Host } from '../lib/host.ts';
 import { waitFor } from '../lib/microphone.ts';
 import { type Client, launchClient } from '../lib/page.ts';
@@ -184,9 +185,12 @@ const playUnevenly = (page: Page): Promise<unknown> => inPage(page, `new Promise
 })`);
 
 /** The sidebar's MIDI switch, as it reads while on or off. */
-const midiSwitch = (page: Page, on: boolean): ReturnType<Page['locator']> =>
-    page.locator(`button[title="${on ? 'Disable' : 'Enable'} MIDI Devices"]`);
-const reads = (page: Page, on: boolean): Promise<boolean> => waitFor(async () => (await midiSwitch(page, on).count()) === 1, 10);
+const midiSwitch = async (page: Page, on: boolean): Promise<Locator> => ((await isRust(page))
+    ? control(page, 'tool:stream:midi') : page.locator(`button[title="${on ? 'Disable' : 'Enable'} MIDI Devices"]`));
+const reads = (page: Page, on: boolean): Promise<boolean> => waitFor(async () => {
+    const shown = await midiSwitch(page, on);
+    return (await shown.count()) === 1 && (!(await isRust(page)) || (await shown.getAttribute('aria-pressed')) === String(on));
+}, 10);
 
 const launch = (url: string, transport: string, hash = ''): Promise<Client> =>
     launchClient(url, { mode: transport, hash, prepare: async (context) => { await context.addInitScript({ content: WEB_MIDI }); } });
@@ -215,7 +219,7 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
     try {
         const before = [await asked(), graph.inputs()];
         res.check('off, the browser is not asked and the session has no input', before[0] === 0 && graph.inputs().length === 0, before);
-        await midiSwitch(page, false).click();
+        await (await midiSwitch(page, false)).click();
         res.check('switched on, the browser is asked once', (await reads(page, true)) && (await asked()) === 1, await asked());
         const all = Object.values(DEVICES).sort().join();
         res.check('and each of its inputs is one of the session', await waitFor(() => graph.inputs().join() === all, 10), graph.inputs());
@@ -261,7 +265,7 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
         await sidebarOpen(page);
         await inPage(page, "window.__midi.unplug('pads')");
         res.check('a device that is unplugged takes its input with it', await waitFor(() => graph.inputs().join() === DEVICES.keys, 10), graph.inputs());
-        await midiSwitch(page, true).click();
+        await (await midiSwitch(page, true)).click();
         res.check('switched off, the session has none', (await reads(page, false)) && (await waitFor(() => graph.inputs().length === 0, 10)), graph.inputs());
     } finally {
         await browser.close();
@@ -318,7 +322,7 @@ async function nowhereRound(host: Host, res: Checks, transport: string): Promise
     });
     const { browser, page } = await open(url, transport);
     try {
-        await midiSwitch(page, false).click();
+        await (await midiSwitch(page, false)).click();
         const said = await host.saw(`MIDI input '${DEVICES.keys}' cannot be published`, 10);
         const off = (await reads(page, false)) && !(await taken(page, 'keys'));
         res.check(name, said && off && (await inPage(page, 'window.__midi.asked')) === 1, { said, off });

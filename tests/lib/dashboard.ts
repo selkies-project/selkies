@@ -17,7 +17,9 @@
 import type { Locator, Page } from '@playwright/test';
 
 import { sleep } from './env.ts';
-import { isRust, RUST, rustClipboard, rustClose, rustCloseMenu, rustControl, rustIsOpen, rustOpen, rustReach, rustSection, rustThere } from './rust-interface.ts';
+import {
+    isRust, RUST, rustChoices, rustClipboard, rustClose, rustCloseMenu, rustControl, rustIsOpen, rustOpen, rustReach, rustSection, rustThere, type Choice,
+} from './rust-interface.ts';
 import { within } from './stream.ts';
 
 /** The bar's buttons that open a menu. */
@@ -30,8 +32,8 @@ export const EDGE_BUTTON = '.edge-button';
 export const EDGE_FAN = '[data-edge-fan]';
 /** The fan's dots button, the last slot of each page where the window holds fewer than its tools. */
 export const EDGE_MORE = `${EDGE_FAN} .fan-more-button`;
-/** Any layout's chrome. */
-export const CHROME = `.sidebar, .toolbar, ${WISH_CHROME}, ${EDGE_BUTTON}`;
+/** Any layout's chrome, the Rust interface's handle among them. */
+export const CHROME = `.sidebar, .toolbar, ${WISH_CHROME}, ${EDGE_BUTTON}, .selkies-ui-words [data-id="activator"]`;
 
 /** Whether a layout is a sidebar: the dashboard's own, or the Rust interface. */
 export const isSidebar = (layout: string): boolean => layout === 'default' || layout.startsWith(RUST);
@@ -45,6 +47,50 @@ export const isSidebar = (layout: string): boolean => layout === 'default' || la
  */
 export async function control(page: Page, selector: string): Promise<Locator> {
     return (await isRust(page)) ? rustControl(page, selector) : page.locator(selector).first();
+}
+
+/**
+ * A button by the name it is said by, whichever interface the page has.
+ * @param page The dashboard.
+ * @param name The name.
+ * @param exact Whether that is all of its name.
+ * @returns Its locator, of nothing where it is not shown.
+ */
+export async function named(page: Page, name: string | RegExp, exact = false): Promise<Locator> {
+    const button = page.getByRole('button', { name, exact }).first();
+    if (!(await isRust(page))) return button;
+    await button.waitFor({ state: 'attached', timeout: 15_000 }).catch(() => undefined);
+    // What stands beside the interface, a file's prompt say, is the page's own.
+    const id = (await button.count()) ? await button.getAttribute('data-id') : null;
+    return id === null ? button : rustControl(page, id);
+}
+
+/**
+ * What a list offers.
+ * @param page The dashboard, the list in sight.
+ * @param selector The dashboard's selector for it.
+ * @returns Its entries.
+ */
+export async function choices(page: Page, selector: string): Promise<Choice[]> {
+    if (await isRust(page)) return rustChoices(page, selector);
+    return page.locator(`${selector} option`).evaluateAll((all) => all.map((o) => (o instanceof HTMLOptionElement
+        ? { value: o.value, text: o.textContent, disabled: o.disabled, picked: o.selected } : { value: '', text: '', disabled: true, picked: false })));
+}
+
+/**
+ * What a slider says it stands at, as the sidebar writes it: `Video CRF (30)`.
+ * @param page The dashboard, the slider's part of it open.
+ * @param selector The dashboard's selector for it.
+ * @returns Its words, or null where it is not shown.
+ */
+export async function sliderShown(page: Page, selector: string): Promise<string | null> {
+    if (!(await isRust(page))) {
+        const label = page.locator(`label[for="${selector.slice(1)}"]`);
+        return (await label.count()) ? label.first().textContent() : null;
+    }
+    const slider = rustControl(page, selector);
+    if (!(await slider.count())) return null;
+    return `${(await slider.getAttribute('aria-label')) ?? ''} (${(await slider.getAttribute('aria-valuetext')) ?? ''})`;
 }
 
 /**
@@ -592,8 +638,8 @@ export async function pickClipboardImage(page: Page, dashboard: string, file: { 
  */
 export async function pickRateControl(page: Page, dashboard: string, mode: string): Promise<boolean> {
     try {
-        if (!(await page.locator('#rateControlSelect').count())) await openVideoSettings(page, dashboard, '#rateControlSelect');
-        await page.selectOption('#rateControlSelect', mode, { timeout: 5000 });
+        if (!(await (await control(page, '#rateControlSelect')).count())) await openVideoSettings(page, dashboard, '#rateControlSelect');
+        await (await control(page, '#rateControlSelect')).selectOption(mode, { timeout: 5000 });
         return true;
     } catch {
         return false;

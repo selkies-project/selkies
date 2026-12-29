@@ -18,9 +18,10 @@ import { test } from '@playwright/test';
 
 import { launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { sidebarOpen, sidebarSection } from '../lib/dashboard.ts';
+import { control, named, sidebarOpen, sidebarSection, sliderShown } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { isRust, rustControl } from '../lib/rust-interface.ts';
 import { standInMonitors } from '../lib/monitors.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
@@ -103,7 +104,7 @@ async function open(host: Host, { label, mode = 'websockets', layout = 'default'
     if (origin) await say(page);
     else if (mode === 'webrtc') await waitWrVideo(page, 45);
     else await waitWsVideo(page, 30);
-    await page.locator('.display-switch-trigger, .edge-button').first().waitFor({ state: 'attached', timeout: 20_000 });
+    await page.locator('.display-switch-trigger, .edge-button, [data-id="activator"]').first().waitFor({ state: 'attached', timeout: 20_000 });
     await sleep(500);
     return { browser, context, page, url };
 }
@@ -117,10 +118,21 @@ const say = (page: Page, count = 3): Promise<void> => within(page.evaluate((valu
 /** Opens the sidebar's display switcher and presses the entry of this text. */
 async function pickDisplay(page: Page, text: string): Promise<void> {
     await sidebarOpen(page);
+    if (await isRust(page)) {
+        await rustControl(page, 'classic:displays').click();
+        const number = /\d/.exec(text)?.[0];
+        await (number ? rustControl(page, `tool:display:${number === '1' ? 'primary' : `display${number}`}`) : rustControl(page, `tool:display:${text === 'grid' ? 'grid' : 'manager'}`)).click();
+        await sleep(700);
+        return;
+    }
     await page.locator('.display-switch-trigger').click();
     await page.locator(`.display-switcher-menu .display-switcher-item:has-text("${text}")`).first().click();
     await sleep(700);
 }
+
+/** What the switcher says is shown. */
+const shownDisplay = async (page: Page): Promise<string> => ((await isRust(page))
+    ? (await rustControl(page, 'classic:displays').getAttribute('aria-label')) ?? '' : page.locator('.display-switch-trigger').innerText());
 
 /** How the page stands with the grid: whether it is up, and how much of the window the stream's picture box takes. */
 const gridState = (page: Page): Promise<{ up: boolean; marked: boolean; wide: boolean; taps: boolean }> => ev(page, `(() => {
@@ -169,9 +181,9 @@ async function settingsBlock(host: Host): Promise<Checks> {
     const shown = async (): Promise<string[]> => {
         await sidebarSection(page, 'Screen');
         await sidebarSection(page, 'Video');
-        return [await page.locator('label[for="framerateSlider"]').innerText(), await page.locator('#manualWidthInput').inputValue(), await page.locator('#manualHeightInput').inputValue()];
+        return [(await sliderShown(page, '#framerateSlider')) ?? '', await (await control(page, '#manualWidthInput')).inputValue(), await (await control(page, '#manualHeightInput')).inputValue()];
     };
-    const current = (): Promise<string> => page.locator('.display-switch-trigger').innerText();
+    const current = (): Promise<string> => shownDisplay(page);
     try {
         const first = await shown();
         await pickDisplay(page, 'Display 2');
@@ -203,8 +215,14 @@ async function switchesBlock(host: Host): Promise<Checks> {
     const { browser, context, page, url } = await open(host, {
         label: 'monitors-switches', script: SWITCHING_JS, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
     });
-    const tiles = (): Promise<string[]> => page.locator('.sidebar .sidebar-action-buttons:not(.display-switcher) .action-button').evaluateAll((all) => all.map((one) => `${one.getAttribute('aria-label')} ${one.getAttribute('aria-pressed')}`));
-    const tile = (name: string): Promise<void> => page.locator(`.sidebar .sidebar-action-buttons:not(.display-switcher) .action-button[aria-label="${name}"]`).click({ timeout: 5000 });
+    const rust = await isRust(page);
+    /** The Rust interface's ids of the two, by the words the sidebar has for them. */
+    const ids: Record<string, string> = { 'Microphone': 'stream:microphone', 'Video Stream': 'stream:video' };
+    const tiles = async (): Promise<string[]> => (rust ? Promise.all(Object.entries(ids).reverse().map(async ([name, id]) => {
+        const one = rustControl(page, id);
+        return (await one.count()) ? `${name} ${await one.getAttribute('aria-pressed')}` : '';
+    })).then((all) => all.filter(Boolean)) : page.locator('.sidebar .sidebar-action-buttons:not(.display-switcher) .action-button').evaluateAll((all) => all.map((one) => `${one.getAttribute('aria-label')} ${one.getAttribute('aria-pressed')}`)));
+    const tile = (name: string): Promise<void> => (rust ? rustControl(page, ids[name] ?? '') : page.locator(`.sidebar .sidebar-action-buttons:not(.display-switcher) .action-button[aria-label="${name}"]`)).click({ timeout: 5000 });
     try {
         await context.grantPermissions(['microphone'], { origin: url });
         await sidebarOpen(page);
@@ -248,13 +266,18 @@ async function windowsBlock(host: Host, engine: Engine): Promise<Checks> {
     const ownWindow = async (from: Page, number: number): Promise<{ other: Page; at: string }> => {
         const next = context.waitForEvent('page', { timeout: 15_000 });
         await sidebarOpen(from);
-        await from.locator('.display-switch-trigger').click();
-        await from.locator('.display-switcher-open-window').nth(number - 1).click();
+        if (await isRust(from)) {
+            await rustControl(from, 'classic:displays').click();
+            await rustControl(from, `tool:display:window:${number === 1 ? 'primary' : `display${number}`}`).click();
+        } else {
+            await from.locator('.display-switch-trigger').click();
+            await from.locator('.display-switcher-open-window').nth(number - 1).click();
+        }
         const other = await next;
-        const trigger = other.locator('.display-switch-trigger');
-        await trigger.waitFor({ state: 'attached', timeout: 30_000 });
+        await other.locator('.display-switch-trigger, [data-id="activator"]').first().waitFor({ state: 'attached', timeout: 30_000 });
         await sleep(2000);
-        return { other, at: await trigger.innerText() };
+        if (await isRust(other)) await sidebarOpen(other);
+        return { other, at: await shownDisplay(other) };
     };
     try {
         const { other: twin, at } = await ownWindow(page, 1);
@@ -265,7 +288,7 @@ async function windowsBlock(host: Host, engine: Engine): Promise<Checks> {
         await twin.close();
         const bare = await context.newPage();
         await bare.goto(`${url}/monitors.html?refuse=1`, { waitUntil: 'load' });
-        await bare.locator('.display-switch-trigger').waitFor({ state: 'attached', timeout: 20_000 });
+        await bare.locator('.display-switch-trigger, [data-id="activator"]').first().waitFor({ state: 'attached', timeout: 20_000 });
         await sleep(1000);
         const { other, at: opened } = await ownWindow(bare, 2);
         res.check('one opened for another is on that one where the browser refuses the page storage', opened.includes('2'), [opened, other.url()]);
@@ -354,7 +377,7 @@ async function copiedFilesBlock(host: Host, engine: Engine): Promise<Checks> {
         const saved: string[] = [];
         page.on('download', (download) => { saved.push(download.suggestedFilename()); });
         await page.evaluate((paths) => { window.postMessage({ type: 'clipboardFiles', files: paths.map((path) => ({ path, directory: false })) }, location.origin); }, names.map((name) => `copied/${name}`));
-        await page.locator('[data-sonner-toast] button[data-action]').click({ timeout: 5000 });
+        await ((await isRust(page)) ? await named(page, 'Download', true) : page.locator('[data-sonner-toast] button[data-action]')).click({ timeout: 5000 });
         for (const until = Date.now() + 15_000; Date.now() < until && saved.length < COPIED;) await sleep(250);
         res.check('every file copied is saved', names.every((name) => saved.includes(name)) && saved.length === COPIED, saved);
     } finally {
@@ -423,11 +446,12 @@ async function gridReloadBlock(host: Host): Promise<Checks> {
     try {
         await pickDisplay(page, 'Display 2');
         await sleep(4000);
-        await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
-        const at = await page.locator('.display-switch-trigger').innerText();
+        await page.locator('.toggle-handle, [data-id="activator"]').first().waitFor({ state: 'attached', timeout: 20_000 });
+        await sidebarOpen(page);
+        const at = await shownDisplay(page);
         await pickDisplay(page, 'grid');
         await sleep(4000);
-        await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+        await page.locator('.toggle-handle, [data-id="activator"]').first().waitFor({ state: 'attached', timeout: 20_000 });
         const up = await page.locator('.display-grid').waitFor({ timeout: 20_000 }).then(() => true, () => false);
         res.check('the grid comes up once the page is back on the first display', at.includes('2') && up, [at, up]);
         await page.reload({ waitUntil: 'load' });

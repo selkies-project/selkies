@@ -81,6 +81,21 @@ const NAMES: Readonly<Record<string, string>> = {
     '#video10BitToggle': 'set:video_10bit',
     '#paintOverJpegQualitySlider': 'set:paint_over_jpeg_quality',
     '#preeditOnPageToggle': 'set:ime_preedit',
+    '#manualWidthInput': 'size:width',
+    '#manualHeightInput': 'size:height',
+    '#printAutoToggle': 'tool:print:auto',
+    '#files-content button:has-text("Upload Files")': 'files:upload_quick',
+    '#files-content button:has-text("Download Files")': 'files:open',
+    '#mediaPlayerSelect': 'list:media',
+    '#mediaArtworkToggle': 'set:media_artwork',
+    '#mediaKeysToggle': 'set:media_keys',
+    '#mediaShuffle': 'media:shuffle',
+    '#mediaRepeat': 'media:repeat',
+    '#mediaNext': 'media:next',
+    '#mediaPlay': 'media:play',
+    '#mediaPause': 'media:pause',
+    '#mediaVolume': 'slider:media_volume',
+    '#mediaSeek': 'slider:media_seek',
 };
 
 /**
@@ -169,6 +184,9 @@ async function press(page: Page, id: string, finger = false): Promise<void> {
     await sleep(200);
 }
 
+/** The field each page was last written in. */
+const inField = new WeakMap<Page, string>();
+
 /** Moves a slider with presses on its track until it stands at `value`, as it says itself. */
 async function slide(page: Page, id: string, value: string): Promise<string[]> {
     const track = told(page, id).first();
@@ -200,7 +218,9 @@ export function rustControl(page: Page, selector: string): Locator {
     const element = told(page, id).first();
     const writing = (): Locator => page.locator('input.allow-native-input:focus, textarea.allow-native-input:focus');
     const write = async (): Promise<void> => {
-        if (!(await writing().count())) await press(page, id);
+        // Another field that is written in still has the page's input.
+        if (inField.get(page) !== id || !(await writing().count())) await press(page, id);
+        inField.set(page, id);
         await writing().waitFor({ timeout: 3000 });
     };
     return Object.assign(element, {
@@ -211,17 +231,53 @@ export function rustControl(page: Page, selector: string): Locator {
         pressSequentially: async (text: string, options?: { delay?: number }) => { await write(); await page.keyboard.type(text, options); },
         press: async (key: string) => { await write(); await page.keyboard.press(key); },
         // What stands in a field is the page's own while it is written in.
-        inputValue: async () => { await write(); return writing().inputValue(); },
+        inputValue: async () => {
+            if (id.startsWith('list:')) return (await rustChoices(page, id)).find((one) => one.picked)?.value ?? '';
+            await write();
+            return writing().inputValue();
+        },
         fill: async (text: string) => { await write(); await writing().fill(text); },
         selectOption: async (value: string) => {
             if (id.startsWith('set:')) return slide(page, id, value);
             await press(page, id);
-            const pick = `set:${id.replace(/^list:/, '')}:${value}`;
+            const pick = `${picksOf(id)}${value}`;
             if (!(await waits(page, pick))) throw new Error(`${id} offers no ${value}`);
             await press(page, pick);
             return [value];
         },
     });
+}
+
+/** What the ids of a list's entries begin with. */
+const picksOf = (id: string): string => (id === 'list:media' ? 'media:pick:' : `set:${id.replace(/^list:/, '')}:`);
+
+/** One entry of a list. */
+export interface Choice { value: string; text: string; disabled: boolean; picked: boolean }
+
+/**
+ * What a list offers: it is opened, read, and shut again.
+ * @param page The client.
+ * @param selector The list, by the dashboard's selector or its id.
+ * @returns Its entries; none where the interface does not show the list.
+ */
+export async function rustChoices(page: Page, selector: string): Promise<Choice[]> {
+    const id = rustId(selector);
+    if (!(await waits(page, id, false, 1000))) return [];
+    const prefix = picksOf(id);
+    const picks = page.locator(`.selkies-ui-words [data-id^="${prefix}"]`);
+    if (!(await picks.count())) await press(page, id);
+    await picks.first().waitFor({ state: 'attached', timeout: 3000 }).catch(() => undefined);
+    const found = await picks.evaluateAll((all, from) => all.map((e) => ({
+        value: (e instanceof HTMLElement ? e.dataset.id ?? '' : '').slice(from),
+        text: e.getAttribute('aria-label') ?? '',
+        disabled: e.getAttribute('aria-disabled') === 'true',
+        picked: e.getAttribute('aria-checked') === 'true',
+    })), prefix.length);
+    if (found.length) {
+        await page.keyboard.press('Escape');
+        for (const end = Date.now() + 3000; Date.now() < end && await picks.count();) await sleep(50);
+    }
+    return found;
 }
 
 /** What only the open interface has: the sidebar's look is shut by its handle, and has the button for fingers alone. */

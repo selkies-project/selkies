@@ -48,7 +48,7 @@ import { test } from '@playwright/test';
 
 import { launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { openVideoSettings } from '../lib/dashboard.ts';
+import { choices, openVideoSettings } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { pageFps, waitWsVideo, within } from '../lib/stream.ts';
@@ -509,7 +509,7 @@ async function blockNowebcodecs(b: Block): Promise<void> {
         // The menu lists every allowed encoder and disables the ones this
         // engine cannot play, labeling them unsupported, so jpeg is the only
         // selectable option here.
-        const options = opened ? await pageEval<{ value: string; disabled: boolean }[]>(page, "Array.from(document.querySelectorAll('#encoderSelect option')).map(o => ({ value: o.value, disabled: o.disabled }))") : [];
+        const options = opened ? await choices(page, '#encoderSelect') : [];
         const enabled = options.filter((o) => !o.disabled).map((o) => o.value);
         r.check('dashboard enables only the jpeg encoder', opened && enabled.length === 1 && enabled[0] === 'jpeg', JSON.stringify(options));
         r.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 200));

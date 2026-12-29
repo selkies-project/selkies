@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs';
 import type { Locator, Page } from '@playwright/test';
 
 import { sleep } from './env.ts';
+import { isRust, rustControl } from './rust-interface.ts';
 import { within } from './stream.ts';
 
 // Records the core's upload progress messages, so a check can wait for the
@@ -40,14 +41,16 @@ function fileSha(path: string): string | null {
  * was found, and the hash of the bytes the browser was handed.
  */
 export async function rowDownload(page: Page, dialog: Locator, name: string, timeoutS = 30): Promise<[boolean, string | null]> {
-    const row = dialog.locator(`text="${name}"`).first();
+    const rust = await isRust(page);
+    const row = rust ? rustControl(page, `file:${name}`) : dialog.locator(`text="${name}"`).first();
     for (const until = Date.now() + timeoutS * 1000; Date.now() < until && !(await row.count());) await sleep(400);
     if (!(await row.count())) return [false, null];
     try {
         // The row is the grid around the name; its Download button is the
         // sibling of the name cell, so it is reached from the row rather than
         // the label.
-        const button = row.locator('xpath=ancestor::div[1]').locator('button[aria-label="Download"]').first();
+        const button = rust ? rustControl(page, `files:download:${name}`)
+            : row.locator('xpath=ancestor::div[1]').locator('button[aria-label="Download"]').first();
         if (!(await button.count())) return [false, null];
         const [download] = await Promise.all([page.waitForEvent('download', { timeout: 20_000 }), button.click()]);
         const path = await download.path();

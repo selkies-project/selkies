@@ -34,9 +34,10 @@ import { chromium, test } from '@playwright/test';
 
 import { BROWSER_ARGS, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { barOpenMenuItem } from '../lib/dashboard.ts';
+import { barOpenMenuItem, control, sidebarSection } from '../lib/dashboard.ts';
 import { onPath } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
+import { isRust } from '../lib/rust-interface.ts';
 import { Host, runtimeDir } from '../lib/host.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
@@ -217,6 +218,7 @@ const waitVideo = (page: Page, mode: string): Promise<unknown> => (mode === 'web
 
 /** Reach the printing controls: the sidebar's Printing section, or a bar layout's menu's Printing submenu. */
 async function openPrintingUi(page: Page, dashboard: string): Promise<boolean> {
+    if (await isRust(page)) return await sidebarSection(page, 'printing') && (await control(page, '#printAutoToggle')).count().then((count) => count > 0);
     if (dashboard === 'default') {
         try {
             if ((await page.locator('#printing-content').count()) === 0) {
@@ -243,6 +245,7 @@ async function openPrintingUi(page: Page, dashboard: string): Promise<boolean> {
 
 /** Documents listed: one save link each, whatever else the row offers. */
 async function rows(page: Page, dashboard: string): Promise<number> {
+    if (await isRust(page)) return page.locator('[data-id^="tool:print:save:"]').count();
     return dashboard === 'default' ? page.locator('#printing-content .print-job').count() : page.locator('[role="menu"] a[download]').count();
 }
 
@@ -260,7 +263,8 @@ async function press(control: Locator): Promise<void> {
 }
 
 /** A document row's icon control, named by its title ("Print" or "Save"). */
-function rowControl(page: Page, dashboard: string, label: string, index = 0): Locator {
+async function rowControl(page: Page, dashboard: string, label: string, index = 0): Promise<Locator> {
+    if (await isRust(page)) return page.locator(`[data-id="tool:print:${label.toLowerCase()}:${index}"]`);
     if (dashboard === 'default') return page.locator('#printing-content .print-job').nth(index).locator(`[title="${label}"]`);
     return page.locator(`[role="menu"] :is(button, a)[title="${label}"]`).nth(index);
 }
@@ -302,7 +306,7 @@ async function dashboardRound(host: Host, res: Checks, mode: string, dashboard: 
         res.check(`${dashboard}: automatic printing opened it in a frame and printed it`, (await frames(page)) === 1 && (await waitPrintCalls(page, 1)), [await frames(page), await printCalls(page)]);
         res.check(`${dashboard}: the printing controls appear with the document`, (await openPrintingUi(page, dashboard)) && (await rows(page, dashboard)) === 1, await rows(page, dashboard));
 
-        await press(page.locator('#printAutoToggle'));
+        await press(await control(page, '#printAutoToggle'));
         if (queueAvailable(runtime)) {
             res.check(`${dashboard}: lp prints to the Selkies queue`, lp(runtime, 'Quarterly report', writeSample('quarterly.pdf')));
         } else {
@@ -314,13 +318,13 @@ async function dashboardRound(host: Host, res: Checks, mode: string, dashboard: 
             r(names(got)) === r(['Pending.pdf', 'Quarterly report.pdf']) && (await blobBytes(page, got[1].url)).subarray(0, 4).toString() === '%PDF', got);
         res.check(`${dashboard}: with automatic printing off it waits in the list`, (await frames(page)) === 1 && (await openPrintingUi(page, dashboard)) && (await rows(page, dashboard)) === 2,
             [await frames(page), await rows(page, dashboard)]);
-        await press(rowControl(page, dashboard, 'Print', 1));
+        await press(await rowControl(page, dashboard, 'Print', 1));
         await sleep(1000);
         res.check(`${dashboard}: the print button opens it in a frame and prints it`, (await frames(page)) === 2 && (await waitPrintCalls(page, 2)), [await frames(page), await printCalls(page)]);
         await dropFrames(page);
         // A bar layout's panel is a menu, and printing from it closed it.
         await openPrintingUi(page, dashboard);
-        const [download] = await Promise.all([page.waitForEvent('download', { timeout: 15_000 }), press(rowControl(page, dashboard, 'Save', 0))]);
+        const [download] = await Promise.all([page.waitForEvent('download', { timeout: 15_000 }), press(await rowControl(page, dashboard, 'Save', 0))]);
         const saved = await download.path();
         res.check(`${dashboard}: the save link hands the browser the same bytes under the document's name`, download.suggestedFilename() === 'Pending.pdf' && sha(readFileSync(saved)) === sha(PDF), download.suggestedFilename());
 

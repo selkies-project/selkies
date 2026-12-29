@@ -44,7 +44,7 @@ import { test } from '@playwright/test';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { FF_E2E_PROFILE, openh264Version, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { openVideoSettings } from '../lib/dashboard.ts';
+import { choices, control, openVideoSettings } from '../lib/dashboard.ts';
 import { encoderField, ENGINES, lastStreamLine, openPage, TURBO } from '../lib/encode.ts';
 import { Host, type Held } from '../lib/host.ts';
 import { near, PAINT, Picture, sampleAt } from '../lib/picture.ts';
@@ -214,9 +214,7 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
             const video = await waitVideo(page, mode);
             res.check(`${tag}: stream up`, Boolean(video), video);
             const opened = await openVideoSettings(page, 'default');
-            const options = opened
-                ? await within(page.evaluate(() => [...document.querySelectorAll('#encoderSelect option')].map((o) => (o instanceof HTMLOptionElement ? o.value : ''))))
-                : [];
+            const options = opened ? (await choices(page, '#encoderSelect')).map((one) => one.value) : [];
             if (mode === 'webrtc') {
                 // WebRTC carries the full-frame encoders alone, those the engine's
                 // RTP receiver takes; JPEG's striped framing never shows.
@@ -229,7 +227,7 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
             let seen = await waitStripes(page, false);
             res.check(`${tag}: default stream is full-frame`, video !== null && isFullframe(seen, video.h), seen);
             let before = await streamLineCount(host);
-            await page.selectOption('#encoderSelect', 'jpeg');
+            await (await control(page, '#encoderSelect')).selectOption('jpeg');
             let line = await waitStreamLine(host, before);
             res.check(`${tag}: capture restarted on jpeg`, Boolean(line), encoderField(line));
             seen = await waitStripes(page, true);
@@ -239,7 +237,7 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
             let sample = await picture.wait(page);
             res.check(`${tag}: the picture decodes as jpeg`, picture.matches(sample), sample);
             before = await streamLineCount(host);
-            await page.selectOption('#encoderSelect', 'h264enc');
+            await (await control(page, '#encoderSelect')).selectOption('h264enc');
             line = await waitStreamLine(host, before);
             res.check(`${tag}: capture restarted back on h264enc`, Boolean(line), encoderField(line));
             seen = await waitStripes(page, false);

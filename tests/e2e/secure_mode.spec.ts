@@ -57,8 +57,9 @@ import { test } from '@playwright/test';
 
 import { launchBrowser, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { barOpenMenuItem } from '../lib/dashboard.ts';
+import { barOpenMenuItem, control, sidebarSection } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { isRust } from '../lib/rust-interface.ts';
 import { Host } from '../lib/host.ts';
 import { waitWrVideo, waitWsVideo, within, type VideoSize } from '../lib/stream.ts';
 import { RawWs } from '../lib/wsclient.ts';
@@ -635,11 +636,8 @@ async function runTokensFile(host: Host): Promise<Checks> {
 async function openFilesModal(page: Page, dashboard: string): Promise<boolean> {
     try {
         if (dashboard === 'default') {
-            await page.locator('.toggle-handle').first().click();
-            await sleep(500);
-            await page.locator('.sidebar-section-header:has-text("Files")').first().click();
-            await sleep(500);
-            await page.locator('button:has-text("Download Files")').first().click();
+            await sidebarSection(page, 'Files');
+            await (await control(page, '#files-content button:has-text("Download Files")')).click();
         } else if (!(await barOpenMenuItem(page, 'Files'))) {
             return false;
         }
@@ -657,7 +655,7 @@ async function openFilesModal(page: Page, dashboard: string): Promise<boolean> {
  * page itself was handed it.
  */
 async function checkManager(res: Checks, page: Page, requests: readonly Seen[], label: string, dashboard: string): Promise<void> {
-    const dialog = '[role="dialog"]:has-text("hello.txt")';
+    const dialog = (await isRust(page)) ? '[role="dialog"] [data-id="file:hello.txt"]' : '[role="dialog"]:has-text("hello.txt")';
     for (const until = Date.now() + 15_000; Date.now() < until && !(await page.locator(dialog).count());) await sleep(500);
     res.check(`${dashboard}: the file manager lists the directory on the ${label} page`, (await page.locator(dialog).count()) > 0);
     const browses = requests.filter((r) => r[1].includes('/api/file-manager/browse'));
@@ -700,16 +698,14 @@ async function runDashboards(host: Host): Promise<Checks> {
                 // operator credential a session user does not hold.
                 await page.keyboard.press('Escape');
                 await sleep(500);
-                await page.locator('.sidebar-section-header:has-text("Sharing")').first().click();
-                await sleep(500);
-                const shared = await ev<string[]>(page, "(() => { const links = []; for (const b of document.querySelectorAll('#sharing-content button[aria-label]')) links.push(b.getAttribute('aria-label')); return links; })()");
+                await sidebarSection(page, 'Sharing');
+                const shared = await ev<string[]>(page, "(() => { const links = []; for (const b of document.querySelectorAll('#sharing-content button[aria-label], [data-id^=\"share:copy:\"]')) links.push(b.getAttribute('aria-label')); return links; })()");
                 res.check('default: the sharing section lists the links to copy', shared.length >= 1, shared);
                 const shareable = await ev<string>(page, "location.href.split('#')[0].split('?')[0]");
                 res.check('default: the shareable address carries no token, the sharer\'s own included', !shareable.includes('token'), shareable);
-                await page.locator('.sidebar-section-header:has-text("Video")').first().click();
-                await sleep(500);
+                await sidebarSection(page, 'Video');
                 const baseNavs = navigations.length;
-                await page.locator('#streamModeSelect').first().selectOption({ value: 'webrtc' });
+                await (await control(page, '#streamModeSelect')).selectOption('webrtc');
                 let switched = false;
                 for (const until = Date.now() + 20_000; Date.now() < until && !switched;) {
                     // Yields to Playwright, so a dialog would reach the handler.

@@ -39,13 +39,17 @@ import { test } from '@playwright/test';
 
 import { launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { barOpenMenuItem, closeDialogs, sidebarSection } from '../lib/dashboard.ts';
+import { barOpenMenuItem, closeDialogs, control, sidebarSection } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, REPO, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
+import { isRust, rustControl } from '../lib/rust-interface.ts';
 import { Host } from '../lib/host.ts';
 import { rowDownload, UPLOAD_JS, waitUploadEnd, type Upload } from '../lib/transfers.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
+/** The buttons of the sidebar's Files section. */
+const UPLOAD_FILES = '#files-content button:has-text("Upload Files")';
+const DOWNLOAD_FILES = '#files-content button:has-text("Download Files")';
 const FILES_DIR = join(WORKDIR, 'file-manager');
 // One byte over the client's UPLOAD_CHUNK_BYTES: the smallest file the page
 // slices into two POSTs.
@@ -325,7 +329,7 @@ async function openFilesUi(page: Page, dashboard: string): Promise<boolean> {
     if (dashboard === 'default') {
         try {
             await sidebarSection(page, 'Files');
-            return (await page.locator('#files-content').count()) > 0;
+            return (await filesButtons(page, dashboard)).some(Boolean);
         } catch (e) {
             process.stdout.write(`      (files section: ${String(e)})\n`);
             return false;
@@ -345,7 +349,7 @@ async function openFilesUi(page: Page, dashboard: string): Promise<boolean> {
  */
 async function filesButtons(page: Page, dashboard: string): Promise<[boolean, boolean]> {
     if (dashboard === 'default') {
-        return [(await page.locator('#files-content button:has-text("Upload Files")').count()) > 0, (await page.locator('#files-content button:has-text("Download Files")').count()) > 0];
+        return [(await (await control(page, UPLOAD_FILES)).count()) > 0, (await (await control(page, DOWNLOAD_FILES)).count()) > 0];
     }
     const dialog = page.locator('[role="dialog"]:has-text("Files")');
     if (!(await dialog.count())) return [false, false];
@@ -356,7 +360,7 @@ async function filesButtons(page: Page, dashboard: string): Promise<[boolean, bo
 
 /** The open file manager dialog, or null when it is not up. */
 async function managerDialog(page: Page): Promise<Locator | null> {
-    const dialog = page.locator('[role="dialog"]:has-text("Files")').first();
+    const dialog = (await isRust(page)) ? page.locator('.selkies-ui-words [role="dialog"]').first() : page.locator('[role="dialog"]:has-text("Files")').first();
     return (await dialog.count()) ? dialog : null;
 }
 
@@ -405,14 +409,14 @@ async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: str
     if (dashboard === 'default') {
         // The sidebar's Upload Files button asks the core's uploader for its
         // picker straight away, with no manager in between.
-        const chosen = await choose(page, page.locator('#files-content button:has-text("Upload Files")').first(), name, payload);
+        const chosen = await choose(page, await control(page, UPLOAD_FILES), name, payload);
         res.check(`${dashboard}: Upload Files opens the browser's file chooser`, chosen);
         const ups = await waitUploadEnd(page, name);
         res.check(`${dashboard}: the upload reports its end to the dashboard`, ended(ups), ups.slice(-2));
         res.check(`${dashboard}: the upload landed in file_manager_path byte for byte`, (await waitFile(onDisk(name), 5)) && fileSha(onDisk(name)) === sha(payload));
         // The chooser took the focus; the manager is reached through the section again.
         await openFilesUi(page, dashboard);
-        await page.locator('#files-content button:has-text("Download Files")').first().click();
+        await (await control(page, DOWNLOAD_FILES)).click();
         await sleep(1500);
     } else {
         // The manager's own Upload button asks the core's uploader for its picker.
@@ -444,9 +448,11 @@ async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: str
     const inner = `${dashboard}-${mode}-in-folder.bin`;
     const innerPayload = randomBytes(4096);
     try {
-        await dialog.locator(`button:has-text("${folder}")`).first().click();
-        await dialog.locator(`nav button:has-text("${folder}")`).first().waitFor({ timeout: 10_000 });
-        const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 8000 }), dialog.locator('button[aria-label="Upload"]').first().click()]);
+        const rust = await isRust(page);
+        await (rust ? rustControl(page, `file:${folder}`) : dialog.locator(`button:has-text("${folder}")`).first()).click();
+        await (rust ? rustControl(page, 'files:up') : dialog.locator(`nav button:has-text("${folder}")`).first()).waitFor({ state: 'attached', timeout: 10_000 });
+        const upload = rust ? rustControl(page, 'files:upload') : dialog.locator('button[aria-label="Upload"]').first();
+        const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 8000 }), upload.click()]);
         await chooser.setFiles({ name: inner, mimeType: 'application/octet-stream', buffer: innerPayload });
     } catch (e) {
         process.stdout.write(`      (upload into a folder: ${String(e)})\n`);
@@ -516,9 +522,9 @@ async function largeThroughPage(res: Checks, page: Page, dashboard: string, post
     const shown: number[] = [];
     // A transfer with no visible progress reads as a dashboard that dropped
     // it, which is the whole reason the notification exists: a toast in
-    // either layout.
+    // either layout, a notice of the Rust interface.
     const sample = async (): Promise<void> => {
-        if (!shown.length && (await page.locator('[data-sonner-toast]:has-text("chunked-src.bin")').count()) > 0) shown.push((Date.now() - started) / 1000);
+        if (!shown.length && (await page.locator('[data-sonner-toast]:has-text("chunked-src.bin"), .selkies-ui-words [data-id="notice:chunked-src.bin"]').count()) > 0) shown.push((Date.now() - started) / 1000);
     };
     const ups = await waitUploadEnd(page, 'chunked-src.bin', 180, sample);
     const elapsed = (Date.now() - started) / 1000;

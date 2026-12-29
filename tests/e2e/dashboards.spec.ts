@@ -21,11 +21,13 @@ import { chromium, test } from '@playwright/test';
 import { BROWSER_ARGS, launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import {
+    choices, control, named, sliderShown,
     BAR_MENU_TRIGGERS, barCloseMenus, barClosePanel, barGamepadPanel, barMenuText, barOpenMenuItem, barShow, barTool, CHROME,
-    closeDialogs, control, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
+    closeDialogs, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
     isSidebar, openAudioSettings, openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarIsOpen, sidebarMenuItem,
     sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk, waitInterface,
 } from '../lib/dashboard.ts';
+import { isRust } from '../lib/rust-interface.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
@@ -141,7 +143,7 @@ async function barClipboardSeedCheck(host: Host, page: Page, res: Checks): Promi
     let shown = '';
     if (opened) {
         try {
-            const area = page.locator('#dashboardClipboardTextarea');
+            const area = await control(page, '#dashboardClipboardTextarea');
             await area.waitFor({ state: 'visible', timeout: 4000 });
             shown = await area.inputValue();
         } catch (e) {
@@ -158,7 +160,7 @@ async function barClipboardSeedCheck(host: Host, page: Page, res: Checks): Promi
  * user's any more: leaving the box posts nothing.
  */
 async function editedThenReplacedCheck(host: Host, page: Page, res: Checks): Promise<void> {
-    const area = page.locator('#dashboardClipboardTextarea');
+    const area = await control(page, '#dashboardClipboardTextarea');
     await within(page.evaluate(() => {
         window.__uiPosts = [];
         window.addEventListener('message', (e: MessageEvent<{ type?: string }>) => {
@@ -947,7 +949,7 @@ async function dashBlock(host: Host, dashboard: string): Promise<Checks> {
         try {
             const opened = await openVideoSettings(page, dashboard, '#framerateSlider');
             await sleep(1000);
-            if (await page.locator('#framerateSlider').count()) {
+            if (await (await control(page, '#framerateSlider')).count()) {
                 // The slider carries an index into its frame rate stops, and the
                 // display's own stop sits right after the listed stop of its
                 // rate, so two stops down is a change of rate from whatever the
@@ -972,7 +974,7 @@ async function dashBlock(host: Host, dashboard: string): Promise<Checks> {
         res.check('UI framerate change applied server-side', changed && applied, newlog.slice(-160));
 
         await openVideoSettings(page, dashboard, '#streamModeSelect');
-        const sel = page.locator('#streamModeSelect').first();
+        const sel = await control(page, '#streamModeSelect');
         if (await sel.count()) await sel.selectOption({ value: 'webrtc' });
         else await post(page, { type: 'mode', mode: 'webrtc' });
         await sleep(1500);
@@ -1082,7 +1084,7 @@ async function gatesBlock(host: Host, dashboard: string): Promise<Checks> {
         res.check('ui_sidebar_show_gamepads=false keeps the gamepad input toggle', pad, pad);
         res.check('ui_sidebar_show_gamepads=false hides the gamepads section', !section, section);
         await openScreenSettings(page, dashboard, 'button:has-text("Scale Locally")');
-        const preset = await page.locator('#resolutionPresetSelect').count();
+        const preset = await (await control(page, '#resolutionPresetSelect')).count();
         // The button beside the resolution controls, so an unopened panel cannot pass.
         const scale = await page.locator('button:has-text("Scale Locally")').count();
         res.check('screen settings reachable (scale-locally button present)', scale > 0, scale);
@@ -1262,16 +1264,16 @@ async function dpiForResolutionBlock(host: Host, dashboard: string): Promise<Che
             // The desktop's own DPI is left where the last session put it
             // until something changes it, so the picker is where the starting
             // pick reads: the display's, with no resolution of its own to follow.
-            const before = await page.locator('#uiScalingSelect').inputValue();
+            const before = await (await control(page, '#uiScalingSelect')).inputValue();
             res.check("the picker starts on the display's own pick", before === '96', before);
             // A bar layout's tab holds the picker and the presets in two cards, one open at a time.
             if (dashboard !== 'default') await openScreenSettings(page, dashboard, '#resolutionPresetSelect');
-            await page.selectOption('#resolutionPresetSelect', DPI_PRESET);
+            await (await control(page, '#resolutionPresetSelect')).selectOption(DPI_PRESET);
             await sleep(1000);
             const dpi = await waitXft(DPI_PRESET_PICK);
             res.check(`a ${DPI_PRESET} preset scales the desktop to its own pick`, dpi === DPI_PRESET_PICK, `Xft.dpi=${dpi}`);
             if (dashboard !== 'default') await openScreenSettings(page, dashboard, '#uiScalingSelect');
-            const shown = await page.locator('#uiScalingSelect').inputValue();
+            const shown = await (await control(page, '#uiScalingSelect')).inputValue();
             res.check('and the picker shows the same number', shown === String(DPI_PRESET_PICK), shown);
         } finally {
             await browser.close();
@@ -1282,7 +1284,8 @@ async function dpiForResolutionBlock(host: Host, dashboard: string): Promise<Che
     return res;
 }
 
-const ARROWS = "[...document.querySelectorAll('.screen-placement-overlay button')]";
+/** The sides a second screen can stand at, as buttons: the dashboard's arrows, or the Rust interface's. */
+const ARROWS = `[...document.querySelectorAll('.screen-placement-overlay button, .selkies-ui-words button[data-id*=":launch:"]')]`;
 
 /**
  * A refused second-display window leaves the placement arrows up. The window
@@ -1309,7 +1312,7 @@ async function secondScreenBlock(host: Host, dashboard: string): Promise<Checks>
                 opened = await barOpenMenuItem(page, 'Add a screen');
             } else {
                 opened = await openScreenSettings(page, dashboard);
-                await ev(page, "(() => { const add = [...document.querySelectorAll('button')].find(b => /add screen/i.test(b.textContent)); if (add) add.click(); })()");
+                await (await named(page, /add screen/i)).click();
             }
             await sleep(2000);
             const shown = await ev<number>(page, `${ARROWS}.length`);
@@ -1319,7 +1322,7 @@ async function secondScreenBlock(host: Host, dashboard: string): Promise<Checks>
             const still = await ev<number>(page, `${ARROWS}.length`);
             res.check('a refused window leaves the arrows up rather than clearing them', still === shown, `${still} of ${shown} arrows`);
             res.check('no second window was opened', ctx.pages().length === 1, `${ctx.pages().length} page(s)`);
-            if (dashboard === 'default') await arrowThemeCheck(page, res);
+            if (dashboard === 'default' && !(await isRust(page))) await arrowThemeCheck(page, res);
         } finally {
             await browser.close();
         }
@@ -1398,7 +1401,7 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
                     await barOpenMenuItem(page, 'Add a screen');
                 } else {
                     await openScreenSettings(page, dashboard);
-                    await page.getByRole('button', { name: /add screen/i }).first().click();
+                    await (await named(page, /add screen/i)).click();
                 }
             };
             await add();
@@ -1417,7 +1420,7 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
                     // The one other monitor has the second display's window, so the side is asked for.
                     const asked = await ev<number>(page, `${ARROWS}.length`);
                     res.check(`with no monitor left it asks where ${next} goes`, asked === 4, `${asked} arrows`);
-                    await page.locator('.screen-placement-overlay button[aria-label="Right"]').click({ timeout: 5000 });
+                    await (await control(page, (await isRust(page)) ? 'display2:launch:right' : '.screen-placement-overlay button[aria-label="Right"]')).click({ timeout: 5000 });
                     await sleep(1500);
                     const last = opened.at(-1)?.url() ?? '';
                     res.check(`and opens ${next} there`, last.endsWith(`#${next}-right`), last.slice(-24));
@@ -1427,7 +1430,9 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
                 await page.bringToFront();
                 if (dashboard === 'default') {
                     await openScreenSettings(page, dashboard);
-                    res.check('a full session offers no more', await page.getByRole('button', { name: /add screen/i }).count() === 0);
+                    // The Rust interface keeps the button, off, with the reason.
+                    const more = page.getByRole('button', { name: /add screen/i, disabled: (await isRust(page)) ? false : undefined });
+                    res.check('a full session offers no more', await more.count() === 0);
                 } else {
                     res.check('a full session offers no more', !await barOpenMenuItem(page, 'Add a screen'));
                 }
@@ -1447,7 +1452,7 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
  */
 async function clickRawPointerMotion(page: Page, dashboard: string): Promise<boolean> {
     if (!(await openScreenSettings(page, dashboard, '#rawPointerMotionToggle'))) return false;
-    const toggle = page.locator('#rawPointerMotionToggle');
+    const toggle = await control(page, '#rawPointerMotionToggle');
     if (!(await toggle.count())) return false;
     await toggle.first().scrollIntoViewIfNeeded();
     await toggle.first().click();
@@ -1517,8 +1522,8 @@ async function rateControlBlock(host: Host, dashboard: string, mode = 'websocket
     const res = new Checks(`rate-control-${dashboard}-${mode}`);
     const url = await dashboardServer(host, `rate-${dashboard}-${mode}`, dashboard, mode, { SELKIES_VIDEO_CRF: '30', SELKIES_VIDEO_BITRATE: '4000' });
     const steps = [
-        { pick: 'crf', label: 'Video CRF (', shown: '(30)', line: 'CRF: 30', moved: /Updated CRF live: \d+ -> (\d+)/g, value: '30' },
-        { pick: 'cbr', label: 'Video Bitrate (', shown: '(4 Mbps)', line: 'CBR 4000', moved: /Updated video bitrate: \d+ -> (\d+)/g, value: '4000' },
+        { pick: 'crf', slider: '#videoCRFSlider', shown: '(30)', line: 'CRF: 30', moved: /Updated CRF live: \d+ -> (\d+)/g, value: '30' },
+        { pick: 'cbr', slider: '#videoBitrateSlider', shown: '(4 Mbps)', line: 'CBR 4000', moved: /Updated video bitrate: \d+ -> (\d+)/g, value: '4000' },
     ];
     try {
         const browser = await launchChromium();
@@ -1534,7 +1539,7 @@ async function rateControlBlock(host: Host, dashboard: string, mode = 'websocket
                 await sleep(2000);
                 const log = await host.log(mark);
                 const lines = streamLines(log);
-                const text = await page.locator('label', { hasText: step.label }).first().innerText({ timeout: 3000 });
+                const text = (await sliderShown(page, step.slider)) ?? '';
                 res.check(`${step.pick}: the dashboard shows the operator's value`, text.includes(step.shown), text);
                 const targets = [...log.matchAll(step.moved)].map((m) => m[1]);
                 res.check(`${step.pick}: the server keeps the value the dashboard shows`, targets.every((t) => t === step.value), targets);
@@ -1553,8 +1558,8 @@ async function rateControlBlock(host: Host, dashboard: string, mode = 'websocket
 /** Open either layout's video settings, where the rate control and its value show. */
 async function pickRateControlOpen(page: Page, dashboard: string): Promise<boolean> {
     try {
-        if (!(await page.locator('#rateControlSelect').count())) await openVideoSettings(page, dashboard, '#rateControlSelect');
-        return (await page.locator('#rateControlSelect').count()) > 0;
+        if (!(await (await control(page, '#rateControlSelect')).count())) await openVideoSettings(page, dashboard, '#rateControlSelect');
+        return (await (await control(page, '#rateControlSelect')).count()) > 0;
     } catch {
         return false;
     }
@@ -1579,11 +1584,11 @@ async function settingsFollowBlock(host: Host, dashboard: string, mode = 'websoc
             res.check(`${step}: the video settings open`, false, '');
             return;
         }
-        const text = await ev<string>(page, 'document.body.innerText');
+        const [crf, rate] = [await sliderShown(page, '#videoCRFSlider'), await sliderShown(page, '#framerateSlider')];
         const line = streamLines(await host.log()).at(-1) ?? '';
         const fps = /FPS: (\d+)/.exec(line);
-        res.check(`${step}: the dashboard shows the CRF the server streams with`, line.includes('CRF: 30') && text.includes('Video CRF (30)'), line.slice(0, 90));
-        res.check(`${step}: the dashboard shows the frame rate the server streams with`, fps !== null && text.includes(`(${fps[1]} FPS)`), fps ? fps[1] : null);
+        res.check(`${step}: the dashboard shows the CRF the server streams with`, line.includes('CRF: 30') && (crf ?? '').includes('Video CRF (30)'), [line.slice(0, 90), crf]);
+        res.check(`${step}: the dashboard shows the frame rate the server streams with`, fps !== null && (rate ?? '').toUpperCase().includes(`(${fps[1]} FPS)`), [fps ? fps[1] : null, rate]);
     };
     try {
         const browser = await launchChromium();
@@ -1630,29 +1635,32 @@ interface AudioShown {
 }
 
 /** Read `AudioShown` off a page whose audio settings are open. */
-const audioShown = (page: Page): Promise<AudioShown> => ev<AudioShown>(page, `(() => {
-    const el = (id) => document.getElementById(id);
-    const label = (id) => el(id) ? document.querySelector('label[for="' + id + '"]').textContent : null;
-    const stored = Object.keys(localStorage).find((k) => k.endsWith('_audio_frame_duration_ms'));
+async function audioShown(page: Page): Promise<AudioShown> {
+    const held = await ev<Pick<AudioShown, 'packet' | 'asked' | 'channels'>>(page, `(() => {
+        const stored = Object.keys(localStorage).find((k) => k.endsWith('_audio_frame_duration_ms'));
+        return {
+            packet: stored ? localStorage.getItem(stored) : null,
+            asked: (window.__hints || []).at(-1),
+            channels: (window.__channels || []).at(-1),
+        };
+    })()`);
+    const [codec, bitrate, hint] = [await control(page, '#audioCodecSelect'), await control(page, '#audioBitrateSlider'), await control(page, '#audioLowLatencyHintToggle')];
     return {
-        codec: el('audioCodecSelect') && el('audioCodecSelect').value,
-        buffer: label('audioBufferSizeSlider'),
-        bitrate: label('audioBitrateSlider'),
-        bitrateLocked: !!el('audioBitrateSlider') && el('audioBitrateSlider').disabled,
-        hint: el('audioLowLatencyHintToggle') && el('audioLowLatencyHintToggle').getAttribute('aria-checked'),
-        packet: stored ? localStorage.getItem(stored) : null,
-        asked: (window.__hints || []).at(-1),
-        channels: (window.__channels || []).at(-1),
+        codec: (await codec.count()) ? await codec.inputValue() : null,
+        buffer: await sliderShown(page, '#audioBufferSizeSlider'),
+        bitrate: await sliderShown(page, '#audioBitrateSlider'),
+        bitrateLocked: (await bitrate.count()) > 0 && await bitrate.isDisabled(),
+        hint: (await hint.count()) ? await hint.getAttribute('aria-checked') : null,
+        ...held,
     };
-})()`);
+}
 
 /** Move the Target Buffer slider to `ms` by the keyboard, a stop at a time. */
 async function pickBuffer(page: Page, ms: number): Promise<void> {
-    const slider = page.locator('#audioBufferSizeSlider');
-    const label = page.locator('label[for="audioBufferSizeSlider"]');
+    const slider = await control(page, '#audioBufferSizeSlider');
     await slider.focus({ timeout: 5000 });
     for (let i = 0; i < 8; i++) {
-        const at = Number(/\(([\d.]+) ms\)/.exec((await label.textContent()) ?? '')?.[1]);
+        const at = Number(/\(([\d.]+) ms\)/.exec((await sliderShown(page, '#audioBufferSizeSlider')) ?? '')?.[1]);
         if (at === ms) break;
         await page.keyboard.press(at < ms ? 'ArrowRight' : 'ArrowLeft');
         await sleep(150);
@@ -1739,7 +1747,7 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         held = await leastHeld(beside);
         res.check('which the page beside it does not', !!s.buffer?.includes('(10 ms)') && held < 60, [held, s]);
 
-        await page.selectOption('#audioCodecSelect', 'pcm', { timeout: 5000 });
+        await (await control(page, '#audioCodecSelect')).selectOption('pcm', { timeout: 5000 });
         await sleep(2500);
         s = await audioShown(page);
         res.check('PCM shows its own bitrate, read-only', !!s.bitrate?.includes('3072') && s.bitrateLocked, s);
@@ -1764,7 +1772,7 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         s = await audioShown(page);
         res.check("and PCM's again once that client has left", !!s.bitrate?.includes('3072') && s.bitrateLocked, s);
 
-        await page.locator('#audioLowLatencyHintToggle').click({ timeout: 5000 });
+        await (await control(page, '#audioLowLatencyHintToggle')).click({ timeout: 5000 });
         await sleep(3000);
         s = await audioShown(page);
         held = await leastHeld(page);
@@ -1784,9 +1792,9 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         page = await opened(browser, url);
         s = await audioShown(page);
         held = await leastHeld(page);
-        const stops = await ev<string>(page, "document.getElementById('audioBufferSizeSlider').max");
+        const stops = await ev<string>(page, "document.getElementById('audioBufferSizeSlider')?.max ?? 'drawn'");
         res.check("the slider starts at the operator's first size, held in reserve, among the ones listed",
-            !!s.buffer?.includes('(40 ms)') && held >= 20 && stops === '2', [held, stops, s]);
+            !!s.buffer?.includes('(40 ms)') && held >= 20 && ['2', 'drawn'].includes(stops), [held, stops, s]);
         await page.context().close();
         await host.stop();
 
@@ -1843,14 +1851,14 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
 
 /** The Turbo and paint-over switches of either layout, opening its video settings first. */
 async function paintOverSwitches(page: Page, dashboard: string): Promise<[Locator, Locator]> {
-    if (!(await page.locator('#videoStreamingModeToggle').count())) await openVideoSettings(page, dashboard, '#videoStreamingModeToggle');
-    return [page.locator('#videoStreamingModeToggle'), page.locator('#usePaintOverQualityToggle')];
+    if (!(await (await control(page, '#videoStreamingModeToggle')).count())) await openVideoSettings(page, dashboard, '#videoStreamingModeToggle');
+    return [(await control(page, '#videoStreamingModeToggle')), (await control(page, '#usePaintOverQualityToggle'))];
 }
 
 /** Either layout's CPU encoding threads switch, opening its video settings first. */
 async function cpuThreadingSwitch(page: Page, dashboard: string): Promise<Locator> {
-    if (!(await page.locator('#cpuEncodeThreadingToggle').count())) await openVideoSettings(page, dashboard, '#cpuEncodeThreadingToggle');
-    return page.locator('#cpuEncodeThreadingToggle');
+    if (!(await (await control(page, '#cpuEncodeThreadingToggle')).count())) await openVideoSettings(page, dashboard, '#cpuEncodeThreadingToggle');
+    return control(page, '#cpuEncodeThreadingToggle');
 }
 
 /** The threads pixelflux's last "Encoder: software" line names, 0 without one. */
@@ -1936,7 +1944,7 @@ async function cpuThreadingBlock(host: Host, dashboard: string): Promise<Checks>
                 } else if (kase === 'to-vp8') {
                     res.check('x264 first: shown on', (await one(sw)) && (await switchOn(sw.first())), '');
                     await openVideoSettings(page, dashboard, '#encoderSelect');
-                    await page.selectOption('#encoderSelect', 'vp8enc');
+                    await (await control(page, '#encoderSelect')).selectOption('vp8enc');
                     await sleep(6000);
                     sw = await cpuThreadingSwitch(page, dashboard);
                     res.check("moved to VP8, it reads off, the server's value for VP8", (await one(sw)) && !(await switchOn(sw.first())), '');
@@ -1949,7 +1957,7 @@ async function cpuThreadingBlock(host: Host, dashboard: string): Promise<Checks>
                     await sleep(3000);
                     await cpuThreadingSwitch(page, dashboard);
                     await openVideoSettings(page, dashboard, '#encoderSelect');
-                    await page.selectOption('#encoderSelect', 'h264enc');
+                    await (await control(page, '#encoderSelect')).selectOption('h264enc');
                     await sleep(6000);
                     sw = await cpuThreadingSwitch(page, dashboard);
                     res.check('after a reload, back on x264 it reads on: the echo was no request', (await one(sw)) && (await switchOn(sw.first())), '');
@@ -2110,7 +2118,7 @@ async function paintOverBlock(host: Host, dashboard: string, engine: Engine): Pr
             await waitWsVideo(page, 45);
             await sleep(2000);
             const [turbo, paint] = await paintOverSwitches(page, dashboard);
-            const quality = page.locator('#videoPaintoverCRFSlider');
+            const quality = await control(page, '#videoPaintoverCRFSlider');
             res.check('CBR: the paint-over switch is hidden', (await turbo.count()) === 1 && (await paint.count()) === 0, `switches ${await turbo.count()} ${await paint.count()}`);
             res.check('CBR: the paint-over quality is shown', (await quality.count()) === 1, await quality.count());
         } finally {
@@ -3092,7 +3100,7 @@ async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Che
                 window.dispatchEvent(new Event('selkies-stream-stats')); })()`));
             res.check('a connection that turns poor is said', poor.includes('Poor connection'), [poor, await ev(page, 'window.__missed')]);
             await sidebarSection(page, 'Video Settings');
-            const picker = page.locator('#streamModeSelect');
+            const picker = await control(page, '#streamModeSelect');
             const carried = "This page runs over the WebSocket: the network lets no WebTransport (UDP) through.";
             const noted = await told(() => post(page, { type: 'streamTransport', mode: 'webtransport', reason: 'network' }));
             res.check('why the stream is not over WebTransport is said once, and described with the picker', noted.join() === carried
@@ -3145,7 +3153,7 @@ async function lessMotionBlock(host: Host, layout: string): Promise<Checks> {
             if (layout === 'default') {
                 await sidebarOpen(page);
                 await sidebarSection(page, 'Shortcuts');
-                await page.locator('#keyboardShortcutsToggle').click();
+                await (await control(page, '#keyboardShortcutsToggle')).click();
                 await sidebarClose(page);
             } else {
                 await openBarSettingsTab(page, 'Video');
@@ -3177,7 +3185,7 @@ async function highContrastBlock(host: Host, colorScheme: 'light' | 'dark'): Pro
         const [on, off] = [await shot(page.locator('.action-button[aria-pressed="true"]').first()), await shot(page.locator('.action-button[aria-pressed="false"]').first())];
         res.check('a stream that is on looks unlike one that is off', colorsApart(inside(on), inside(off)) > 48, [inside(on), inside(off)]);
         await sidebarSection(page, 'Shortcuts');
-        const toggle = page.locator('#keyboardShortcutsToggle');
+        const toggle = await control(page, '#keyboardShortcutsToggle');
         await toggle.scrollIntoViewIfNeeded();
         const looks: Decoded[] = [];
         for (let i = 0; i < 2; i++) {
@@ -3190,7 +3198,7 @@ async function highContrastBlock(host: Host, colorScheme: 'light' | 'dark'): Pro
         const apart = Array.from({ length: looks[0].width }, (_, x) => colorsApart(rgbAt(looks[0], x, row), rgbAt(looks[1], x, row))).filter((far) => far > 48).length;
         res.check('a switch that is on looks unlike one that is off', apart > looks[0].width / 4, `${apart} of ${looks[0].width} pixels`);
         await sidebarSection(page, 'Video Settings');
-        const slider = await shot(page.locator('#framerateSlider'));
+        const slider = await shot((await control(page, '#framerateSlider')));
         const middle = Math.round(slider.height / 2);
         const track = Array.from({ length: slider.width }, (_, x) => colorsApart(rgbAt(slider, x, middle), rgbAt(slider, 0, 0))).filter((far) => far > 48).length;
         res.check('a slider shows its track', track > slider.width * 0.9, `${track} of ${slider.width} pixels`);
@@ -3332,15 +3340,17 @@ async function audioDevicesBlock(host: Host): Promise<Checks> {
     await tappedSidebar(host, 'audio-devices', async (page) => {
         await ev(page, AUDIO_DEVICES_JS);
         await sidebarSection(page, 'Audio');
-        const input = page.locator('#audioInputSelect');
+        const input = await control(page, '#audioInputSelect');
         await sleep(500);
-        res.check('a dismissed prompt leaves the pickers disabled', await input.isDisabled());
+        // The Rust interface asks as the list is opened, not the section.
+        const rust = await isRust(page);
+        const options = async (): Promise<string[]> => (await choices(page, '#audioInputSelect')).map(({ text }) => text);
+        res.check('a dismissed prompt leaves nothing to pick', rust ? !(await options()).some((o) => o.startsWith('Desk')) : await input.isDisabled());
         await ev(page, 'window.__allow()');
         await sidebarSection(page, 'Audio', false);
         await sidebarSection(page, 'Audio');
         await sleep(500);
-        const options = (): Promise<string[]> => input.locator('option').allTextContents();
-        res.check('the panel opened again after the permission lists the devices', !(await input.isDisabled()) && (await options()).some((o) => o.startsWith('Desk')), await options());
+        res.check('the panel opened again after the permission lists the devices', (rust || !(await input.isDisabled())) && (await options()).some((o) => o.startsWith('Desk')), await options());
         await ev(page, "window.__plug('Headset')");
         await sleep(500);
         res.check('a headset connected while it is open is listed', (await options()).some((o) => o.startsWith('Headset')), await options());
@@ -3385,7 +3395,7 @@ async function noStorageBlock(host: Host, layout: string, refused = false): Prom
             res.check('the dashboard stays on the page', chrome > 0, [chrome, taken]);
             if (layout === 'default' && chrome) {
                 await sidebarSection(page, 'Video');
-                await page.locator('#usePaintOverQualityToggle').click();
+                await (await control(page, '#usePaintOverQualityToggle')).click();
                 await sleep(1500);
                 const sent = await ev<string[]>(page, "(window.__wireSent || []).filter((d) => typeof d === 'string' && d.startsWith('SETTINGS,') && d.includes('use_paint_over_quality'))");
                 res.check('and a switch applies', sent.at(-1)?.includes('"use_paint_over_quality":false') === true, sent.at(-1)?.slice(0, 200));
@@ -3812,7 +3822,7 @@ async function focusReturnBlock(host: Host, layout: string): Promise<Checks> {
             await barCloseMenus(page);
         }
         await openBarSettingsTab(page, 'Resolution', '#manualWidthInput');
-        await page.locator('#manualWidthInput').click();
+        await (await control(page, '#manualWidthInput')).click();
         await page.keyboard.press('Tab');
         const tabbed = await press('Escape');
         res.check('but a Tab after the press has the keyboard given back', tabbed === opener, tabbed);

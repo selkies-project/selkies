@@ -49,7 +49,7 @@ import { test } from '@playwright/test';
 import { fields, isRecord, stringOr } from '../../web/selkies-web-core/lib/narrow.ts';
 import { launchBrowser } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { sidebarSection, switchOn } from '../lib/dashboard.ts';
+import { control as dashboardControl, sliderShown, sidebarSection, switchOn } from '../lib/dashboard.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
@@ -734,7 +734,7 @@ async function runHomeScreen(res: Checks, host: Host, mode: 'websockets' | 'webr
 async function paintOver(page: Page): Promise<{ stored: string | null; shown: boolean }> {
     const stored = await within(page.evaluate(() =>
         localStorage.getItem(`${(location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_')}_use_paint_over_quality`)));
-    return { stored, shown: await switchOn(page.locator('#usePaintOverQualityToggle')) };
+    return { stored, shown: await switchOn(await dashboardControl(page, '#usePaintOverQualityToggle')) };
 }
 
 /** Poll until the page's switch shows `on`; whether it did. */
@@ -765,12 +765,12 @@ async function runPaintOver(res: Checks, host: Host, mode: string): Promise<void
     await sleep(4000);
     res.check(`${tag}: which leaves the owner's paint-over off`, !(await paintOver(owner)).shown && (await paintOver(owner)).stored === 'false', await paintOver(owner));
     res.check(`${tag}: and shows it off`, !(await paintOver(other)).shown, await paintOver(other));
-    await owner.locator('#usePaintOverQualityToggle').click();
+    await (await dashboardControl(owner, '#usePaintOverQualityToggle')).click();
     res.check(`${tag}: the owner's switch shows on the page beside it`, await showsPaintOver(other, true), await paintOver(other));
-    await owner.locator('#usePaintOverQualityToggle').click();
+    await (await dashboardControl(owner, '#usePaintOverQualityToggle')).click();
     res.check(`${tag}: and so when it goes back`, await showsPaintOver(other, false), await paintOver(other));
     await sleep(1500);
-    await other.locator('#usePaintOverQualityToggle').click();
+    await (await dashboardControl(other, '#usePaintOverQualityToggle')).click();
     res.check(`${tag}: a pick on that page changes the display`, await showsPaintOver(owner, true), await paintOver(owner));
     await otherBrowser.close();
     await ownerBrowser.close();
@@ -796,9 +796,9 @@ async function runHeldAlone(res: Checks, host: Host, mode: string): Promise<void
     await sleep(3000);
     res.check(`${tag}: which shows the display's paint-over, one it had stored too`, !(await paintOver(other)).shown, await paintOver(other));
     await sidebarSection(owner, 'Video');
-    await owner.locator('#usePaintOverQualityToggle').click();
+    await (await dashboardControl(owner, '#usePaintOverQualityToggle')).click();
     await showsPaintOver(other, true);
-    await owner.locator('#usePaintOverQualityToggle').click();
+    await (await dashboardControl(owner, '#usePaintOverQualityToggle')).click();
     res.check(`${tag}: and follows it`, await showsPaintOver(other, false), await paintOver(other));
     await ownerBrowser.close();
     await host.stop();
@@ -817,7 +817,7 @@ async function runHeldAlone(res: Checks, host: Host, mode: string): Promise<void
     await sleep(2500);
     const [asked, shown] = [await paintOver(third), await paintOver(other)];
     res.check(`${tag}: the display runs what the page left alone held and shows`, !asked.shown && asked.stored === 'false' && !shown.shown, [asked, shown]);
-    const threads = other.locator('#cpuEncodeThreadingToggle');
+    const threads = await dashboardControl(other, '#cpuEncodeThreadingToggle');
     const before = await switchOn(threads);
     await pick(other, { encoder: 'vp8enc' });
     let after = before;
@@ -839,11 +839,11 @@ async function runShownBeside(res: Checks, host: Host): Promise<void> {
     res.check('shown-beside: a second page streams', await video(other, 'webrtc'));
     await sidebarSection(other, 'Video');
     await sleep(2000);
-    const rate = await other.locator('label[for="framerateSlider"]').innerText();
-    res.check("shown-beside: it shows the display's frame rate, not its own match with the monitor", /\(30 FPS\)/.test(rate), rate);
+    const rate = (await sliderShown(other, '#framerateSlider')) ?? '';
+    res.check("shown-beside: it shows the display's frame rate, not its own match with the monitor", /\(30 FPS\)/i.test(rate), rate);
     await pick(owner, { rate_control_mode: 'crf' });
     await sleep(3000);
-    const mode = await other.locator('#rateControlSelect').inputValue();
+    const mode = await (await dashboardControl(other, '#rateControlSelect')).inputValue();
     res.check('shown-beside: and the rate control the owner changes to', mode === 'crf', mode);
     await otherBrowser.close();
     await ownerBrowser.close();

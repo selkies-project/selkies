@@ -20,7 +20,8 @@ import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
-import { sidebarSection } from '../lib/dashboard.ts';
+import { choices, control, sidebarSection } from '../lib/dashboard.ts';
+import { isRust } from '../lib/rust-interface.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import {
@@ -75,6 +76,29 @@ async function transportBlock(host: Host, res: Checks, mode: string): Promise<vo
     unloadLeftoverVirtualMic();
 }
 
+/** The same of the Rust interface, whose lists ask as they are opened: once, again where the user turned it down before, and never without sound. */
+async function drawnAudioSettings(res: Checks, page: Page, setting: string, want: 'never' | 'granted' | 'refused', asked: () => Promise<number>): Promise<void> {
+    await sleep(1000);
+    res.check(`${setting}: the audio settings ask for no microphone before a list is opened`, (await asked()) === 0, await asked());
+    const speakers = async (): Promise<number> => (await choices(page, '#audioOutputSelect')).length;
+    if (want === 'refused') {
+        await within(page.evaluate(() => { document.documentElement.dataset.deny = '1'; }));
+        await speakers();
+        const refused = await waitFor(async () => (await page.locator('html').getAttribute('data-deny')) === null, 5);
+        await sleep(1000);
+        res.check(`${setting}: opening the speakers' list asks, and once`, refused && (await asked()) === 0, [refused, await asked()]);
+        await page.context().grantPermissions(['microphone']);
+    }
+    let named = await speakers();
+    if (want === 'never') {
+        await sleep(2000);
+        res.check(`${setting}: nor as one is opened`, (await asked()) === 0, await asked());
+        return;
+    }
+    await waitFor(async () => { named = await speakers(); return named > 1; }, 10);
+    res.check(`${setting}: ${want === 'refused' ? 'opened again, it asks again' : 'opening the list asks once'} and names the speakers`, (await asked()) === 1 && named > 1, `asked=${await asked()} speakers=${named}`);
+}
+
 /**
  * Opening the audio settings asks the browser for a microphone, unless the
  * session can never hear it: the server has it locked off, where a button
@@ -103,8 +127,12 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
                     return ask(want);
                 };
             }));
-            const shown = (await sidebarSection(page, 'Audio')) && (await page.locator('#audioOutputSelect').count()) > 0;
+            const shown = (await sidebarSection(page, 'Audio')) && (await (await control(page, '#audioOutputSelect')).count()) > 0;
             const askCount = async (): Promise<number> => (await page.locator('html').getAttribute('data-asked') ?? '').length;
+            if (await isRust(page)) {
+                await drawnAudioSettings(res, page, setting, name === 'audio_enabled' ? 'never' : asks ? 'granted' : 'refused', askCount);
+                continue;
+            }
             // A request is waited for; its absence can only be watched for a while.
             if (asks) await waitFor(async () => (await askCount()) >= asks, 10);
             else await sleep(2000);

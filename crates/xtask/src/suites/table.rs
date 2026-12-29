@@ -1017,7 +1017,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/file_dialogs.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["websockets", "webrtc", "wayland", "alone"],
+        selectors: &["websockets", "webrtc", "wayland", "alone", "rust"],
         name: None,
     },
     Suite {

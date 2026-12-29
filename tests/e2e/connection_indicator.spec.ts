@@ -32,7 +32,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { openSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
 import { launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
@@ -52,7 +52,6 @@ const RELAY_PORT = Number(process.env.E2E_CONNECTION_PORT ?? '18213');
 // turned down to.
 const LINK_KBIT = 2000;
 const ENV = { SELKIES_CONGESTION_CONTROL: 'false' };
-const MARK = '[role=status]';
 const WS_MODE = "window.__SELKIES_STREAMING_MODE__ = 'websockets';";
 
 declare global {
@@ -65,8 +64,11 @@ function connection(page: Page): Promise<string | null> {
     return page.evaluate(() => window.stream_client?.connection ?? null);
 }
 
+/** The mark of a poor connection: the page's own, or the Rust interface's once that is there. */
+const mark = (page: Page): Locator => page.locator('[role=status] .connection-indicator, [data-id="poor_connection"]', { hasText: 'Poor connection' }).first();
+
 async function markShown(page: Page): Promise<boolean> {
-    return (await page.locator(MARK, { hasText: 'Poor connection' }).count()) > 0;
+    return (await mark(page).count()) > 0;
 }
 
 /** The verdicts the page held, sampled twice a second for `seconds`. */
@@ -128,7 +130,7 @@ async function wsBlock(host: Host, dashboard: string, engine: Engine = 'chromium
             let took = await waitFor(page, 'poor', 90);
             res.check('a page behind a link slower than its stream is told its connection is poor', took !== null, after(took));
             // The stream has the link before the dashboard asks for its scripts, which take it longer to bring.
-            await page.locator(MARK, { hasText: 'Poor connection' }).first().waitFor({ state: 'attached', timeout: 15_000 }).catch(() => undefined);
+            await mark(page).waitFor({ state: 'attached', timeout: 15_000 }).catch(() => undefined);
             res.check('and the dashboard shows the mark', took !== null && await markShown(page));
             scene.kill('SIGKILL');
             scene = painter(display, '0');

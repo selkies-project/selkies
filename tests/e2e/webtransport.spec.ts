@@ -61,7 +61,7 @@ import { chromium, test } from '@playwright/test';
 import { BROWSER_ARGS, launchBrowser } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { CutRelay, cutState, HOOKS, keycodes, longestSilence, longestStall, pageNow, post } from '../lib/cut.ts';
-import { openVideoSettings } from '../lib/dashboard.ts';
+import { choices, control, openVideoSettings } from '../lib/dashboard.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
@@ -71,6 +71,9 @@ import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
 const MASTER = 'e2e-master-token';
 const RELAY_PORT = Number(process.env.E2E_CUT_PORT ?? '18214');
 /** The dashboard's page, which has the server's mode before it connects, in place of the bare client's. */
+/** The line under the choice of the transport, where one is there. */
+const modeNote = (page: Page): Promise<string[]> => page.locator('#streamModeNote, [data-id="transport:note"]').allTextContents();
+
 const DASHBOARD = { SELKIES_WEB_ROOT: DASHBOARD_DIST };
 const ON = { mode: 'webtransport', env: DASHBOARD };
 const OPENED = '[websockets] Connected over WebTransport.';
@@ -533,7 +536,7 @@ test.describe('webtransport', () => {
             await until(async () => await within(page.evaluate(() => window.currentAudioBufferDuration ?? 0)) !== 0);
             for (const p of pages) await p.evaluate(() => { document.documentElement.dataset.stayed = 'yes'; });
             await openVideoSettings(page, 'default');
-            const select = page.locator('#streamModeSelect');
+            const select = await control(page, '#streamModeSelect');
             const began = await host.mark();
             for (const to of ['webtransport', 'websockets', 'webtransport']) {
                 const [over, count] = [to === 'webtransport', said.length + 1];
@@ -551,7 +554,7 @@ test.describe('webtransport', () => {
                 await sleep(2000);
                 const lost = await within(page.evaluate(() => window.currentAudioUnderrunSamples ?? 0)) - underrun;
                 res.check('with less than a second of sound missing', lost < 48_000, `${lost / 48} ms`);
-                res.check('the choice shows', await select.inputValue() === to && await page.locator('#streamModeNote').count() === 0);
+                res.check('the choice shows', await select.inputValue() === to && (await modeNote(page)).length === 0);
             }
             const stayed = await Promise.all(pages.map((p) => within(p.evaluate(() => document.documentElement.dataset.stayed === 'yes'))));
             res.check('no page was loaded again', stayed.every(Boolean), stayed);
@@ -655,13 +658,11 @@ test.describe('webtransport', () => {
 
     test('choice', async () => {
         const res = new Checks('webtransport-choice');
-        const option = '#streamModeSelect option[value="webtransport"]';
-        const note = (page: Page): Promise<string[]> => page.locator('#streamModeNote').allTextContents();
         /** What the option says and whether it can be chosen, and the line under it. */
         const shown = async (page: Page, layout = 'default'): Promise<[string, boolean, string]> => {
             await openVideoSettings(page, layout, '#streamModeSelect');
-            const entry = page.locator(option);
-            return [await entry.textContent() ?? '', await entry.isDisabled(), (await note(page)).join()];
+            const entry = (await choices(page, '#streamModeSelect')).find((one) => one.value === 'webtransport');
+            return [entry?.text ?? '', entry?.disabled ?? false, (await modeNote(page)).join()];
         };
         for (const layout of ['default', 'wish', 'edge']) {
             const { url } = await host.start({ label: `choice-${layout}`, env: { ...DASHBOARD, SELKIES_UI_LAYOUT: layout } });
@@ -669,7 +670,7 @@ test.describe('webtransport', () => {
             await waitWsVideo(page, 30);
             const said = await shown(page, layout);
             res.check(`${layout}: offered as experimental`, said.join('|') === 'WebTransport (experimental)|false|', said);
-            const values = await page.locator('#streamModeSelect option').evaluateAll((all) => all.map((o) => (o instanceof HTMLOptionElement ? o.value : '')));
+            const values = (await choices(page, '#streamModeSelect')).map((one) => one.value);
             res.check(`${layout}: beside the other two`, values.join() === 'websockets,webtransport,webrtc', values);
             await page.context().close();
             if (layout !== 'default') continue;
@@ -695,7 +696,7 @@ test.describe('webtransport', () => {
             const page = await context.newPage();
             await page.goto(url);
             const streams = await waitWsVideo(page, 30) !== null;
-            await until(async () => { await openVideoSettings(page, 'default'); return (await note(page)).length > 0; });
+            await until(async () => { await openVideoSettings(page, 'default'); return (await modeNote(page)).length > 0; });
             const said = await shown(page);
             await context.close();
             return streams ? said : ['no stream', false, ''];
@@ -709,8 +710,8 @@ test.describe('webtransport', () => {
         const { page } = await open(fixed.url, SAFARI);
         await waitWsVideo(page, 30);
         await openVideoSettings(page, 'default');
-        res.check('a server that forbids changing the mode shows no choice', await page.locator('#encoderSelect').count() === 1 && await page.locator('#streamModeSelect').count() === 0);
-        res.check('and says still why a page does without it', (await note(page)).length === 1);
+        res.check('a server that forbids changing the mode shows no choice', await (await control(page, '#encoderSelect')).count() === 1 && await (await control(page, '#streamModeSelect')).count() === 0);
+        res.check('and says still why a page does without it', (await modeNote(page)).length === 1);
         const refused = await fetch(`${fixed.url}/api/switch`, { method: 'POST', body: JSON.stringify({ mode: 'websockets' }), headers: { 'Content-Type': 'application/json' } });
         res.check('and refuses the switch', refused.status === 403, refused.status);
         res.finish();

@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
+import { named } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { launchClient } from '../lib/page.ts';
@@ -154,11 +155,11 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
             const free = await agent.call('key', { keys: 'Return' });
             res.check(`[${tag}] and acts once the user is still`, !free.failed, free);
 
-            await page.getByRole('button', { name: 'Pause', exact: true }).click();
+            await (await named(page, 'Pause', true)).click();
             await notice('The agents are paused').waitFor({ timeout: 5000 });
             const paused = agent.call('look');
             await sleep(1500);
-            await page.getByRole('button', { name: 'Let them go on' }).click();
+            await (await named(page, 'Let them go on')).click();
             const resumed = await paused;
             res.check(`[${tag}] a pause holds its call until it is let go on`, !resumed.failed && resumed.ms > 1400, resumed);
 
@@ -166,21 +167,21 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
             const text = 'y'.repeat(300);
             const typing = agent.call('type', { text });
             await sleep(1200);
-            await page.getByRole('button', { name: 'Pause', exact: true }).click();
+            await (await named(page, 'Pause', true)).click();
             await notice('The agents are paused').waitFor({ timeout: 5000 });
             await sleep(1500);
-            await page.getByRole('button', { name: 'Let them go on' }).click();
+            await (await named(page, 'Let them go on')).click();
             const typedOn = await typing;
             res.check(`[${tag}] a pause holds a text that is being typed, which goes on after it`, !typedOn.failed && typedOn.ms > 6000, typedOn);
 
             const long = agent.call('shell', { command: 'sleep 60', timeout: 60 });
             await sleep(4000);
-            await page.getByRole('button', { name: 'Stop', exact: true }).click();
+            await (await named(page, 'Stop', true)).click();
             const ended = await long;
             await notice('The agents are stopped').waitFor({ timeout: 5000 });
             const after = await agent.call('look');
             res.check(`[${tag}] a stop ends the call under way and refuses the next`, ended.failed && ended.ms < 15_000 && after.failed && after.ms < 1000, { ended, after });
-            await page.getByRole('button', { name: 'Let them go on' }).click();
+            await (await named(page, 'Let them go on')).click();
             await notice('An agent is at work').waitFor({ timeout: 5000 });
 
             const waiting = agent.call('wait', { seconds: 30 });

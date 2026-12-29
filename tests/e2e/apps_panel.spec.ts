@@ -35,6 +35,8 @@ import { test } from '@playwright/test';
 import { launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { openAppsModal } from '../lib/dashboard.ts';
+import { layoutEnv, RUST, rustControl, rustOpen } from '../lib/rust-interface.ts';
+import { waitWsVideo } from '../lib/stream.ts';
 import { DASHBOARD_DIST, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 
@@ -132,7 +134,7 @@ async function keyboardOpensTile(page: Page, res: Checks): Promise<void> {
 /** One install through the panel over `mode`, watching what it reports. */
 async function run(host: Host, mode: string, res: Checks): Promise<void> {
     const stub = runnerStub(join(WORKDIR, `apps-stub-bin-${mode}`));
-    const { url } = await host.start({ label: mode, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true' } });
+    const { url } = await host.start({ label: mode, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_RUST: 'false', PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true' } });
     const browser = await launchChromium();
     try {
         const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
@@ -242,7 +244,7 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
 async function runLocalRepository(host: Host, mode: string, res: Checks): Promise<void> {
     const stub = runnerStub(join(WORKDIR, `apps-stub-bin-${mode}`));
     const folder = localRepository(join(WORKDIR, `apps-local-repo-${mode}`));
-    const { url } = await host.start({ label: `local-${mode}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true', PA_REPO_FOLDER: folder } });
+    const { url } = await host.start({ label: `local-${mode}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_RUST: 'false', PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true', PA_REPO_FOLDER: folder } });
     const browser = await launchChromium();
     try {
         const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
@@ -270,13 +272,69 @@ async function runLocalRepository(host: Host, mode: string, res: Checks): Promis
     }
 }
 
+/** One install and removal in the Rust interface's dialog, watching what it reports. */
+async function runDrawn(host: Host, res: Checks): Promise<void> {
+    const stub = runnerStub(join(WORKDIR, 'apps-stub-bin-rust'));
+    const { url } = await host.start({ label: 'rust', mode: 'websockets',
+        env: { ...layoutEnv(RUST), PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true' } });
+    const browser = await launchChromium();
+    try {
+        const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+        await page.route('**/proot-apps/**/metadata.yml', (route) => route.fulfill({ status: 200, contentType: 'text/yaml', body: CATALOG }));
+        const there = (id: string, seconds = 5): Promise<boolean> => page.locator(`[data-id="${id}"]`).waitFor({ state: 'attached', timeout: seconds * 1000 }).then(() => true, () => false);
+        const press = (id: string): Promise<void> => rustControl(page, id).click();
+        const console = async (): Promise<string> => (await page.locator('[data-id^="job:line:"], [data-id="job:current"], [data-id="card:job"]').allTextContents()).join('\n');
+        const openApp = async (): Promise<void> => {
+            await rustOpen(page);
+            await press('apps:open');
+            res.check('the catalog is listed', await there(`app:${APP}`, 10));
+            await press(`app:${APP}`);
+        };
+        await page.goto(url, { waitUntil: 'load' });
+        await waitWsVideo(page, 30);
+        await openApp();
+        res.check('an uninstalled app offers Install', await there(`apps:install:${APP}`));
+        await press(`apps:install:${APP}`);
+        res.check('its job shows, and can be ended', await there('job:job_cancel', INSTALL_SECONDS - 1));
+        res.check('and holds the button while it runs', await rustControl(page, `apps:install:${APP}`).getAttribute('aria-disabled') === 'true');
+        let streamed = '';
+        for (const until = Date.now() + INSTALL_SECONDS * 1000; Date.now() < until && !(streamed.includes('Installing e2eapp') && streamed.includes('%')); await sleep(200)) streamed = await console();
+        res.check('what the runner prints streams into the console', streamed.includes('Installing e2eapp') && streamed.includes('%') && !streamed.includes('##pa'), streamed.slice(-200));
+        res.check('the app is then offered as installed', await there(`apps:remove:${APP}`, INSTALL_SECONDS + 20));
+        res.check('and the console stays, to be put away', await there('job:job_clear') && (await console()).includes('Adding icon'), (await console()).slice(-200));
+        await press('job:job_clear');
+        res.check('which takes it away', await page.locator('[data-id="card:job"]').waitFor({ state: 'detached', timeout: 5000 }).then(() => true, () => false));
+        await page.evaluate(() => { localStorage.clear(); });
+        await page.reload({ waitUntil: 'load' });
+        await waitWsVideo(page, 30);
+        await openApp();
+        res.check('a page with no stored record is told what is installed', await there(`apps:remove:${APP}`));
+        await press(`apps:remove:${APP}`);
+        res.check('and removes it', await there(`apps:install:${APP}`, 10));
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+}
+
+test('rust', async () => {
+    const res = new Checks('apps-rust');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await runDrawn(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
+
 test('keyboard', async () => {
     const res = new Checks('apps-keyboard');
     const host = new Host(suiteOf(import.meta.filename));
     const stub = runnerStub(join(WORKDIR, 'apps-stub-bin-keyboard'));
     try {
         const { url } = await host.start({ label: 'keyboard', mode: 'websockets',
-            env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true' } });
+            env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_RUST: 'false', PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true' } });
         const browser = await launchChromium();
         try {
             const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
