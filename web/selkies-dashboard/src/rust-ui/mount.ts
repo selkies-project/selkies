@@ -854,6 +854,23 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     shortenMouseSuppression();
   };
 
+  /**
+   * Whether a mouse or a pen has gone down on the stream. Until it is let go it is the session's
+   * wherever it is, or a drag let go over the interface would stay held there.
+   */
+  let sessionHolds = false;
+
+  /**
+   * Whether an event of a pointer is the session's whatever it is over: what it holds, and all of
+   * a locked pointer, whose place is the one it was locked at.
+   */
+  const isSessions = (event: MouseEvent): boolean => {
+    if (activePointerId !== null || touchStart !== null) return false;
+    if (document.pointerLockElement !== null) return true;
+    if (event.buttons === 0 && /move$/.test(event.type)) sessionHolds = false;
+    return sessionHolds;
+  };
+
   /** Whether an event is the written field's own, which then nobody else gets. */
   const isFields = (event: Event): boolean => {
     if (event.target !== field.element || activePointerId !== null || touchStart !== null) return false;
@@ -869,6 +886,11 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onPointerDown = (event: PointerEvent): void => {
+    if (event.pointerType !== 'touch') {
+      // The first button to go down: none is held any more.
+      sessionHolds = false;
+      if (isSessions(event)) return;
+    }
     if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
@@ -892,6 +914,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
     if (hit === HIT_PASS_THROUGH && !ownsDrag) {
       syncCursor(HIT_PASS_THROUGH);
+      sessionHolds = true;
       letGo(x, y);
       return;
     }
@@ -912,6 +935,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onPointerMove = (event: PointerEvent): void => {
+    if (event.pointerType !== 'touch' && isSessions(event)) return;
     if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
@@ -947,6 +971,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const onPointerRawUpdate = (event: Event): void => {
     if (!(event instanceof PointerEvent)) return;
+    if (event.pointerType !== 'touch' && isSessions(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (activePointerId !== null || touchStart !== null || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
       event.stopImmediatePropagation();
@@ -954,6 +979,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onPointerUp = (event: PointerEvent): void => {
+    if (event.pointerType !== 'touch' && isSessions(event)) return;
     if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
@@ -986,6 +1012,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onPointerCancel = (event: PointerEvent): void => {
+    if (event.pointerType !== 'touch' && isSessions(event)) {
+      sessionHolds = false;
+      return;
+    }
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
@@ -1013,6 +1043,11 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onMouseEvent = (event: MouseEvent): void => {
+    if (event.isTrusted && !suppressMouseSequence && isSessions(event)) {
+      // The release comes to the session as this event, after the pointer's own.
+      if (event.type === 'mouseup' && event.buttons === 0) sessionHolds = false;
+      return;
+    }
     if (isFields(event) || spoken.takes(event)) return;
     // The page's own click, on a link it saves a file by or an input it asks for one with, which is nowhere on the screen.
     if (!event.isTrusted) return;
@@ -1033,6 +1068,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
 
   const onWheel = (event: WheelEvent): void => {
+    if (isSessions(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     const hit = bridge.hitTest(x, y);
     if (hit === HIT_PASS_THROUGH && activePointerId === null) return;
@@ -1203,6 +1239,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   // What closes over the page gives the focus back to what had it, which may be the canvas of an interface that is shut by now.
   canvas.addEventListener('focus', () => { if (!bridge.inputCaptured()) focusStream(); });
+  // Of a button let go over another window the page is told nothing.
+  const onBlur = (): void => { sessionHolds = false; };
+  window.addEventListener('blur', onBlur);
   window.addEventListener('pointerdown', onPointerDown, { capture: true });
   window.addEventListener('pointermove', onPointerMove, { capture: true });
   window.addEventListener('pointerrawupdate', onPointerRawUpdate, { capture: true });
@@ -1250,6 +1289,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       window.removeEventListener('gamepadconnected', onGamepadConnected);
       window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
       dprMql?.removeEventListener('change', onDprChange);
+      window.removeEventListener('blur', onBlur);
       window.removeEventListener('pointerdown', onPointerDown, { capture: true });
       window.removeEventListener('pointermove', onPointerMove, { capture: true });
       window.removeEventListener('pointerrawupdate', onPointerRawUpdate, { capture: true });

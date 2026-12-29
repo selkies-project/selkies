@@ -471,6 +471,98 @@ async function touched(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The drawer of Classic lies beside the stream as the dashboard's does: whoever opens it goes on in the session, and what began there ends there. */
+async function drawer(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-drawer');
+    const { url } = await host.start({ label: 'drawer', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'classic', SELKIES_USE_CPU: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US' });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await waitWsVideo(page, 45)));
+        res.check('the interface is there', await shows(page, 'activator'));
+        const screen = await ctx.newCDPSession(page);
+        const tap = async (x: number, y: number): Promise<void> => {
+            await screen.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+            await sleep(60);
+            await screen.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+            await sleep(300);
+        };
+        const middle = async (id: string): Promise<[number, number]> => {
+            const [x, y, w, h] = (await find(page, id))?.rect ?? [0, 0, 0, 0];
+            return [x + w / 2, y + h / 2];
+        };
+        const opened = (gone = false): Promise<boolean> => shows(page, 'classic:menu', gone);
+        const clear = (): Promise<unknown> => ev(page, 'window.__wireSent.length = 0');
+        /** Whether a key, and what an input method composes, reach the session: the latter takes the focus on the stream's own input. */
+        const typed = async (): Promise<boolean> => {
+            await sleep(300);
+            const composes = await ev<string>(page, 'document.activeElement.id') === 'overlayInput';
+            await clear();
+            await page.keyboard.press('q');
+            await sleep(300);
+            return composes && (await ev<string[]>(page, 'window.__wireSent')).includes('kd,113');
+        };
+        await page.mouse.click(900, 500);
+        const handle = await middle('activator');
+        await page.mouse.click(...handle);
+        res.check('the mouse opens it', await opened());
+        res.check('and the session has the keyboard, the pointer still on the handle', await typed());
+        await press(page, 'section:video:head');
+        res.check('a control pressed takes it', !(await typed()));
+        await page.mouse.click(...await middle('activator'));
+        res.check('shut from there', await opened(true));
+        res.check('it is the session\'s', await typed());
+        await tap(...handle);
+        res.check('a finger opens it', await opened());
+        res.check('and leaves the keyboard as well', await typed());
+
+        await page.mouse.move(800, 400);
+        await page.mouse.down();
+        await page.mouse.move(500, 380, { steps: 3 });
+        await page.mouse.move(120, 300, { steps: 3 });
+        const held = await until(async () => (await host.buttonsHeld()).length > 0);
+        await page.mouse.up();
+        res.check('a drag of the session\'s let go over the drawer is let go there', held && await until(async () => (await host.buttonsHeld()).length === 0), await host.buttonsHeld());
+
+        const soft = await middle('tool:hold:ControlLeft');
+        await clear();
+        await tap(...soft);
+        await page.keyboard.press('c');
+        await tap(...soft);
+        await sleep(300);
+        const keys = (await ev<string[]>(page, 'window.__wireSent')).filter((text) => /^k[du],/.test(text)).join(' ');
+        res.check('a key goes with the soft Control', keys === 'kd,65507 kd,99 ku,99 ku,65507', keys);
+
+        await page.keyboard.press('Control+Alt+Shift+M');
+        res.check('the chord with Alt leads the keyboard in', !(await typed()) && await opened());
+        await page.keyboard.press('Control+Alt+Shift+M');
+        res.check('and back, the drawer open', await typed() && await opened());
+        await page.keyboard.press('Control+Shift+F');
+        res.check('fullscreen shuts it', await opened(true) && await typed());
+        await ev(page, 'document.exitFullscreen()');
+        await sleep(800);
+        await page.keyboard.press('Control+Shift+M');
+        res.check('the chord alone opens it', await opened());
+        res.check('and leaves the keyboard', await typed());
+        await page.mouse.move(...await middle('activator'));
+        await page.keyboard.press('Control+Shift+X');
+        res.check('gaming mode shuts it', await opened(true));
+        res.check('and has the pointer', await until(() => ev(page, 'document.pointerLockElement !== null')));
+        await clear();
+        await page.mouse.down();
+        await page.mouse.up();
+        res.check('whose presses are the game\'s wherever it was locked', await until(async () => (await ev<string[]>(page, 'window.__wireSent')).some((text) => /^m2,[^,]*,[^,]*,1,/.test(text))));
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** Beside a look that leaves the stream in sight the keyboard goes where the pointer does, but for a field that is written in. */
 async function beside(host: Host, engine: Engine): Promise<Checks> {
     const res = new Checks(`rust-interface-beside-${engine}`);
@@ -640,6 +732,15 @@ test('touched', async () => {
     const host = new Host(suiteOf(import.meta.filename));
     try {
         (await touched(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('drawer', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await drawer(host)).finish();
     } finally {
         await host.close();
     }
