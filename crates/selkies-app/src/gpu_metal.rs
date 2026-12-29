@@ -167,7 +167,7 @@ struct Drawing {
     video: Option<Kept>,
     shown: Option<u64>,
     still: Option<Kept>,
-    still_of: Option<(u32, usize)>,
+    still_shown: Option<u64>,
     scratch: Vec<u8>,
     bar: Option<Kept>,
     textures: HashMap<UiTextureId, Shape>,
@@ -236,7 +236,7 @@ impl Drawing {
             video: None,
             shown: None,
             still: None,
-            still_of: None,
+            still_shown: None,
             scratch: Vec::new(),
             bar: None,
             textures: HashMap::new(),
@@ -492,31 +492,33 @@ impl Drawing {
         self.video.is_some()
     }
 
-    /// Brings the still picture's texture up to date; returns whether there is one to show.
+    /// Keeps the still texture current even before the first video frame.
+    /// The canvas releases the picture after presenting it once and sends
+    /// [`StillSource::Kept`] when the video arrives.
     fn take_still(&mut self, still: Option<StillSource<'_>>) -> bool {
         let still = match still {
-            Some(StillSource::New(still)) if still.has_active_overlay() => still,
-            Some(StillSource::Kept) => return self.still.is_some(),
-            _ => return false,
+            Some(StillSource::New(still)) => still,
+            Some(StillSource::Kept) => return self.still_shown.is_some(),
+            None => return false,
         };
-        let (width, height) = still.dimensions();
-        if width == 0 || height == 0 {
+        let Some(serial) = still.serial() else {
             return false;
-        }
-        let of = (still.last_stamp(), still.active_pixel_count());
-        let fits = |kept: &Kept| kept.size == (width, height);
-        if self.still_of != Some(of) || !self.still.as_ref().is_some_and(fits) {
+        };
+        if self.still_shown != Some(serial) {
+            self.still_shown = None;
+            let (width, height) = still.dimensions();
             self.scratch.clear();
             self.scratch.resize(width as usize * height as usize * 4, 0);
             let made = still.composite_onto(&mut self.scratch, width, height);
             if made.is_ok() {
                 self.settle();
                 let (slot, scratch) = (&mut self.still, &self.scratch);
-                Self::upload(&self.device, slot, (width, height), scratch);
-                self.still_of = Some(of);
+                if Self::upload(&self.device, slot, (width, height), scratch) {
+                    self.still_shown = Some(serial);
+                }
             }
         }
-        self.still.is_some()
+        self.still_shown.is_some()
     }
 
     /// Brings the interface's textures up to date.
@@ -834,7 +836,7 @@ impl Drawing {
         let video = frame
             .video
             .is_some_and(|video| self.take_video(&commands, video));
-        let still = video && self.take_still(frame.still_overlay);
+        let still = self.take_still(frame.still_overlay) && video;
         if let Some(interface) = frame.ui_frame.filter(|frame| frame.has_texture_ops()) {
             self.take_textures(&commands, interface);
         }
@@ -1118,12 +1120,21 @@ mod tests {
     /// Draws a frame of `SIZE` and reads it, or nothing on a Mac without Metal.
     fn drawn(frame: &PresentFrame<'_>) -> Option<Vec<u8>> {
         let device = MTLCreateSystemDefaultDevice()?;
+        let mut drawing =
+            Drawing::new(device, MTLPixelFormat::RGBA8Unorm).expect("the shaders are right");
+        Some(draw(&mut drawing, frame))
+    }
+
+    /// Draws again with the same textures and reads the result.
+    fn draw(drawing: &mut Drawing, frame: &PresentFrame<'_>) -> Vec<u8> {
         let format = MTLPixelFormat::RGBA8Unorm;
         let usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
         let made = descriptor(format, SIZE, false, usage);
         made.setStorageMode(MTLStorageMode::Shared);
-        let onto = device.newTextureWithDescriptor(&made).expect("a texture");
-        let mut drawing = Drawing::new(device, format).expect("the shaders are right");
+        let onto = drawing
+            .device
+            .newTextureWithDescriptor(&made)
+            .expect("a texture");
         drawing.draw(frame, &onto, |_| {}).expect("drawn");
         drawing.settle();
         let mut pixels = vec![0_u8; SIZE.0 as usize * SIZE.1 as usize * 4];
@@ -1144,7 +1155,69 @@ mod tests {
                 0,
             );
         }
-        Some(pixels)
+        pixels
+    }
+
+    #[test]
+    fn a_reconnected_session_can_repeat_the_stamp_and_coverage_of_the_last_picture() {
+        check_replacement(false);
+    }
+
+    #[test]
+    fn a_still_picture_can_arrive_before_the_video_it_goes_over() {
+        check_replacement(true);
+    }
+
+    /// Two sessions fill the same screen at the same stamp, first red, then green.
+    fn check_replacement(early: bool) {
+        use selkies_client_core::{StillTileUpdate, decode::StillOverlayCompositor};
+
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let mut drawing = Drawing::new(device, MTLPixelFormat::RGBA8Unorm).unwrap();
+        let video = VideoSource::Preview(RgbaImageRef {
+            width: SIZE.0,
+            height: SIZE.1,
+            pixels: &[0; 64 * 32 * 4],
+        });
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+            let rgba = color.repeat((SIZE.0 * SIZE.1) as usize);
+            let mut png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png, SIZE.0, SIZE.1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&rgba)
+                .unwrap();
+            let mut overlay = StillOverlayCompositor::new();
+            overlay
+                .apply(&StillTileUpdate::Tile {
+                    stamp: 2,
+                    frame_width: 64,
+                    frame_height: 32,
+                    rect: [0, 0, 64, 32],
+                    png: png.into(),
+                    more: false,
+                })
+                .unwrap();
+            let overlay = Arc::new(overlay);
+            let mut picture = PresentFrame {
+                still_overlay: Some(StillSource::New(&overlay)),
+                ..frame()
+            };
+            if early {
+                draw(&mut drawing, &picture);
+                picture.still_overlay = Some(StillSource::Kept);
+            }
+            picture.video = Some(video);
+            let pixels = draw(&mut drawing, &picture);
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert_eq!(*pixel, color);
+            }
+            draw(&mut drawing, &frame());
+        }
     }
 
     fn frame() -> PresentFrame<'static> {
