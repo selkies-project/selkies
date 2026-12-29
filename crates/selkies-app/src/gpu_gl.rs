@@ -242,6 +242,8 @@ vec4 eval_grad(float grad_mode, vec2 local, vec4 c0, vec4 c1) {
 
 void main() {
     float kind = v_params.w;
+    // Edges are smoothed over a pixel of the screen, whichever its scale.
+    float pixel = fwidth(v_pos.x);
 
     // KIND_GLYPH = 5.0: single-channel Alpha8 glyph or mask quad tinted by color0.
     if (kind > 4.5) {
@@ -260,7 +262,7 @@ void main() {
         float fill_cov = 1.0;
         if (radius > 0.5) {
             float d = sdf_rounded_box(p, half_size, radius);
-            float aa = max(fwidth(d), 0.75);
+            float aa = max(fwidth(d), 0.75 * pixel);
             fill_cov = clamp(0.5 - d / aa, 0.0, 1.0);
         }
         vec4 fade = v_color1;
@@ -282,7 +284,7 @@ void main() {
         vec2 local_px = v_local * v_size;
         vec2 cell = mod(local_px + spacing * 0.5, spacing) - spacing * 0.5;
         float dist = length(cell) - 0.85;
-        float aa = max(fwidth(dist), 0.75);
+        float aa = max(fwidth(dist), 0.75 * pixel);
         float cov = clamp(0.5 - dist / aa, 0.0, 1.0);
         float alpha = v_color0.a * cov;
         if (alpha <= 0.001) discard;
@@ -329,7 +331,7 @@ void main() {
     float d = chamfer > 0.5
         ? sdf_chamfer_box(p, half_size, chamfer)
         : sdf_rounded_box(p, half_size, radius);
-    float aa = max(fwidth(d), 0.75);
+    float aa = max(fwidth(d), 0.75 * pixel);
     vec4 col = eval_grad(v_uv_raw.x, v_local, v_color0, v_color1);
 
     float cov = stroke > 0.0

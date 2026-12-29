@@ -195,6 +195,8 @@ static float4 tinted(float3 rgb, float alpha) {
 
 fragment float4 shape_fragment(ShapeOut in [[stage_in]], texture2d<float> picture [[texture(0)]]) {
     float kind = in.params.w;
+    // Edges are smoothed over a pixel of the screen, whichever its scale.
+    float pixel = fwidth(in.at.x);
     float4 sampled = picture.sample(smooth_sampler, in.uv);
     float2 half_size = in.size * 0.5;
     float2 p = (in.local - 0.5) * in.size;
@@ -210,7 +212,7 @@ fragment float4 shape_fragment(ShapeOut in [[stage_in]], texture2d<float> pictur
         float cover = 1.0;
         if (radius > 0.5) {
             float d = rounded_box(p, half_size, radius);
-            cover = clamp(0.5 - d / max(fwidth(d), 0.75f), 0.0, 1.0);
+            cover = clamp(0.5 - d / max(fwidth(d), 0.75f * pixel), 0.0, 1.0);
         }
         float4 fade = in.color1;
         if (fade.x > 0.001) {
@@ -234,7 +236,7 @@ fragment float4 shape_fragment(ShapeOut in [[stage_in]], texture2d<float> pictur
         float spacing = max(radius, 4.0f);
         float2 cell = fmod(in.local * in.size + spacing * 0.5, float2(spacing)) - spacing * 0.5;
         float dist = length(cell) - 0.85;
-        float cover = clamp(0.5 - dist / max(fwidth(dist), 0.75f), 0.0, 1.0);
+        float cover = clamp(0.5 - dist / max(fwidth(dist), 0.75f * pixel), 0.0, 1.0);
         return tinted(in.color0.rgb, in.color0.a * cover);
     }
 
@@ -260,7 +262,7 @@ fragment float4 shape_fragment(ShapeOut in [[stage_in]], texture2d<float> pictur
     float stroke = in.params.y;
     float chamfer = in.params.z;
     float d = chamfer > 0.5 ? chamfer_box(p, half_size, chamfer) : rounded_box(p, half_size, radius);
-    float aa = max(fwidth(d), 0.75f);
+    float aa = max(fwidth(d), 0.75f * pixel);
     float4 color = gradient(in.raw_uv.x, in.local, in.color0, in.color1);
     float outline = max(d, -(d + stroke));
     float cover = clamp(0.5 - (stroke > 0.0 ? outline : d) / aa, 0.0, 1.0);
