@@ -32,10 +32,11 @@ import { test } from '@playwright/test';
 
 import { launchChromium } from '../lib/browsers.ts';
 import { Checks, finishAll } from '../lib/checks.ts';
-import { pickClipboardImage } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { control, pickClipboardImage } from '../lib/dashboard.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, runtimeDir, type Held } from '../lib/host.ts';
 import { noisePng, pngSize, seededPng } from '../lib/png.ts';
+import { layoutEnv, RUST } from '../lib/rust-interface.ts';
 import { within } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
@@ -173,7 +174,7 @@ const describe = (data: Buffer | null): number => data?.length ?? 0;
 async function block(host: Host, res: Checks, mode: string, wayland: boolean, dashboard: string): Promise<void> {
     const tag = res.block;
     const uploaded = seededPng(23);
-    const { url, pid } = await host.start({ label: `${wayland ? 'wl' : mode}-${dashboard}`, mode, wayland, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: dashboard, SELKIES_DEBUG: 'true' } });
+    const { url, pid } = await host.start({ label: `${wayland ? 'wl' : mode}-${dashboard}`, mode, wayland, env: { ...layoutEnv(dashboard), SELKIES_DEBUG: 'true' } });
     const session = new Session(host, wayland, runtimeDir(pid));
     const browser = await launchChromium();
     const owners: (() => Promise<void>)[] = [];
@@ -201,6 +202,15 @@ async function block(host: Host, res: Checks, mode: string, wayland: boolean, da
         const size = pngSize(data);
         res.check('an uploaded JPEG is offered to the session as PNG as well', mime === 'image/png' && size !== null && size[0] === 40 && size[1] === 30 && targets.includes('image/jpeg'),
             `${mime} ${JSON.stringify(size)}, offered ${JSON.stringify(targets)}`);
+        if (dashboard === RUST) {
+            // The default dashboard's preview is a canvas beside the same button.
+            const [preview, clear] = [await control(page, 'clipboard:sent'), await control(page, 'tool:clipboard:clear')];
+            const shown = await preview.boundingBox();
+            res.check('the picture sent is shown, in its own proportions', shown !== null && Math.abs(shown.width / shown.height - 40 / 30) < 0.05, shown);
+            await clear.click();
+            await sleep(500);
+            res.check('and is taken out of sight', (await preview.count()) + (await clear.count()) === 0);
+        }
         if (dashboard !== 'default') return;
 
         const copied = seededPng(91);
@@ -256,13 +266,13 @@ async function block(host: Host, res: Checks, mode: string, wayland: boolean, da
     }
 }
 
-for (const which of ['websockets', 'webrtc', 'wayland']) {
+for (const which of ['websockets', 'webrtc', 'wayland', RUST]) {
     test(which, async () => {
-        const [mode, wayland] = which === 'wayland' ? ['websockets', true] : [which, false];
+        const [mode, wayland] = which === 'wayland' ? ['websockets', true] : [which === RUST ? 'websockets' : which, false];
         const host = new Host(suiteOf(import.meta.filename));
         const blocks: Checks[] = [];
         try {
-            for (const dashboard of LAYOUTS) {
+            for (const dashboard of which === RUST ? [RUST] : LAYOUTS) {
                 const res = new Checks(`clipimage-${wayland ? 'wl' : mode}-${dashboard}`);
                 blocks.push(res);
                 await block(host, res, mode, wayland, dashboard);

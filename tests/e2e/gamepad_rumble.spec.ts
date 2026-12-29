@@ -40,10 +40,11 @@ import { test } from '@playwright/test';
 import { firefoxPersistentContext, launchBrowser, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { barClosePanel, barTool } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, REPO, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
+import { REPO, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
 import { Host, runtimeDir } from '../lib/host.ts';
 import { builtTool } from '../lib/keys.ts';
 import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
+import { isRust, layoutEnv, RUST, rustReach } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
@@ -548,6 +549,11 @@ async function touch(url: string, mode: string, preload: string, runtime: string
 }
 
 async function clickRumbleToggle(page: Page, dashboard: string): Promise<boolean> {
+    if (await isRust(page)) {
+        const drawn = await rustReach(page, '#gamepadRumbleToggle');
+        await drawn?.click();
+        return drawn !== null;
+    }
     const toggle = page.locator('#gamepadRumbleToggle');
     if (dashboard === 'default') {
         try {
@@ -583,13 +589,11 @@ async function clickRumbleToggle(page: Page, dashboard: string): Promise<boolean
     return ok;
 }
 
-const dashboardEnv = (layout: string): Record<string, string> => ({ SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout });
-
-async function dashboards(host: Host, mode: string, preload: string, res: Checks): Promise<void> {
-    for (const dashboard of LAYOUTS) {
+async function dashboards(host: Host, mode: string, preload: string, res: Checks, layouts: readonly string[] = LAYOUTS): Promise<void> {
+    for (const dashboard of layouts) {
         const tag = `${dashboard} ${mode}`;
         await host.stop();
-        const { url, pid } = await host.start({ label: `toggle-${mode}-${dashboard}`, mode, env: dashboardEnv(dashboard) });
+        const { url, pid } = await host.start({ label: `toggle-${mode}-${dashboard}`, mode, env: layoutEnv(dashboard) });
         const runtime = runtimeDir(pid);
         const opened = await openPage('chromium', url, mode, '', PAD_TRAIL_INIT + padInit(false, false));
         const { page } = opened;
@@ -656,7 +660,7 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
         // The touch gamepad lives in the dashboard.
         for (const layout of LAYOUTS) {
             await host.stop();
-            ({ url, pid } = await host.start({ label: `touch-${mode}-${layout}`, mode, env: dashboardEnv(layout) }));
+            ({ url, pid } = await host.start({ label: `touch-${mode}-${layout}`, mode, env: layoutEnv(layout) }));
             runtime = runtimeDir(pid);
             await touch(url, mode, preload, runtime, res, layout, layout === 'default' ? ['chromium', 'firefox', 'webkit'] : ['chromium']);
         }
@@ -666,12 +670,20 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
     }
 }
 
-for (const mode of ['websockets', 'webrtc']) {
+/** The parts that are the interface's, in the Rust one. */
+async function rust(host: Host, res: Checks): Promise<void> {
+    const preload = buildInterposer();
+    const { url, pid } = await host.start({ label: 'touch-rust', mode: 'websockets', env: layoutEnv(RUST) });
+    await touch(url, 'websockets', preload, runtimeDir(pid), res, RUST, ['chromium']);
+    await dashboards(host, 'websockets', preload, res, [RUST]);
+}
+
+for (const mode of ['websockets', 'webrtc', RUST]) {
     test(mode, async () => {
         const res = new Checks('gamepad-rumble-e2e');
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await run(host, mode, res);
+            await (mode === RUST ? rust(host, res) : run(host, mode, res));
         } finally {
             await host.close();
         }

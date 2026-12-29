@@ -18,10 +18,11 @@ import { test } from '@playwright/test';
 
 import { ENGINES, launchBrowser, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { openScreenSettings, sidebarClose } from '../lib/dashboard.ts';
+import { control, openScreenSettings, sidebarClose } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, REPO, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { decodePng, rgbAt } from '../lib/png.ts';
+import { layoutEnv, RUST } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 /** How long the overlay waits for a resumed stream's first frame. */
@@ -114,7 +115,7 @@ async function resume(page: Page): Promise<Resume & { paused: boolean }> {
 /** The dashboard's Screen settings switch, turned on. */
 async function turnOn(page: Page): Promise<boolean> {
     if (!(await openScreenSettings(page, 'default', '#hideOnBlurToggle'))) return false;
-    const toggle = page.locator('#hideOnBlurToggle').first();
+    const toggle = await control(page, '#hideOnBlurToggle');
     if (!(await toggle.count())) return false;
     await toggle.scrollIntoViewIfNeeded();
     if ((await toggle.getAttribute('aria-checked')) !== 'true') await toggle.click();
@@ -143,10 +144,10 @@ function logoShows(png: Buffer): boolean {
     return false;
 }
 
-async function cell(host: Host, engine: Engine, mode: string, wayland: boolean): Promise<Checks> {
-    const tag = `${engine}-${mode}${wayland ? '-wl' : ''}`;
+async function cell(host: Host, engine: Engine, mode: string, wayland: boolean, layout = 'default'): Promise<Checks> {
+    const tag = `${engine}-${mode}${wayland ? '-wl' : ''}${layout === 'default' ? '' : `-${layout}`}`;
     const res = new Checks(`hide-on-blur-${tag}`);
-    const { url } = await host.start({ label: tag, mode, wayland, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST } });
+    const { url } = await host.start({ label: tag, mode, wayland, env: layoutEnv(layout) });
     const browser = await launchBrowser(engine);
     try {
         const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -295,6 +296,15 @@ test('chromium-websockets-wl', async () => {
     const host = new Host(suiteOf(import.meta.filename));
     try {
         (await cell(host, 'chromium', 'websockets', true)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('rust', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await cell(host, 'chromium', 'websockets', false, RUST)).finish();
     } finally {
         await host.close();
     }

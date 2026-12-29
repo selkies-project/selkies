@@ -51,10 +51,11 @@ import { chromium, firefox, test } from '@playwright/test';
 import { BROWSER_ARGS, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { onPath } from '../lib/desktop.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { GameProbe, moves, movesSince, wireDeltas, x11Managed } from '../lib/game.ts';
 import { Host, runtimeDir, type Held } from '../lib/host.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
+import { isRust, layoutEnv, RUST, rustSelector } from '../lib/rust-interface.ts';
 import { waitWsVideo, within } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
@@ -368,11 +369,13 @@ async function screenAt(page: Page, selector: string): Promise<Pt | null> {
 async function enterByButton(res: Checks, desk: Desk, page: Page, tag: string): Promise<boolean> {
     await desk.click(...CENTER);
     await sleep(500);
-    const handle = await screenAt(page, '.toggle-handle');
+    const rust = await isRust(page);
+    const at = (selector: string): Promise<Pt | null> => screenAt(page, rust ? rustSelector(selector) : selector);
+    const handle = await at('.toggle-handle');
     if (handle) {
         await desk.click(...handle);
         await sleep(1000);
-        const modes = await screenAt(page, '.sidebar-menu-button');
+        const modes = await at('.sidebar-menu-button');
         if (modes) {
             await desk.click(...modes);
             await sleep(800);
@@ -384,7 +387,7 @@ async function enterByButton(res: Checks, desk: Desk, page: Page, tag: string): 
         await desk.click(...edge);
         await sleep(800);
     }
-    const button = await screenAt(page, '.gaming-mode-button');
+    const button = await at('.gaming-mode-button');
     if (!button) {
         res.check(`${tag}: the dashboard shows its gaming mode button`, false, button);
         return false;
@@ -518,7 +521,7 @@ async function run(host: Host, res: Checks, wayland: boolean, two: boolean, layo
     // A layout serves that dashboard and enters by its button; the test page alone takes the chord.
     const enter: Enter = layout ? enterByButton : enterGamingMode;
     const at = layout ? `${layout} ` : '';
-    const { url, pid } = await host.start({ label: layout || (wayland ? 'wl' : 'x11'), mode: 'websockets', wayland, env: layout ? { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout } : {} });
+    const { url, pid } = await host.start({ label: layout || (wayland ? 'wl' : 'x11'), mode: 'websockets', wayland, env: layout ? layoutEnv(layout) : {} });
     let desk: Desk | null = null;
     try {
         let capture = '';
@@ -562,13 +565,15 @@ async function run(host: Host, res: Checks, wayland: boolean, two: boolean, layo
     }
 }
 
-for (const which of ['x11', 'wl', 'x11-two', 'wl-two', 'x11-dashboards']) {
+for (const which of ['x11', 'wl', 'x11-two', 'wl-two', 'x11-dashboards', 'x11-rust']) {
     test(which, async () => {
         const res = new Checks(`gaming-mode-${which}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
             if (which === 'x11-dashboards') {
                 for (const layout of LAYOUTS) await run(host, res, false, false, layout);
+            } else if (which === 'x11-rust') {
+                await run(host, res, false, false, RUST);
             } else {
                 await run(host, res, which.startsWith('wl'), which.endsWith('-two'), '');
             }

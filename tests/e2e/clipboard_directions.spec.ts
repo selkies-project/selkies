@@ -18,9 +18,10 @@ import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
 import { gestures, pageWithClipboard } from '../lib/clipboard.ts';
-import { openClipboardPanel, switchOn } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { control, openClipboardPanel, switchOn } from '../lib/dashboard.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { layoutEnv, RUST } from '../lib/rust-interface.ts';
 import { within } from '../lib/stream.ts';
 
 const SWITCHES = { send: '#clipboardUpToggle', receive: '#clipboardDownToggle' } as const;
@@ -38,8 +39,10 @@ async function storeAndReload(page: Page, on: boolean): Promise<void> {
 /** The two switches as the clipboard panel shows them: on, off, or absent (null). */
 async function switches(page: Page): Promise<Record<keyof typeof SWITCHES, boolean | null>> {
     await openClipboardPanel(page, 'default');
-    const read = async (id: string): Promise<boolean | null> =>
-        ((await page.locator(id).count()) ? switchOn(page.locator(id)) : null);
+    const read = async (id: string): Promise<boolean | null> => {
+        const found = await control(page, id);
+        return (await found.count()) ? switchOn(found) : null;
+    };
     return { send: await read(SWITCHES.send), receive: await read(SWITCHES.receive) };
 }
 
@@ -76,7 +79,8 @@ async function checkDirections({ res, host, page }: Gates, open: boolean, why: s
 async function clickOn(page: Page): Promise<void> {
     await openClipboardPanel(page, 'default');
     for (const id of Object.values(SWITCHES)) {
-        if (!(await switchOn(page.locator(id)))) await page.locator(id).click();
+        const found = await control(page, id);
+        if (!(await switchOn(found))) await found.click();
     }
     await sleep(1000);
 }
@@ -88,12 +92,13 @@ const CELLS: Record<string, Record<string, string>> = {
 };
 
 for (const [cell, env] of Object.entries(CELLS)) {
-    for (const mode of ['websockets', 'webrtc']) {
-        test(cell === 'reload' ? mode : `${cell}-${mode}`, async () => {
-            const res = new Checks(`clipdirections-${cell}-${mode}`);
+    for (const which of ['websockets', 'webrtc', ...(cell === 'defaults' ? [] : [RUST])]) {
+        test(cell === 'reload' ? which : `${cell}-${which}`, async () => {
+            const mode = which === RUST ? 'websockets' : which;
+            const res = new Checks(`clipdirections-${cell}-${which}`);
             const host = new Host(suiteOf(import.meta.filename));
             try {
-                const { url } = await host.start({ label: `${cell}-${mode}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, ...env } });
+                const { url } = await host.start({ label: `${cell}-${which}`, mode, env: { ...layoutEnv(which === RUST ? RUST : 'default'), ...env } });
                 const [browser, page] = await pageWithClipboard(url, mode);
                 const gates = { res, host, page };
                 try {

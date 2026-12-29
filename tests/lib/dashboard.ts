@@ -8,13 +8,16 @@
  * The dashboard as a user reaches it, in each of its layouts: the sidebar
  * (`default`), the toolbar (`wish`), and the edge button (`edge`) with its
  * fan of tools. A helper opens what it needs the way a click does, and says
- * whether it got there.
+ * whether it got there. What the sidebar has is reached by the same calls
+ * where the page has the Rust interface in its place (`rust`), which is drawn:
+ * `rust-interface.ts` finds a control there by the selector it has here.
  * @module
  */
 
 import type { Locator, Page } from '@playwright/test';
 
 import { sleep } from './env.ts';
+import { isRust, RUST, rustClipboard, rustClose, rustCloseMenu, rustControl, rustIsOpen, rustOpen, rustReach, rustSection, rustThere } from './rust-interface.ts';
 import { within } from './stream.ts';
 
 /** The bar's buttons that open a menu. */
@@ -30,11 +33,43 @@ export const EDGE_MORE = `${EDGE_FAN} .fan-more-button`;
 /** Any layout's chrome. */
 export const CHROME = `.sidebar, .toolbar, ${WISH_CHROME}, ${EDGE_BUTTON}`;
 
+/** Whether a layout is a sidebar: the dashboard's own, or the Rust interface. */
+export const isSidebar = (layout: string): boolean => layout === 'default' || layout.startsWith(RUST);
+
+/**
+ * A control, whichever interface the page has: the Rust one's is read and
+ * pressed like an element (`rustControl`).
+ * @param page The dashboard.
+ * @param selector The dashboard's selector for it.
+ * @returns Its locator, of nothing where it is not shown.
+ */
+export async function control(page: Page, selector: string): Promise<Locator> {
+    return (await isRust(page)) ? rustControl(page, selector) : page.locator(selector).first();
+}
+
+/**
+ * Wait for the page's interface to have come, which is after the first picture.
+ * @param page The dashboard.
+ */
+export async function waitInterface(page: Page): Promise<void> {
+    if (await isRust(page)) await rustThere(page);
+    else await page.locator('#root > *').first().waitFor({ state: 'attached', timeout: 20_000 });
+}
+
+/**
+ * @param page The dashboard.
+ * @returns Whether the sidebar layout's drawer is open.
+ */
+export async function sidebarIsOpen(page: Page): Promise<boolean> {
+    return (await isRust(page)) ? rustIsOpen(page) : (await page.locator('.sidebar.is-open').count()) > 0;
+}
+
 /**
  * Open the sidebar layout's drawer where it is shut.
  * @param page The dashboard.
  */
 export async function sidebarOpen(page: Page): Promise<void> {
+    if (await isRust(page)) return rustOpen(page);
     if (!(await page.locator('.sidebar.is-open').count())) {
         await page.locator('.toggle-handle').first().click();
         await sleep(800);
@@ -46,6 +81,7 @@ export async function sidebarOpen(page: Page): Promise<void> {
  * @param page The dashboard.
  */
 export async function sidebarClose(page: Page): Promise<void> {
+    if (await isRust(page)) return rustClose(page);
     if (await page.locator('.sidebar.is-open').count()) {
         await sidebarMenuClose(page);
         await page.locator('.toggle-handle').first().click();
@@ -71,6 +107,7 @@ const SIDEBAR_MENU_POPUP = '.sidebar-menu-popup';
  * @returns The item, or null where the menu does not offer it.
  */
 export async function sidebarMenuItem(page: Page, selector: string): Promise<Locator | null> {
+    if (await isRust(page)) return rustReach(page, selector);
     const item = page.locator(`${SIDEBAR_MENU_POPUP} ${selector}`);
     if (await item.count()) return item.first();
     await sidebarMenuClose(page);
@@ -88,6 +125,7 @@ export async function sidebarMenuItem(page: Page, selector: string): Promise<Loc
  * @param page The dashboard.
  */
 export async function sidebarMenuClose(page: Page): Promise<void> {
+    if (await isRust(page)) return rustCloseMenu(page);
     const popup = page.locator(SIDEBAR_MENU_POPUP);
     if (!(await popup.count())) return;
     // Escape reaches the menu only from inside it: the stream takes the keys
@@ -111,6 +149,7 @@ export async function sidebarMenuClose(page: Page): Promise<void> {
  */
 export async function sidebarSection(page: Page, name: string, open = true): Promise<boolean> {
     await sidebarOpen(page);
+    if (await isRust(page)) return rustSection(page, name.toLowerCase(), open);
     const header = page.locator(`.sidebar-section-header:has-text("${name}")`).first();
     if (!(await header.count())) return false;
     if (((await header.getAttribute('aria-expanded')) === 'true') !== open) {
@@ -427,7 +466,7 @@ export async function openBarSettingsTab(page: Page, tab: string, reveal = ''): 
  * @returns True when the controls were reached.
  */
 export function openVideoSettings(page: Page, layout: string, reveal = ''): Promise<boolean> {
-    return layout === 'default' ? sidebarSection(page, 'Video') : openBarSettingsTab(page, 'Video', reveal);
+    return isSidebar(layout) ? sidebarSection(page, 'Video') : openBarSettingsTab(page, 'Video', reveal);
 }
 
 /**
@@ -439,7 +478,7 @@ export function openVideoSettings(page: Page, layout: string, reveal = ''): Prom
  * @returns True when the controls were reached.
  */
 export function openAudioSettings(page: Page, layout: string, reveal = ''): Promise<boolean> {
-    return layout === 'default' ? sidebarSection(page, 'Audio') : openBarSettingsTab(page, 'Audio', reveal);
+    return isSidebar(layout) ? sidebarSection(page, 'Audio') : openBarSettingsTab(page, 'Audio', reveal);
 }
 
 /**
@@ -451,7 +490,7 @@ export function openAudioSettings(page: Page, layout: string, reveal = ''): Prom
  * @returns True when the controls were reached.
  */
 export function openScreenSettings(page: Page, layout: string, reveal = ''): Promise<boolean> {
-    return layout === 'default' ? sidebarSection(page, 'Screen') : openBarSettingsTab(page, 'Resolution', reveal);
+    return isSidebar(layout) ? sidebarSection(page, 'Screen') : openBarSettingsTab(page, 'Resolution', reveal);
 }
 
 declare global {
@@ -482,6 +521,7 @@ export async function waitChunk(page: Page, timeoutS = 15): Promise<boolean> {
  * @returns Whether it opened.
  */
 export async function openClipboardPanel(page: Page, dashboard: string): Promise<boolean> {
+    if (await isRust(page)) return (await rustReach(page, '#dashboardClipboardTextarea')) !== null;
     if (dashboard === 'default') {
         if (!(await within(page.evaluate(() => Boolean(document.querySelector('.sidebar.is-open')))))) {
             await within(page.evaluate(() => { window.postMessage({ type: 'toggleDashboard' }, window.location.origin); }));
@@ -494,6 +534,31 @@ export async function openClipboardPanel(page: Page, dashboard: string): Promise
         return (await page.locator('#dashboardClipboardTextarea').count()) > 0;
     }
     return barOpenMenuItem(page, 'Clipboard');
+}
+
+/** What a clipboard panel shows in place of a text marked secret. */
+export const CLIPBOARD_MASK = '•'.repeat(8);
+
+/**
+ * What the clipboard panel shows of the session's clipboard, the panel opened first.
+ * @param page The client.
+ * @param dashboard The layout.
+ * @returns The text, `CLIPBOARD_MASK` for a hidden one, or why there is none.
+ */
+export async function clipboardShown(page: Page, dashboard: string): Promise<string> {
+    if (await isRust(page)) {
+        // It says that a text is hidden, and offers it, where the dashboard's box holds a mask.
+        const { text, hidden } = await rustClipboard(page);
+        return hidden && !text ? CLIPBOARD_MASK : text;
+    }
+    if (!(await openClipboardPanel(page, dashboard))) return '<no panel>';
+    const area = page.locator('#dashboardClipboardTextarea').first();
+    try {
+        await area.waitFor({ state: 'visible', timeout: 4000 });
+        return await area.inputValue();
+    } catch (e) {
+        return `<no textarea: ${String(e)}>`;
+    }
 }
 
 /**
@@ -509,7 +574,7 @@ export async function openClipboardPanel(page: Page, dashboard: string): Promise
  */
 export async function pickClipboardImage(page: Page, dashboard: string, file: { name: string; mimeType: string; buffer: Buffer }): Promise<boolean> {
     if (!(await openClipboardPanel(page, dashboard))) return false;
-    const button = page.locator('button:has-text("Upload Image")').first();
+    const button = await control(page, 'button:has-text("Upload Image")');
     if ((await button.count()) === 0) return false;
     const chooser = page.waitForEvent('filechooser', { timeout: 5000 });
     await button.click();

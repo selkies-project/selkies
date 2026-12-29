@@ -29,15 +29,15 @@ import { test } from '@playwright/test';
 
 import { firefoxPersistentContext, launchBrowser, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { openClipboardPanel } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { CLIPBOARD_MASK, clipboardShown, control, isSidebar, waitInterface } from '../lib/dashboard.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, runtimeDir, suitesBin, type Held } from '../lib/host.ts';
 import { noisePng } from '../lib/png.ts';
+import { layoutEnv, RUST } from '../lib/rust-interface.ts';
 import { within } from '../lib/stream.ts';
 
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const HINTS = ['x-kde-passwordManagerHint', 'text/x-kde-passwordManagerHint', 'application/x-kde-passwordManagerHint'];
-const MASK = '•'.repeat(8);
 const WL_SOCKET = 'wayland-1';
 // How long a secret the session holds is watched for: once it was taken back after 60 s.
 const HELD_S = 70;
@@ -193,7 +193,7 @@ async function openPage(engine: Engine, url: string, mode: string): Promise<[() 
     // The clipboard needs the session's settings, which carry its clipboard policy.
     const connected = await waitUntil(async () => (await js(page, 'window.clipboard_enabled === true')) === true, 60, 0.5);
     // The dashboard, whose pane is read, comes after the first picture.
-    await page.locator('#root > *').first().waitFor({ state: 'attached', timeout: 20_000 });
+    await waitInterface(page);
     const b = browser;
     return [() => (b ?? ctx).close(), page, connected, browser];
 }
@@ -205,20 +205,8 @@ async function lastPreview(page: Page): Promise<Preview> {
     return got !== null && typeof got === 'object' ? { ...got } : {};
 }
 
-/** What the dashboard's clipboard box shows. */
-async function pane(page: Page, dashboard: string): Promise<string> {
-    if (!(await openClipboardPanel(page, dashboard))) return '<no panel>';
-    const area = page.locator('#dashboardClipboardTextarea').first();
-    try {
-        await area.waitFor({ state: 'visible', timeout: 4000 });
-        return await area.inputValue();
-    } catch (e) {
-        return `<no textarea: ${String(e)}>`;
-    }
-}
-
 async function closePanel(page: Page, dashboard: string): Promise<void> {
-    if (dashboard !== 'default') {
+    if (!isSidebar(dashboard)) {
         await page.keyboard.press('Escape');
         await sleep(300);
     }
@@ -244,9 +232,9 @@ async function maskedChecks(res: Checks, tag: string, page: Page, s: Session, da
         const got = await waitUntil(async () => (await lastPreview(page)).secret === true, 10);
         const preview = await lastPreview(page);
         res.check(`${tag} a copy marked ${hint} reaches the page as the flag alone`, got && preview.text === '', masked(r(preview), secret));
-        const shown = await pane(page, dashboard);
-        res.check(`${tag} the clipboard pane shows it masked`, shown === MASK, masked(shown, secret).slice(0, 40));
-        const button = page.locator('button:has-text("Copy hidden text")').first();
+        const shown = await clipboardShown(page, dashboard);
+        res.check(`${tag} the clipboard pane shows it masked`, shown === CLIPBOARD_MASK, masked(shown, secret).slice(0, 40));
+        const button = await control(page, 'button:has-text("Copy hidden text")');
         await js(page, "window.postMessage({type: 'settings', settings: {clipboard_seamless: false}}, window.location.origin)");
         if (engine === 'chromium') await js(page, "navigator.clipboard.writeText('before the button')");
         let clicked = false;
@@ -270,7 +258,7 @@ async function maskedChecks(res: Checks, tag: string, page: Page, s: Session, da
     owner = await Owner.take(s.host, s.wayland, s.runtime, ordinary, HINTS[0], null);
     try {
         const got = await waitUntil(async () => (await lastPreview(page)).text === ordinary, 10);
-        const shown = await pane(page, dashboard);
+        const shown = await clipboardShown(page, dashboard);
         res.check(`${tag} ordinary text is shown as it is`, got && shown === ordinary && (await lastPreview(page)).secret === false, masked(shown, secret).slice(0, 40));
         await closePanel(page, dashboard);
     } finally {
@@ -383,10 +371,10 @@ async function viewerChecks(res: Checks, tag: string, browser: Browser, url: str
     }
 }
 
-async function block(host: Host, res: Checks, mode: string, wayland: boolean): Promise<void> {
-    for (const [i, dashboard] of LAYOUTS.entries()) {
+async function block(host: Host, res: Checks, mode: string, wayland: boolean, layouts: readonly string[] = LAYOUTS): Promise<void> {
+    for (const [i, dashboard] of layouts.entries()) {
         const tag = `[${wayland ? 'wl' : mode}/${dashboard}]`;
-        const { url, pid } = await host.start({ label: `${wayland ? 'wl' : mode}-${dashboard}`, mode, wayland, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: dashboard } });
+        const { url, pid } = await host.start({ label: `${wayland ? 'wl' : mode}-${dashboard}`, mode, wayland, env: layoutEnv(dashboard) });
         const s: Session = { host, wayland, runtime: runtimeDir(pid) };
         const [close, page, connected, browser] = await openPage('chromium', url, mode);
         try {
@@ -407,7 +395,7 @@ async function block(host: Host, res: Checks, mode: string, wayland: boolean): P
 
 /** Firefox and WebKit: masked and kept nowhere; nothing read to take it back. */
 async function enginesBlock(host: Host, res: Checks): Promise<void> {
-    const { url, pid } = await host.start({ label: 'engines', mode: 'websockets', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: 'default' } });
+    const { url, pid } = await host.start({ label: 'engines', mode: 'websockets', env: layoutEnv('default') });
     const s: Session = { host, wayland: false, runtime: runtimeDir(pid) };
     try {
         for (const engine of ['firefox', 'webkit'] as const) {
@@ -439,12 +427,13 @@ async function enginesBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
-for (const which of ['websockets', 'webrtc', 'wayland', 'engines']) {
+for (const which of ['websockets', 'webrtc', 'wayland', 'engines', RUST]) {
     test(which, async () => {
         const res = new Checks(which === 'engines' ? 'clipsecret-engines' : `clipsecret-${which === 'wayland' ? 'wl' : which}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
             if (which === 'engines') await enginesBlock(host, res);
+            else if (which === RUST) await block(host, res, 'websockets', false, [RUST]);
             else await block(host, res, which === 'wayland' ? 'websockets' : which, which === 'wayland');
         } finally {
             await host.close();

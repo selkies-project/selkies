@@ -29,10 +29,11 @@ import { test } from '@playwright/test';
 
 import { firefoxPersistentContext, launchBrowser, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { barTool, sidebarMenuItem } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { barTool, control, isSidebar, sidebarIsOpen, sidebarMenuItem } from '../lib/dashboard.ts';
+import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, monotonic, type Observer } from '../lib/host.ts';
 import { PC_TAP_JS } from '../lib/page.ts';
+import { isRust, layoutEnv, RUST, rustReach } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 import { FIREFOX_TOUCH_PREFS, Fingers, XWatcher } from '../lib/touch.ts';
 
@@ -110,7 +111,6 @@ const js = (page: Page, code: string): Promise<unknown> => within(page.evaluate(
 const r = (v: unknown): string => JSON.stringify(v);
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const waitVideo = (page: Page, mode: string): Promise<unknown> => (mode === 'websockets' ? waitWsVideo(page, 40) : waitWrVideo(page, 60));
-const dashboardEnv = (layout: string): Record<string, string> => ({ SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout });
 
 interface Client {
     ctx: BrowserContext;
@@ -161,15 +161,13 @@ async function touchOnce(client: Client, engine: Engine): Promise<void> {
 
 /** A bar layout keeps its soft keys shut until the bar's button opens them. */
 async function openSoftKeys(page: Page, dashboard: string): Promise<void> {
-    if (dashboard === 'default' || (await page.locator('[data-soft-keys]').count())) return;
+    if (isSidebar(dashboard) || (await page.locator('[data-soft-keys]').count())) return;
     const button = await barTool(page, '.soft-keys-button');
     if (button !== null) {
         await button.click();
         await sleep(600);
     }
 }
-
-const sidebarIsOpen = async (page: Page): Promise<boolean> => (await js(page, "!!document.querySelector('.sidebar.is-open')")) === true;
 
 async function openSidebar(page: Page): Promise<void> {
     if (!(await sidebarIsOpen(page))) {
@@ -186,8 +184,10 @@ async function closeSidebar(page: Page): Promise<void> {
 }
 
 async function openPalette(page: Page, dashboard: string): Promise<boolean> {
-    if (dashboard === 'default') await openSidebar(page);
+    if (isSidebar(dashboard)) await openSidebar(page);
     await openSoftKeys(page, dashboard);
+    // The Rust interface's button says in its name alone whether the palette is open.
+    if (await isRust(page)) return (await rustReach(page, "[data-code='F5']")) !== null;
     const toggle = page.locator('.key-palette-toggle').first();
     if (!(await toggle.count())) return false;
     if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
@@ -216,7 +216,7 @@ async function keycodes(host: Host): Promise<Map<number, string>> {
 
 async function paletteBlock(host: Host, res: Checks, dashboard: string, engine: Engine, mode: string): Promise<void> {
     const tag = `${dashboard} ${engine} ${mode}`;
-    const { url } = await host.start({ label: `palette-${dashboard}-${engine}-${mode}`, mode, env: dashboardEnv(dashboard) });
+    const { url } = await host.start({ label: `palette-${dashboard}-${engine}-${mode}`, mode, env: layoutEnv(dashboard) });
     let watcher: XWatcher | null = null;
     let client: Client | null = null;
     try {
@@ -234,18 +234,18 @@ async function paletteBlock(host: Host, res: Checks, dashboard: string, engine: 
         await sleep(300);
 
         let t0 = monotonic();
-        await page.locator("[data-code='F5']").first().click();
+        await (await control(page, "[data-code='F5']")).click();
         await sleep(600);
         let got = await keysSince(watcher, t0, codes);
         res.check(`${tag}: the palette's F5 reaches the session`, same(got, [[true, 'F5'], [false, 'F5']]), got);
 
         t0 = monotonic();
-        await page.locator("[data-chord='Alt+Tab']").first().click();
+        await (await control(page, "[data-chord='Alt+Tab']")).click();
         await sleep(600);
         got = await keysSince(watcher, t0, codes);
         res.check(`${tag}: Alt+Tab reaches it pressed in order and released in reverse`, same(got, [[true, 'Alt_L'], [true, 'Tab'], [false, 'Tab'], [false, 'Alt_L']]), got);
 
-        const field = page.locator('.key-palette-input').first();
+        const field = await control(page, '.key-palette-input');
         const tTyped = monotonic();
         await field.click();
         await field.pressSequentially('ctrl+shift+t', { delay: 20 });
@@ -253,7 +253,7 @@ async function paletteBlock(host: Host, res: Checks, dashboard: string, engine: 
         await sleep(500);
         const leaked = (await watcher.since(tTyped)).filter((e) => e.kind === 'KeyPress' || e.kind === 'KeyRelease');
         res.check(`${tag}: typing a chord into the palette sends nothing to the session`, leaked.length === 0, leaked.slice(0, 4));
-        const added = page.locator("[data-chord='Ctrl+Shift+T']");
+        const added = await control(page, "[data-chord='Ctrl+Shift+T']");
         const addedCount = await added.count();
         res.check(`${tag}: a chord the user writes is added, written back one way`, addedCount === 1, addedCount);
         t0 = monotonic();
@@ -263,11 +263,11 @@ async function paletteBlock(host: Host, res: Checks, dashboard: string, engine: 
         res.check(`${tag}: and plays as its keys`, same(got, [[true, 'Control_L'], [true, 'Shift_L'], [true, 't'], [false, 't'], [false, 'Shift_L'], [false, 'Control_L']]), got);
 
         // CTL held on its soft key, then the palette's Del: Ctrl+Del, and CTL still held.
-        const ctl = page.locator('text=/^CTR?L$/').first();
+        const ctl = await control(page, 'text=/^CTR?L$/');
         t0 = monotonic();
         await ctl.click();
         await sleep(300);
-        await page.locator("[data-code='Delete']").first().click();
+        await (await control(page, "[data-code='Delete']")).click();
         await sleep(600);
         const mid = await keysSince(watcher, t0, codes);
         await ctl.click();
@@ -280,7 +280,7 @@ async function paletteBlock(host: Host, res: Checks, dashboard: string, engine: 
         await waitVideo(page, mode);
         await touchOnce(client, engine);
         await openPalette(page, dashboard);
-        res.check(`${tag}: the user's chord is still there after a reload`, (await page.locator("[data-chord='Ctrl+Shift+T']").count()) === 1);
+        res.check(`${tag}: the user's chord is still there after a reload`, (await (await control(page, "[data-chord='Ctrl+Shift+T']")).count()) === 1);
         for (const [width, height] of PHONES) {
             await page.setViewportSize({ width, height });
             await sleep(1500);
@@ -329,7 +329,7 @@ async function vkRead(page: Page): Promise<VkRead> {
  */
 async function keyboardButtonBlock(host: Host, res: Checks, dashboard: string, engine: Engine): Promise<void> {
     const tag = `${dashboard} ${engine}`;
-    const { url } = await host.start({ label: `keyboard-${dashboard}-${engine}`, mode: 'websockets', env: dashboardEnv(dashboard) });
+    const { url } = await host.start({ label: `keyboard-${dashboard}-${engine}`, mode: 'websockets', env: layoutEnv(dashboard) });
     let client: Client | null = null;
     try {
         client = await openClient(engine, url, 'websockets');
@@ -353,14 +353,14 @@ async function keyboardButtonBlock(host: Host, res: Checks, dashboard: string, e
         await page.keyboard.press('Escape');
         await sleep(400);
         res.check(`${tag}: a key only a keyboard has takes it away`, !(await visible(button)));
-        if (dashboard === 'default') {
+        if (isSidebar(dashboard)) {
             await openSidebar(page);
             await (await sidebarMenuItem(page, '.keyboard-toggle-button'))?.click();
         } else {
             await (await barTool(page, '.keyboard-toggle-button'))?.click();
         }
         await sleep(400);
-        if (dashboard === 'default') await closeSidebar(page);
+        if (isSidebar(dashboard)) await closeSidebar(page);
         res.check(`${tag}: the dashboard's own keyboard control brings it back`, await visible(button));
         // A press that travels drags the button and raises nothing; the taps
         // below find it where it was left.
@@ -387,7 +387,7 @@ async function keyboardButtonBlock(host: Host, res: Checks, dashboard: string, e
         // and focuses the field within the tap's own click, which iOS WebKit
         // needs to raise its keyboard.
         const raisers: [string, string][] = [['the floating keyboard button', '[data-virtual-keyboard-button]']];
-        if (dashboard !== 'default') raisers.push(["the soft keys' keyboard button", `[data-soft-keys] button[aria-label="${VK_LABEL}"]`]);
+        if (!isSidebar(dashboard)) raisers.push(["the soft keys' keyboard button", `[data-soft-keys] button[aria-label="${VK_LABEL}"]`]);
         for (const [name, selector] of raisers) {
             if (name.includes('soft keys') && !(await page.locator(selector).count())) await openSoftKeys(page, dashboard);
             await js(page, VK_SPY);
@@ -420,7 +420,7 @@ async function keyboardButtonBlock(host: Host, res: Checks, dashboard: string, e
  */
 async function keyboardPostureBlock(host: Host, res: Checks, dashboard: string, engine: Engine): Promise<void> {
     const tag = `${dashboard} ${engine} posture`;
-    const { url } = await host.start({ label: `posture-${dashboard}-${engine}`, mode: 'websockets', env: dashboardEnv(dashboard) });
+    const { url } = await host.start({ label: `posture-${dashboard}-${engine}`, mode: 'websockets', env: layoutEnv(dashboard) });
     let client: Client | null = null;
     try {
         client = await openClient(engine, url, 'websockets', POINTER_POSTURE_JS);
@@ -471,8 +471,9 @@ async function setTrackpad(page: Page, dashboard: string, on: boolean): Promise<
  */
 async function inReach(page: Page, dashboard: string, trackpad: boolean): Promise<[boolean, string]> {
     await setTrackpad(page, dashboard, trackpad);
-    if (dashboard === 'default') await openSidebar(page);
+    if (isSidebar(dashboard)) await openSidebar(page);
     await openSoftKeys(page, dashboard);
+    if (await isRust(page)) return rustInReach(page);
     const toggle = page.locator('.key-palette-toggle').first();
     const steps: string[] = [];
     let closed: unknown;
@@ -498,10 +499,34 @@ async function inReach(page: Page, dashboard: string, trackpad: boolean): Promis
     } catch (e) {
         return [false, `after ${r(steps)}: ${String(e instanceof Error ? e.message : e).split('\n')[0].slice(0, 160)}`];
     } finally {
-        if (dashboard === 'default') await closeSidebar(page);
+        if (isSidebar(dashboard)) await closeSidebar(page);
     }
     const good = (rect: unknown): boolean => rect !== null && typeof rect === 'object' && Reflect.get(rect, 'inside') === true && Reflect.get(rect, 'on_top') === true;
     return [good(closed) && good(opened) && shut, `closed ${r(closed)} open ${r(opened)} shut ${shut}`];
+}
+
+/** The same of the Rust interface, whose keys are there while its palette is open: each is scrolled to and pressed where it is drawn. */
+async function rustInReach(page: Page): Promise<[boolean, string]> {
+    const steps: string[] = [];
+    const toggle = await control(page, '.key-palette-toggle');
+    const key = await control(page, "[data-code='F12']");
+    try {
+        if (await key.count()) await toggle.click();
+        await sleep(400);
+        const closed = await key.count() === 0;
+        for (const sel of ['.key-palette-toggle', "[data-code='F12']", "[data-chord='Ctrl+Shift+Esc']", '.key-palette-input']) {
+            await (await control(page, sel)).click();
+            await sleep(400);
+            steps.push(sel);
+        }
+        await toggle.click();
+        await sleep(400);
+        const shut = (await key.count()) === 0;
+        await closeSidebar(page);
+        return [closed && shut, `closed ${closed} shut ${shut}`];
+    } catch (e) {
+        return [false, `after ${r(steps)}: ${String(e instanceof Error ? e.message : e).slice(0, 160)}`];
+    }
 }
 
 async function pointerX(host: Host): Promise<number> {
@@ -535,10 +560,10 @@ async function travel(host: Host, f: Fingers, px: number, steps: number, pauseMs
  */
 async function trackpadButton(client: { client: Client; engine: Engine } | null, page: Page, dashboard: string,
                               selector = '.trackpad-mode-button'): Promise<boolean> {
-    if (dashboard === 'default') await openSidebar(page);
+    if (isSidebar(dashboard)) await openSidebar(page);
     let button: Locator | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-        if (dashboard === 'default') {
+        if (isSidebar(dashboard)) {
             button = await sidebarMenuItem(page, selector);
             if (button !== null) break;
             await sleep(3000);
@@ -549,18 +574,18 @@ async function trackpadButton(client: { client: Client; engine: Engine } | null,
         }
         if (client === null || attempt === 2) return false;
         await touchOnce(client.client, client.engine);
-        if (dashboard === 'default') await openSidebar(page);
+        if (isSidebar(dashboard)) await openSidebar(page);
     }
     if (button === null) return false;
     await button.click();
     await sleep(600);
-    if (dashboard === 'default') await closeSidebar(page);
+    if (isSidebar(dashboard)) await closeSidebar(page);
     return true;
 }
 
 async function speedBlock(host: Host, res: Checks, dashboard: string, mode: string, engine: Engine): Promise<void> {
     const tag = `${dashboard} ${engine} ${mode}`;
-    const { url } = await host.start({ label: `speed-${dashboard}-${engine}-${mode}`, mode, env: dashboardEnv(dashboard) });
+    const { url } = await host.start({ label: `speed-${dashboard}-${engine}-${mode}`, mode, env: layoutEnv(dashboard) });
     let client: Client | null = null;
     try {
         client = await openClient(engine, url, mode);
@@ -582,15 +607,15 @@ async function speedBlock(host: Host, res: Checks, dashboard: string, mode: stri
         const fast = await travel(host, f, 100, 4, 0);
         res.check(`${tag}: a slow trackpad drag moves the pointer as far as the finger went`, slow >= 90 && slow <= 110, `${slow} px for 100`);
         res.check(`${tag}: a fast one moves it further`, fast >= 1.8 * slow, `${fast} px for 100`);
-        if (dashboard === 'default') await openSidebar(page);
+        if (isSidebar(dashboard)) await openSidebar(page);
         await openSoftKeys(page, dashboard);
-        const picker = page.locator('#trackpadSpeedSelect').first();
+        const picker = await control(page, '#trackpadSpeedSelect');
         const offered = (await picker.count()) > 0;
         res.check(`${tag}: the dashboard offers the trackpad speed in trackpad mode`, offered);
         if (!offered) return;
         await picker.selectOption('2');
         await sleep(500);
-        if (dashboard === 'default') await closeSidebar(page);
+        if (isSidebar(dashboard)) await closeSidebar(page);
         const doubled = await travel(host, f, 100, 50, 20);
         res.check(`${tag}: twice the speed moves a slow drag twice as far`, doubled >= 180 && doubled <= 220, `${doubled} px for 100`);
         await page.reload({ waitUntil: 'load' });
@@ -607,7 +632,7 @@ async function speedBlock(host: Host, res: Checks, dashboard: string, mode: stri
 
 async function waylandBlock(host: Host, res: Checks, mode: string, engine: Engine): Promise<void> {
     const tag = `default wayland ${engine} ${mode}`;
-    const { url } = await host.start({ label: `wl-${engine}-${mode}`, mode, wayland: true, env: dashboardEnv('default') });
+    const { url } = await host.start({ label: `wl-${engine}-${mode}`, mode, wayland: true, env: layoutEnv('default') });
     let obs: Observer | null = null;
     let client: Client | null = null;
     try {
@@ -629,7 +654,7 @@ async function waylandBlock(host: Host, res: Checks, mode: string, engine: Engin
             return;
         }
         const mark = (await obs.lines()).length;
-        await page.locator("[data-chord='Alt+Tab']").first().click();
+        await (await control(page, "[data-chord='Alt+Tab']")).click();
         await sleep(800);
         const keys = (await obs.lines(mark)).filter((l) => l.kind === 'kbd_key').map((l) => [l.state, l.key]);
         // evdev codes: KEY_LEFTALT 56, KEY_TAB 15.
@@ -642,8 +667,8 @@ async function waylandBlock(host: Host, res: Checks, mode: string, engine: Engin
 }
 
 /** A page of the dashboard on a touch client in Chromium, streaming and touched once. */
-async function touchPage(host: Host, label: string, run: (client: Client) => Promise<void>): Promise<void> {
-    const { url } = await host.start({ label, mode: 'websockets', env: dashboardEnv('default') });
+async function touchPage(host: Host, label: string, run: (client: Client) => Promise<void>, layout = 'default'): Promise<void> {
+    const { url } = await host.start({ label, mode: 'websockets', env: layoutEnv(layout) });
     let client: Client | null = null;
     try {
         client = await openClient('chromium', url, 'websockets');
@@ -688,35 +713,58 @@ test('turned', async () => {
     res.finish();
 });
 
+async function heldSoftKey(host: Host, res: Checks, layout: string): Promise<void> {
+    await touchPage(host, `held-soft-key-${layout}`, async ({ page }) => {
+        await openSidebar(page);
+        const soft = await isRust(page) ? await control(page, 'text=/^CTR?L$/') : page.locator('[data-soft-keys] button', { hasText: 'CTRL' }).first();
+        const told = (): Promise<string | null> => soft.getAttribute('aria-pressed');
+        // A drawn key looks as it says it is.
+        const look = async (): Promise<string | null> => (await isRust(page) ? told() : soft.getAttribute('class'));
+        const idle = await look();
+        const idleTold = await told();
+        await soft.click();
+        await sleep(300);
+        const held = await look();
+        const holds = async (): Promise<unknown> => js(page, 'Object.values(window.webrtcInput._keyDownList).length');
+        res.check('the soft Control is held and shows it', held !== idle && (await holds()) === 1, await holds());
+        res.check('and tells a screen reader', idleTold === 'false' && (await told()) === 'true', [idleTold, await told()]);
+        await js(page, "window.dispatchEvent(new Event('blur'))");
+        await sleep(300);
+        res.check('the page losing the focus releases it, and it shows released', (await look()) === idle && (await holds()) === 0, await holds());
+        await soft.click();
+        await sleep(300);
+        res.check('one tap holds it again', (await look()) === held && (await holds()) === 1, await holds());
+    }, layout);
+}
+
 test('held-soft-key', async () => {
     const res = new Checks('touch-controls-held-soft-key');
     const host = new Host(suiteOf(import.meta.filename));
     try {
-        await touchPage(host, 'held-soft-key', async ({ page }) => {
-            await openSidebar(page);
-            const control = page.locator('[data-soft-keys] button', { hasText: 'CTRL' }).first();
-            const look = (): Promise<string | null> => control.getAttribute('class');
-            const idle = await look();
-            const told = (): Promise<string | null> => control.getAttribute('aria-pressed');
-            const idleTold = await told();
-            await control.click();
-            await sleep(300);
-            const held = await look();
-            const holds = async (): Promise<unknown> => js(page, "Object.values(window.webrtcInput._keyDownList).length");
-            res.check('the soft Control is held and shows it', held !== idle && (await holds()) === 1, await holds());
-            res.check('and tells a screen reader', idleTold === 'false' && (await told()) === 'true', [idleTold, await told()]);
-            await js(page, "window.dispatchEvent(new Event('blur'))");
-            await sleep(300);
-            res.check('the page losing the focus releases it, and it shows released', (await look()) === idle && (await holds()) === 0, await holds());
-            await control.click();
-            await sleep(300);
-            res.check('one tap holds it again', (await look()) === held && (await holds()) === 1, await holds());
-        });
+        await heldSoftKey(host, res, 'default');
     } finally {
         await host.close();
     }
     res.finish();
 });
+
+// The Rust interface in the sidebar's place, in each engine.
+for (const engine of ENGINES) {
+    test(`${RUST}-${engine}`, async () => {
+        const res = new Checks(`touch-controls-${RUST}-${engine}`);
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            await paletteBlock(host, res, RUST, engine, 'websockets');
+            await speedBlock(host, res, RUST, 'websockets', engine);
+            await keyboardButtonBlock(host, res, RUST, engine);
+            await keyboardPostureBlock(host, res, RUST, engine);
+            if (engine === 'chromium') await heldSoftKey(host, res, RUST);
+        } finally {
+            await host.close();
+        }
+        res.finish();
+    });
+}
 
 for (const which of ['x11', 'wl']) {
     test(which, async () => {
