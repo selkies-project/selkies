@@ -381,8 +381,14 @@ pub fn layout_point(x: i32, y: i32, display_id: &str, layouts: &Layouts) -> Opti
     };
     if layouts.is_empty() {
         let gap = crate::display::AGENT_SCREEN_DEAD_ZONE;
-        if agent.x > gap && agent.y > gap && rx >= agent.x - gap && ry >= agent.y - gap {
-            return Some((rx.min(agent.x - gap - 1), ry.min(agent.y - gap - 1)));
+        if agent.x > gap && agent.y > gap {
+            if rx >= agent.x - gap && ry >= agent.y - gap {
+                return Some((rx.min(agent.x - gap - 1), ry.min(agent.y - gap - 1)));
+            }
+        } else if agent.x > gap && rx >= agent.x - gap {
+            return Some((agent.x - gap - 1, ry));
+        } else if agent.y > gap && ry >= agent.y - gap {
+            return Some((rx, agent.y - gap - 1));
         }
         return Some((rx, ry));
     }
@@ -452,12 +458,19 @@ mod tests {
 
         // With an agent screen active, drags across user displays still work, while points
         // outside the user union (including toward the agent screen) clamp back onto user space.
-        crate::display::set_agent_screen_rect(Some((3208, 1088, 1920, 1080)));
+        crate::display::set_agent_screen_rect(Some((7688, 0, 1920, 1080)));
         assert_eq!(layout_point(-10, -5, "primary", &l), Some((0, 0)));
         assert_eq!(layout_point(2050, 500, "primary", &l), Some((2050, 500)));
-        assert_eq!(layout_point(3300, 1200, "primary", &l), Some((3199, 719)));
+        assert_eq!(layout_point(7700, 200, "primary", &l), Some((3199, 200)));
         assert_eq!(layout_point(1500, 900, "display2", &l), Some((3199, 719)));
         assert_eq!(layout_point(10, 20, "missing", &l), None);
+        // Empty layouts (single primary fallback) still clamp horizontally before the dead zone.
+        let empty = Layouts::new();
+        assert_eq!(
+            layout_point(7680, 200, "primary", &empty),
+            Some((7679, 200))
+        );
+        assert_eq!(layout_point(100, 200, "primary", &empty), Some((100, 200)));
         crate::display::set_agent_screen_rect(None);
     }
 

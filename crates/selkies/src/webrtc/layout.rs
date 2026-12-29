@@ -672,8 +672,18 @@ impl WebRtcService {
                             .filter(|&(w, h)| w > 0 && h > 0)
                     {
                         (cw, ch)
-                    } else if agent.0 > gap && agent.1 > gap {
-                        (p_w.min(agent.0 - gap), p_h.min(agent.1 - gap))
+                    } else if agent.0 > gap || agent.1 > gap {
+                        let safe_w = if agent.0 > gap {
+                            p_w.min(agent.0 - gap)
+                        } else {
+                            p_w
+                        };
+                        let safe_h = if agent.1 > gap {
+                            p_h.min(agent.1 - gap)
+                        } else {
+                            p_h
+                        };
+                        (safe_w, safe_h)
                     } else {
                         let (prev_w, prev_h, _) = pipeline.geometry();
                         (prev_w.max(1), prev_h.max(1))
@@ -1078,7 +1088,7 @@ mod tests {
         }
         settings_installed();
         settings_mut().set_str("agent_screen", "1920x1080".into());
-        crate::display::set_agent_screen_rect(Some((1608, 908, 1920, 1080)));
+        crate::display::set_agent_screen_rect(Some((7688, 0, 1920, 1080)));
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let plane = Arc::new(AgentRootPlane {
@@ -1156,9 +1166,9 @@ mod tests {
             .lock()
             .layouts
             .insert("primary".into(), Layout::new(0, 0, 1280, 720));
-        service.st.lock().primary_dims = Some((1920, 1080));
+        service.st.lock().primary_dims = Some((8000, 900));
         service.reconfigure_displays().await;
-        assert_eq!(p.geometry(), (1600, 900, Some((0, 0))));
+        assert_eq!(p.geometry(), (7680, 900, Some((0, 0))));
         assert!(
             !calls.lock().iter().any(|c| c == "follow_root"),
             "oversized failure fallback must stay cropped: {:?}",

@@ -2802,14 +2802,14 @@ mod tests {
         let startup_rect = with_x11(|x| x.configure_agent_screen(Some((1920, 1080))))
             .expect("configure startup agent screen")
             .expect("agent screen rect");
-        assert_eq!(startup_rect, (8200, 4104, 1920, 1080));
+        assert_eq!(startup_rect, (8200, 0, 1920, 1080));
         assert_eq!(
             crate::display::agent_screen_rect(),
-            Some(pixelflux::wm::Rect::new(8200, 4104, 1920, 1080))
+            Some(pixelflux::wm::Rect::new(8200, 0, 1920, 1080))
         );
         assert_eq!(
             with_x11(|x| x.read_agent_screen_prop()).expect("read prop"),
-            Some((8200, 4104, 1920, 1080))
+            Some((8200, 0, 1920, 1080))
         );
         with_x11(|x| {
             let st = x.connected_output_state()?;
@@ -2826,7 +2826,7 @@ mod tests {
             );
             assert_eq!(
                 x.output_crtc_rect(screen_2, st.res.config_timestamp)?,
-                Some((8200, 4104, 1920, 1080))
+                Some((8200, 0, 1920, 1080))
             );
             Ok(())
         })
@@ -2834,7 +2834,7 @@ mod tests {
 
         // Single-display resize (including as invoked by standalone `selkies resize` with no CLI
         // `--agent-screen`, reading `_SELKIES_AGENT_SCREEN` off root): returns primary's size
-        // while shifting `screen_2` to +1608+908 inside a 3528x1988 root.
+        // while anchoring `screen_2` at +7688+0 inside a 9608x1080 root.
         let (rw, rh, rate) = with_x11(|x| x.resize_on_display(1600, 900, Some(60.0), None))
             .expect("resize 1600x900");
         assert_eq!((rw, rh), (1600, 900));
@@ -2845,18 +2845,18 @@ mod tests {
         );
         assert_eq!(
             with_x11(|x| x.root_size()).expect("root size"),
-            (3528, 1988)
+            (9608, 1080)
         );
         assert_eq!(
             with_x11(|x| x.read_agent_screen_prop()).expect("prop after resize"),
-            Some((1608, 908, 1920, 1080))
+            Some((7688, 0, 1920, 1080))
         );
         assert_eq!(
             crate::display::agent_screen_rect(),
-            Some(pixelflux::wm::Rect::new(1608, 908, 1920, 1080))
+            Some(pixelflux::wm::Rect::new(7688, 0, 1920, 1080))
         );
 
-        // Multi-display layout: `#display2` gets `screen_1` and shifts `screen_2` to +2888+908.
+        // Multi-display layout: `#display2` gets `screen_1` and keeps `screen_2` fixed at +7688+0.
         let layouts: Layouts = [
             (
                 PRIMARY_DISPLAY.to_string(),
@@ -2873,15 +2873,15 @@ mod tests {
             .expect("apply dual layout");
         assert_eq!(
             with_x11(|x| x.root_size()).expect("dual root size"),
-            (4808, 1988)
+            (9608, 1080)
         );
         assert_eq!(
             with_x11(|x| x.read_agent_screen_prop()).expect("prop after dual"),
-            Some((2888, 908, 1920, 1080))
+            Some((7688, 0, 1920, 1080))
         );
         assert_eq!(
             crate::display::agent_screen_rect(),
-            Some(pixelflux::wm::Rect::new(2888, 908, 1920, 1080))
+            Some(pixelflux::wm::Rect::new(7688, 0, 1920, 1080))
         );
         with_x11(|x| {
             let st = x.connected_output_state()?;
@@ -2902,7 +2902,7 @@ mod tests {
             );
             assert_eq!(
                 x.output_crtc_rect(screen_2, st.res.config_timestamp)?,
-                Some((2888, 908, 1920, 1080))
+                Some((7688, 0, 1920, 1080))
             );
             // Pointer barriers must confine relative motion to user displays (no leak into
             // dead zone or agent screen).
@@ -2933,15 +2933,15 @@ mod tests {
         })
         .expect("verify screen_1 and screen_2 coexistence");
 
-        // Teardown of `#display2`: unplugs `screen_1` while keeping `screen_2` alive at +1608+908.
+        // Teardown of `#display2`: unplugs `screen_1` while keeping `screen_2` alive at +7688+0.
         with_x11(|x| x.retire_outputs()).expect("retire secondary");
         assert_eq!(
             with_x11(|x| x.read_agent_screen_prop()).expect("prop after retire"),
-            Some((1608, 908, 1920, 1080))
+            Some((7688, 0, 1920, 1080))
         );
         assert_eq!(
             with_x11(|x| x.root_size()).expect("root after retire"),
-            (3528, 1988)
+            (9608, 1080)
         );
 
         // Disable `--agent-screen`: deletes `_SELKIES_AGENT_SCREEN`, clears in-process cache,
@@ -3042,12 +3042,12 @@ mod tests {
         let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
             .expect("enable agent screen")
             .expect("agent screen must be realized on Xvfb");
-        assert_eq!(agent_rect, (1288, 728, 640, 480));
+        assert_eq!(agent_rect, (7688, 0, 640, 480));
         // Verify barrier blocks motion past x=1280 while connection is alive, and that the
         // root itself extends past 1280 so root bounds alone cannot explain confinement.
         with_x11(|x| {
             use x11rb::protocol::xtest::ConnectionExt as _;
-            assert_eq!(x.root_size()?, (1928, 1208));
+            assert_eq!(x.root_size()?, (8328, 720));
             x.conn
                 .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1270, 360)?;
             x.sync()?;
@@ -3159,7 +3159,7 @@ mod tests {
         let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
             .expect("enable agent screen")
             .expect("agent screen must be realized on Xvfb");
-        assert_eq!(agent_rect, (1608, 908, 640, 480));
+        assert_eq!(agent_rect, (7688, 0, 640, 480));
         // Park pointer near the old bottom-right edge of the user output.
         with_x11(|x| {
             x.conn
@@ -3171,10 +3171,10 @@ mod tests {
         // Shrink user output to 1280x720 while agent screen stays active.
         with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("shrink to 1280x720");
         with_x11(|x| {
-            assert_eq!(x.read_agent_screen_prop()?, Some((1288, 728, 640, 480)));
+            assert_eq!(x.read_agent_screen_prop()?, Some((7688, 0, 640, 480)));
             let (rw, rh) = x.root_size()?;
             assert!(
-                rw >= 1928 && rh >= 1208,
+                rw >= 8328 && rh >= 720,
                 "root {rw}x{rh} must still span agent screen so only pointer warp clamps to 1280x720"
             );
             let qp = x.conn.query_pointer(x.root)?.reply()?;
@@ -3202,7 +3202,7 @@ mod tests {
         let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
             .expect("enable agent screen")
             .expect("agent screen must be realized on Xvfb");
-        assert_eq!(agent_rect, (1032, 776, 640, 480));
+        assert_eq!(agent_rect, (7688, 0, 640, 480));
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3265,8 +3265,8 @@ mod tests {
 
         with_x11(|x| {
             use x11rb::protocol::xtest::ConnectionExt as _;
-            assert_eq!(x.read_agent_screen_prop()?, Some((1928, 728, 640, 480)));
-            assert_eq!(x.root_size()?, (2568, 1208));
+            assert_eq!(x.read_agent_screen_prop()?, Some((7688, 0, 640, 480)));
+            assert_eq!(x.root_size()?, (8328, 720));
             // Pointer must cross the old x=1664 edge freely and be stopped at the new x=1920 edge.
             x.conn
                 .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1650, 360)?;

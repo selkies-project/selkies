@@ -65,6 +65,10 @@ pub fn parse_resize_dims(res_str: &str) -> Option<(i32, i32)> {
 /// corner pixel onto the agent monitor.
 pub const AGENT_SCREEN_DEAD_ZONE: i32 = 8;
 
+/// Horizontal anchor past the 8K (`7680`) single-display ceiling plus the dead zone (`7688`),
+/// so single-display and `<= 7680`-wide multi-display resizes never move `screen_2`.
+pub const AGENT_SCREEN_ANCHOR_X: i32 = 7680 + AGENT_SCREEN_DEAD_ZONE;
+
 /// Maximum X11 root framebuffer dimension when placing the reserved agent screen.
 pub const AGENT_SCREEN_MAX_ROOT: i32 = 16_384;
 
@@ -123,12 +127,15 @@ pub fn select_agent_output(pluggable: &[(u32, String)]) -> Option<u32> {
         .map(|(id, _)| *id)
 }
 
-/// Compute the diagonal dead-zone rectangle `(ax, ay, aw, ah)` for the reserved agent screen and
-/// the required X11 root dimensions `(root_w, root_h)` given the user displays' bounding box
+/// Compute the non-moving rectangle `(ax, ay, aw, ah)` for the reserved agent screen and the
+/// required X11 root dimensions `(root_w, root_h)` given the user displays' bounding box
 /// `(user_w, user_h)` and requested agent size `(agent_w, agent_h)`.
 ///
-/// Places the agent screen at `(user_w + 8, user_h + 8)` and rounds root width up to an 8-pixel
-/// boundary, capping root dimensions within `16384x16384`.
+/// Anchors the agent screen horizontally past the 8K single-display ceiling at
+/// `((7680 + 8).max(user_w + 8), 0)` = `(7688, 0)` for `user_w <= 7680`, so single-display and
+/// `<= 7680`-wide multi-display resizes never move `screen_2` or its windows. Rounds root width up
+/// to an 8-pixel boundary, sets `root_h = user_h.max(ah)`, and caps root dimensions within
+/// `16384x16384`.
 pub fn compute_agent_screen_placement(
     user_w: i32,
     user_h: i32,
@@ -142,16 +149,16 @@ pub fn compute_agent_screen_placement(
     if aw < 2 || ah < 2 {
         return None;
     }
-    let ax = user_w + AGENT_SCREEN_DEAD_ZONE;
-    let ay = user_h + AGENT_SCREEN_DEAD_ZONE;
+    let ax = AGENT_SCREEN_ANCHOR_X.max(user_w.saturating_add(AGENT_SCREEN_DEAD_ZONE));
+    let ay = 0;
     let max_root_w = AGENT_SCREEN_MAX_ROOT & !7;
     let max_root_h = AGENT_SCREEN_MAX_ROOT;
-    let root_w = (ax + aw + 7) & !7;
-    let root_h = ay + ah;
-    if root_w > max_root_w || root_h > max_root_h {
+    let root_w = (i64::from(ax) + i64::from(aw) + 7) & !7;
+    let root_h = user_h.max(ah);
+    if root_w > i64::from(max_root_w) || root_h > max_root_h {
         return None;
     }
-    Some(((ax, ay, aw, ah), (root_w, root_h)))
+    Some(((ax, ay, aw, ah), (root_w as i32, root_h)))
 }
 
 /// Subtract `cover` intervals `[start, end)` from `[a, b)`, returning remaining non-empty spans.
@@ -239,11 +246,17 @@ pub fn crop_root_for_agent_screen(root: (i32, i32), agent: Option<Rect>) -> (i32
     let Some((ax, ay, _aw, _ah)) = agent else {
         return root;
     };
-    if ax > AGENT_SCREEN_DEAD_ZONE && ay > AGENT_SCREEN_DEAD_ZONE && root.0 >= ax && root.1 >= ay {
-        (ax - AGENT_SCREEN_DEAD_ZONE, ay - AGENT_SCREEN_DEAD_ZONE)
+    let w = if ax > AGENT_SCREEN_DEAD_ZONE && root.0 >= ax {
+        ax - AGENT_SCREEN_DEAD_ZONE
     } else {
-        root
-    }
+        root.0
+    };
+    let h = if ay > AGENT_SCREEN_DEAD_ZONE && root.1 >= ay {
+        ay - AGENT_SCREEN_DEAD_ZONE
+    } else {
+        root.1
+    };
+    (w, h)
 }
 
 /// Cursor pixel size scaled from its 96-DPI base; both transports derive the X cursor
@@ -1179,21 +1192,26 @@ mod tests {
     fn agent_screen_diagonal_placement_and_cap() {
         assert_eq!(
             compute_agent_screen_placement(1920, 1080, 1920, 1080),
-            Some(((1928, 1088, 1920, 1080), (3848, 2168)))
+            Some(((7688, 0, 1920, 1080), (9608, 1080)))
         );
         assert_eq!(
             compute_agent_screen_placement(1600, 900, 1920, 1080),
-            Some(((1608, 908, 1920, 1080), (3528, 1988)))
+            Some(((7688, 0, 1920, 1080), (9608, 1080)))
         );
-        // Dual 2560x1404 + 1800x1080 -> 6928x2492 root.
+        // Dual 2560x1404 + 1800x1080 -> anchored at (7688, 0) with 9488x1404 root.
         assert_eq!(
             compute_agent_screen_placement(5120, 1404, 1800, 1080),
-            Some(((5128, 1412, 1800, 1080), (6928, 2492)))
+            Some(((7688, 0, 1800, 1080), (9488, 1404)))
         );
         // Non-8-multiple total width rounds root width up to multiple of 8.
         assert_eq!(
-            compute_agent_screen_placement(1366, 768, 1920, 1080),
-            Some(((1374, 776, 1920, 1080), (3296, 1856)))
+            compute_agent_screen_placement(1366, 768, 1922, 1080),
+            Some(((7688, 0, 1922, 1080), (9616, 1080)))
+        );
+        // User width past 7680 shifts agent horizontally past user_w + 8.
+        assert_eq!(
+            compute_agent_screen_placement(8000, 1080, 1920, 1080),
+            Some(((8008, 0, 1920, 1080), (9928, 1080)))
         );
         // Clamped within 16384x16384 ceiling.
         assert_eq!(
@@ -1203,6 +1221,10 @@ mod tests {
         assert_eq!(compute_agent_screen_placement(15000, 400, 1920, 1080), None);
         assert_eq!(
             compute_agent_screen_placement(16380, 1080, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            compute_agent_screen_placement(1920, 16385, 1920, 1080),
             None
         );
     }
@@ -1242,39 +1264,56 @@ mod tests {
     fn agent_screen_windows_shift_by_delta_and_primary_crops() {
         let before = rects(&[
             ("primary", (0, 0, 1920, 1080)),
-            (AGENT_DISPLAY_ID, (1928, 1088, 1920, 1080)),
+            (AGENT_DISPLAY_ID, (7688, 0, 1920, 1080)),
         ]);
         let after_single = rects(&[
             ("primary", (0, 0, 1600, 900)),
-            (AGENT_DISPLAY_ID, (1608, 908, 1920, 1080)),
+            (AGENT_DISPLAY_ID, (7688, 0, 1920, 1080)),
         ]);
         let user_win = ("user", 100, 120, 800, 600);
-        let agent_win = ("agent", 1928 + 150, 1088 + 200, 640, 480);
+        let agent_win = ("agent", 7688 + 150, 200, 640, 480);
+        // <= 7680-wide single-display and dual-display resizes keep screen_2 fixed at (7688, 0).
         assert_eq!(
             window_moves(&[user_win, agent_win], &before, &after_single),
-            vec![("agent", 1608 + 150, 908 + 200)]
+            vec![]
         );
 
-        // Dual monitor added on right shifts agent window right by +1280.
         let after_dual = rects(&[
             ("primary", (0, 0, 1600, 900)),
             ("display2", (1600, 0, 1280, 720)),
-            (AGENT_DISPLAY_ID, (2888, 908, 1920, 1080)),
+            (AGENT_DISPLAY_ID, (7688, 0, 1920, 1080)),
         ]);
-        let shifted_agent = ("agent", 1608 + 150, 908 + 200, 640, 480);
         assert_eq!(
-            window_moves(&[user_win, shifted_agent], &after_single, &after_dual),
-            vec![("agent", 2888 + 150, 908 + 200)]
+            window_moves(&[user_win, agent_win], &after_single, &after_dual),
+            vec![]
+        );
+
+        // Fallback: user_w > 7680 shifts agent window by delta.
+        let wide_before = rects(&[
+            ("primary", (0, 0, 8000, 1080)),
+            (AGENT_DISPLAY_ID, (8008, 0, 1920, 1080)),
+        ]);
+        let wide_after = rects(&[
+            ("primary", (0, 0, 9000, 1080)),
+            (AGENT_DISPLAY_ID, (9008, 0, 1920, 1080)),
+        ]);
+        let wide_agent_win = ("agent", 8008 + 150, 200, 640, 480);
+        assert_eq!(
+            window_moves(&[user_win, wide_agent_win], &wide_before, &wide_after),
+            vec![("agent", 9008 + 150, 200)]
         );
 
         assert_eq!(
+            crop_root_for_agent_screen((9608, 1080), Some((7688, 0, 1920, 1080))),
+            (7680, 1080)
+        );
+        assert_eq!(
+            crop_root_for_agent_screen((9928, 1080), Some((8008, 0, 1920, 1080))),
+            (8000, 1080)
+        );
+        assert_eq!(
             crop_root_for_agent_screen((3848, 2168), Some((1928, 1088, 1920, 1080))),
             (1920, 1080)
-        );
-        // Non-8-multiple primary width (1366) with root rounded up to 3296 recovers exact 1366.
-        assert_eq!(
-            crop_root_for_agent_screen((3296, 1856), Some((1374, 776, 1920, 1080))),
-            (1366, 768)
         );
         assert_eq!(crop_root_for_agent_screen((1920, 1080), None), (1920, 1080));
     }

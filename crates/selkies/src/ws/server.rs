@@ -6824,9 +6824,9 @@ mod agent_screen_tests {
         }
         let rig = Rig::new();
         settings_mut().set_str("agent_screen", "1920x1080".into());
-        crate::display::set_agent_screen_rect(Some((1928, 1088, 1920, 1080)));
-        // Simulate an X11 root of 3848x2168 (primary 1920x1080 + +8+8 gap + agent 1920x1080).
-        *rig.display.root.lock() = Some((3848, 2168));
+        crate::display::set_agent_screen_rect(Some((7688, 0, 1920, 1080)));
+        // Simulate an X11 root of 9608x1080 (anchored agent at (7688, 0) + 1920x1080).
+        *rig.display.root.lock() = Some((9608, 1080));
 
         let ok = rig.service.ensure_viewer_capture().await;
         crate::display::set_agent_screen_rect(None);
@@ -6839,7 +6839,7 @@ mod agent_screen_tests {
             .get(PRIMARY_DISPLAY)
             .copied()
             .expect("primary layout");
-        assert_eq!(primary_layout, Layout::new(0, 0, 1920, 1080));
+        assert_eq!(primary_layout, Layout::new(0, 0, 7680, 1080));
         let cap = rig.captures.of(PRIMARY_DISPLAY).expect("primary capture");
         let started = cap.starts.lock().last().cloned().expect("capture settings");
         assert_eq!(
@@ -6850,7 +6850,7 @@ mod agent_screen_tests {
                 started.height,
                 started.auto_adjust_screen_capture_size,
             ),
-            (0, 0, 1920, 1080, false)
+            (0, 0, 7680, 1080, false)
         );
     }
 }
