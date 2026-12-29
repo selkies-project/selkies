@@ -1584,6 +1584,15 @@ fn a_size_typed_by_hand_is_set_and_one_no_desktop_has_is_not() {
         assert_eq!(size, wanted, "{width}x{height}");
     }
 }
+    // The size in force stands in the fields, whoever set it, until there is none.
+    for (size, there) in [(Some((1920, 1080)), ["1920", "1080"]), (None, ["", ""])] {
+        let _ = ui.state.set_resolution(size);
+        ui.rebuild();
+        assert_eq!(
+            ["size:width", "size:height"].map(|id| ui.state.text(id)),
+            there
+        );
+    }
 
 #[test]
 fn a_host_without_a_driver_says_so_where_its_switch_would_be() {

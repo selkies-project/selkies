@@ -743,6 +743,24 @@ impl UiState {
         asked
     }
 
+    /// Writes the size set by hand into its fields as it changes, whoever sets it.
+    pub fn show_size(&mut self) {
+        let held = self.context();
+        let size = (held.width, held.height);
+        if size == self.size_shown {
+            return;
+        }
+        self.size_shown = size;
+        for (id, side) in [("size:width", size.0), ("size:height", size.1)] {
+            let side = if side > 0 {
+                side.to_string()
+            } else {
+                String::new()
+            };
+            self.set_text(id, &side);
+        }
+    }
+
     /// The size typed by hand, where both of its sides are one a desktop can have.
     pub fn typed_size(&self) -> Option<(u32, u32)> {
         let side = |id: &str| {

@@ -2256,6 +2256,9 @@ pub struct UiState {
     #[serde(default)]
     pub edge_swipe: bool,
     /// The id of the choice whose list is open, or empty.
+    /// The desktop size set by hand that the size's fields were last given.
+    #[serde(skip)]
+    pub size_shown: (u32, u32),
     #[serde(default)]
     pub open_list: String,
     /// Whether the server finds this connection poor.
@@ -2425,6 +2428,7 @@ impl UiState {
             stream_info: StreamPipelineInfo::default(),
             media_player: None,
             cover: None,
+            size_shown: (0, 0),
             live_gamepads: Vec::new(),
             moved_by_pad: false,
             gamepad_rumble: true,

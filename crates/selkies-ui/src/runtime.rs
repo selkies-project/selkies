@@ -221,6 +221,7 @@ impl SelkiesUi {
     /// Places the state again: the scene, how far its regions scroll, what turned on or off, and
     /// which layer has the focus.
     pub fn rebuild(&mut self) {
+        self.state.show_size();
         self.look = Look::new(&self.state, &self.metrics);
         font::set_base_direction(self.state.locale.is_rtl());
         let scrolls = &self.scrolls;
