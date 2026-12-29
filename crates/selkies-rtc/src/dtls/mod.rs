@@ -219,12 +219,30 @@ pub fn fingerprints_match(der: &[u8], expected: &[Fingerprint]) -> bool {
     supported > 0 && valid == supported
 }
 
+/// The flights sent for a repeated hello, one short of the seven tries `rtc-dtls` allows a flight.
+const MAX_REPEATS: usize = 6;
+
+/// Whether `datagram` starts with the first fragment of a ClientHello in the clear.
+fn is_hello(datagram: &[u8]) -> bool {
+    /// The content type of a handshake record.
+    const HANDSHAKE: u8 = 22;
+    const CLIENT_HELLO: u8 = 1;
+    datagram.first() == Some(&HANDSHAKE)
+        && datagram.get(3..5) == Some(&[0, 0])
+        && datagram.get(13) == Some(&CLIENT_HELLO)
+        && datagram.get(19..22) == Some(&[0, 0, 0])
+}
+
 /// One DTLS association over the selected pair.
 pub struct Dtls {
     certificate: Arc<Certificate>,
     endpoint: Option<Endpoint>,
     state: DtlsState,
     is_client: bool,
+    /// Whether a flight of this side has gone out.
+    answered: bool,
+    /// How often the client's repeated hello brought the server's flight again.
+    repeats: usize,
     expected: Vec<Fingerprint>,
     events: VecDeque<DtlsEvent>,
 }
@@ -237,6 +255,8 @@ impl Dtls {
             endpoint: None,
             state: DtlsState::New,
             is_client: false,
+            answered: false,
+            repeats: 0,
             expected: Vec::new(),
             events: VecDeque::new(),
         }
@@ -347,6 +367,10 @@ impl Dtls {
         if matches!(self.state, DtlsState::Closed | DtlsState::Failed) {
             return;
         }
+        let repeated = !self.is_client
+            && self.state == DtlsState::Connecting
+            && self.answered
+            && is_hello(&data);
         match endpoint.read(now, PEER_KEY, None, data) {
             Ok(events) => {
                 for event in events {
@@ -360,6 +384,22 @@ impl Dtls {
                     debug!(target: "webrtc.dtls", "DTLS record refused: {e}");
                 }
             }
+        }
+        if repeated {
+            self.repeat_flight();
+        }
+    }
+
+    /// Send the server's flight again for a client that repeated its hello, and so has not had it
+    /// (RFC 6347 section 4.2.4). The client repeats after what the path takes, the server's own
+    /// timer after a second. It counts as that timer run early, at the instant it was due, and
+    /// leaves the timer a try of its own, so the handshake is given up no sooner.
+    fn repeat_flight(&mut self) {
+        if self.repeats < MAX_REPEATS
+            && let Some(due) = self.poll_timeout()
+        {
+            self.repeats += 1;
+            self.handle_timeout(due);
         }
     }
 
@@ -434,7 +474,9 @@ impl Dtls {
 
     /// The next datagram to send on the pair.
     pub fn poll_transmit(&mut self) -> Option<BytesMut> {
-        self.endpoint.as_mut()?.poll_transmit().map(|t| t.message)
+        let datagram = self.endpoint.as_mut()?.poll_transmit()?.message;
+        self.answered = true;
+        Some(datagram)
     }
 
     /// The next event.
@@ -683,5 +725,97 @@ mod tests {
         }
         assert_eq!(server.state(), DtlsState::Connected);
         assert_eq!(client.state(), DtlsState::Connected);
+    }
+
+    /// A server and a client that expect each other's certificate, started at `now`.
+    fn pair(now: Instant) -> (Dtls, Dtls) {
+        let mut server = Dtls::new(Arc::new(Certificate::generate().unwrap()));
+        let mut client = Dtls::new(Arc::new(Certificate::generate().unwrap()));
+        server
+            .start(now, false, &client.local_parameters())
+            .unwrap();
+        client.start(now, true, &server.local_parameters()).unwrap();
+        (server, client)
+    }
+
+    fn sent(dtls: &mut Dtls) -> Vec<BytesMut> {
+        std::iter::from_fn(|| dtls.poll_transmit()).collect()
+    }
+
+    /// A server whose first flight was lost sends it again when the client repeats its hello, not
+    /// when its own timer comes round, and gives up no sooner for it.
+    #[test]
+    fn a_repeated_hello_brings_the_servers_flight_again_at_once() {
+        let start = Instant::now();
+        let (mut server, mut client) = pair(start);
+        for hello in sent(&mut client) {
+            server.handle_datagram(start, hello);
+        }
+        assert!(!sent(&mut server).is_empty(), "the server answers");
+        let due = server.poll_timeout().expect("the server waits");
+
+        // The answer is lost; the client's timer brings its hello again. The server's clock stands
+        // short of its own timer.
+        let repeat = client.poll_timeout().expect("the client waits");
+        client.handle_timeout(repeat);
+        let now = start + Duration::from_millis(100);
+        for hello in sent(&mut client) {
+            server.handle_datagram(now, hello);
+        }
+        let again = sent(&mut server);
+        assert!(!again.is_empty(), "the flight goes out again");
+        assert!(server.poll_timeout().unwrap() > due);
+
+        for datagram in again {
+            client.handle_datagram(now, datagram);
+        }
+        for _ in 0..4 {
+            for datagram in sent(&mut client) {
+                server.handle_datagram(now, datagram);
+            }
+            for datagram in sent(&mut server) {
+                client.handle_datagram(now, datagram);
+            }
+        }
+        assert_eq!(server.state(), DtlsState::Connected);
+        assert_eq!(client.state(), DtlsState::Connected);
+    }
+
+    /// A client that keeps repeating its hello does not use up the tries of the server's own timer.
+    #[test]
+    fn many_repeated_hellos_do_not_end_the_handshake() {
+        let now = Instant::now();
+        let (mut server, mut client) = pair(now);
+        let hellos = sent(&mut client);
+        for _ in 0..20 {
+            for hello in hellos.clone() {
+                server.handle_datagram(now, hello);
+            }
+            sent(&mut server);
+        }
+        assert_eq!(server.state(), DtlsState::Connecting);
+        let given_up = server.poll_timeout().expect("the timer still runs");
+        assert!(given_up >= now + Duration::from_secs(5));
+        server.handle_timeout(given_up);
+        assert!(!sent(&mut server).is_empty(), "the timer's own try is left");
+    }
+
+    /// The hello that completes the server's first answer is answered once.
+    #[test]
+    fn a_first_hello_is_answered_once() {
+        let now = Instant::now();
+        let (mut server, mut client) = pair(now);
+        let hellos = sent(&mut client);
+        for hello in hellos.clone() {
+            server.handle_datagram(now, hello);
+        }
+        let once = sent(&mut server).len();
+        let (mut backlogged, mut other) = pair(now);
+        drop(sent(&mut other));
+        for hello in hellos {
+            backlogged.handle_datagram(now, hello.clone());
+            backlogged.handle_datagram(now, hello);
+        }
+        assert_eq!(sent(&mut backlogged).len(), once);
     }
 }
