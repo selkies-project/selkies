@@ -2429,3 +2429,32 @@ fn classic_gpu_springs_settle_to_zero_poll_idle_and_respect_roles_and_rtl() {
     ui.rebuild();
     assert!(ui.inspect().lints().is_empty());
 }
+
+#[test]
+fn a_dialog_that_changes_its_size_comes_to_rest() {
+    let rest = |ui: &mut SelkiesUi, step: u32| {
+        (0..3_000 / step).any(|_| {
+            let _ = ui.tick(step, true);
+            ui.next_wake_ms().is_none()
+        })
+    };
+    for look in LOOKS {
+        // The frames of screens from 60 to 500 Hz.
+        for step in [2, 4, 7, 16] {
+            let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+            ui.state.toasts.clear();
+            ui.state.apps.entries = vec![AppEntry {
+                name: "vlc".to_owned(),
+                ..Default::default()
+            }];
+            ui.state.modal = ModalKind::Apps;
+            assert!(rest(&mut ui, step), "{look} {step} ms: the apps");
+            ui.state.apps.selected_app = Some("vlc".to_owned());
+            assert!(rest(&mut ui, step), "{look} {step} ms: one of them");
+            ui.state.apps.selected_app = None;
+            assert!(rest(&mut ui, step), "{look} {step} ms: the apps again");
+            let _ = ui.handle_input(&UiInput::Resize(ViewportPreset::Tablet1024.metrics()));
+            assert!(rest(&mut ui, step), "{look} {step} ms: a smaller window");
+        }
+    }
+}

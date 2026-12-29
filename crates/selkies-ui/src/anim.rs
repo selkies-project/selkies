@@ -25,6 +25,10 @@ const DEFAULT_DAMPING: f32 = 32.249_03;
 /// Convergence threshold for spring position and velocity.
 const SETTLE_EPSILON: f32 = 0.001;
 
+/// The same as a share of the target, for springs that hold pixels. The last steps toward 640 are
+/// smaller than an `f32` of that size can take, so the threshold above would never be met.
+const SETTLE_SHARE: f32 = 0.000_1;
+
 /// Maximum per-tick simulated time slice in seconds to keep integration stable after frame stalls.
 const MAX_STEP_SECS: f32 = 0.05;
 
@@ -122,8 +126,8 @@ impl Spring {
 
     /// Returns `true` when both displacement and velocity are within the settle epsilon.
     pub fn is_settled(&self) -> bool {
-        (self.target - self.current).abs() <= SETTLE_EPSILON
-            && self.velocity.abs() <= SETTLE_EPSILON
+        let near = SETTLE_EPSILON.max(self.target.abs() * SETTLE_SHARE);
+        (self.target - self.current).abs() <= near && self.velocity.abs() <= near
     }
 }
 
