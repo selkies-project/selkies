@@ -13,7 +13,7 @@
 //! 1. **Video quad pass**: brings the decoder's picture into a texture ([`video`]) and draws a letterboxed fullscreen quad preserving aspect ratio over a dark `#0B0F19`
 //!    canvas clear.
 //! 2. **Still-screen overlay pass**: uploads active lossless PNG still-screen pixels from
-//!    [`StillOverlayCompositor`] into a second `GL_RGBA8` texture only when the stamp or coverage
+//!    [`StillOverlayCompositor`] into a second `GL_RGBA8` texture only when the picture
 //!    changes and alpha-blends it cleanly over the video quad.
 //! 3. **Instanced 6-kind UI pass**: processes [`UiFrame::releases`] and [`UiFrame::uploads`]
 //!    (`Rgba8` with hardware mipmaps and `Alpha8` as `GL_R8`), lowers [`UiFrame::commands`] via
@@ -393,8 +393,7 @@ pub struct GlPresenter {
     video: Video,
     still_tex: glow::Texture,
     still_tex_size: (u32, u32),
-    still_last_stamp: Option<u32>,
-    still_last_active_count: usize,
+    still_shown: Option<u64>,
     still_rgba_scratch: Vec<u8>,
     chrome_tex: glow::Texture,
     chrome_tex_size: (u32, u32),
@@ -652,8 +651,7 @@ impl GlPresenter {
             video,
             still_tex,
             still_tex_size: (0, 0),
-            still_last_stamp: None,
-            still_last_active_count: 0,
+            still_shown: None,
             still_rgba_scratch: Vec::new(),
             chrome_tex,
             chrome_tex_size: (0, 0),
@@ -796,6 +794,7 @@ impl GlPresenter {
         // all texture, buffer, VAO, and program handles were created in this context.
         unsafe {
             let has_video = frame.video.is_some_and(|video| self.take_video(video));
+            let has_still = self.prepare_still_texture(frame.still_overlay);
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             self.gl.viewport(0, 0, fb_w, fb_h);
             self.gl.disable(glow::SCISSOR_TEST);
@@ -846,7 +845,7 @@ impl GlPresenter {
                 self.draw_zoomed_video_card(
                     zoom,
                     has_video,
-                    frame.still_overlay,
+                    has_still,
                     (frame.logical_width, frame.logical_height),
                     (frame.fb_width, frame.fb_height),
                 );
@@ -854,7 +853,7 @@ impl GlPresenter {
                 // Standard 4-pass order: Video -> Still -> In-session UI -> Hover Chrome.
                 self.draw_video_and_still(
                     has_video,
-                    frame.still_overlay,
+                    has_still,
                     frame.chop_mask,
                     frame.chop_crop_y,
                     frame.fb_width,
@@ -921,7 +920,7 @@ impl GlPresenter {
         &mut self,
         zoom: VideoZoomState,
         has_video: bool,
-        still_overlay: Option<StillSource<'_>>,
+        has_still: bool,
         logical_size: (u32, u32),
         fb_size: (u32, u32),
     ) {
@@ -950,7 +949,6 @@ impl GlPresenter {
             if has_video {
                 let (width, height) = self.video.target.size;
                 let uv_rect = compute_cover_uv(dst_rect[2], dst_rect[3], width, height);
-                let has_still = self.prepare_still_texture(still_overlay);
                 let video_border_w = if has_still { 0.0 } else { border_width };
                 self.draw_quad(
                     Some(self.video.target.texture),
@@ -1024,30 +1022,24 @@ impl GlPresenter {
         self.video.target.size.0 > 0 && self.video.target.size.1 > 0
     }
 
-    /// Uploads the active lossless PNG still-screen overlay into `self.still_tex` when dirty,
-    /// returning `true` if a valid still texture is ready to blend.
+    /// Keeps the still texture current even before the first video frame.
+    /// The canvas releases the picture after presenting it once and sends
+    /// [`StillSource::Kept`] when the video arrives.
     ///
     /// # Safety
     /// The OpenGL context owned by `self` must be current on the calling thread.
     unsafe fn prepare_still_texture(&mut self, still_overlay: Option<StillSource<'_>>) -> bool {
         let still = match still_overlay {
             Some(StillSource::New(still)) => still,
-            Some(StillSource::Kept) => return self.still_last_stamp.is_some(),
+            Some(StillSource::Kept) => return self.still_shown.is_some(),
             None => return false,
         };
-        if !still.has_active_overlay() {
+        let Some(serial) = still.serial() else {
             return false;
-        }
-        let (sw, sh) = still.dimensions();
-        if sw == 0 || sh == 0 {
-            return false;
-        }
-        let stamp = still.last_stamp();
-        let active_count = still.active_pixel_count();
-        let still_dirty = self.still_last_stamp != Some(stamp)
-            || self.still_last_active_count != active_count
-            || self.still_tex_size != (sw, sh);
-        if still_dirty {
+        };
+        if self.still_shown != Some(serial) {
+            self.still_shown = None;
+            let (sw, sh) = still.dimensions();
             let byte_len = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
             self.still_rgba_scratch.clear();
             self.still_rgba_scratch.resize(byte_len, 0);
@@ -1066,11 +1058,10 @@ impl GlPresenter {
                         &self.still_rgba_scratch,
                     );
                 }
-                self.still_last_stamp = Some(stamp);
-                self.still_last_active_count = active_count;
+                self.still_shown = Some(serial);
             }
         }
-        self.still_tex_size.0 > 0 && self.still_tex_size.1 > 0
+        self.still_shown.is_some()
     }
 
     /// Draws the letterboxed video frame and optional still-screen overlay.
@@ -1084,7 +1075,7 @@ impl GlPresenter {
     unsafe fn draw_video_and_still(
         &mut self,
         has_video: bool,
-        still_overlay: Option<StillSource<'_>>,
+        has_still: bool,
         chop_mask: Option<&ChopMask>,
         chop_crop_y: Option<(u32, u32)>,
         fb_width: u32,
@@ -1103,7 +1094,6 @@ impl GlPresenter {
 
         // SAFETY: caller guarantees `self.gl` context is current.
         unsafe {
-            let has_still = self.prepare_still_texture(still_overlay);
             if let Some(mask) = chop_mask {
                 let mw = f32::from(mask.width().max(1));
                 let mh = f32::from(mask.height().max(1));

@@ -13,6 +13,7 @@
 //! and paints active still pixels directly onto the decoded video frame.
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use png::{ColorType, Decoder, Limits, Transformations};
 
@@ -124,6 +125,7 @@ pub struct StillOverlayCompositor {
     mask: Vec<u8>,
     active_pixels: usize,
     last_stamp: u32,
+    serial: u64,
     /// A reset starts a new sequence even at the same or a lower stamp after a server restart.
     reset_at: Option<u32>,
     /// Last change to each block, including clears that arrived before its first tile.
@@ -159,6 +161,20 @@ impl StillOverlayCompositor {
     #[must_use]
     pub const fn last_stamp(&self) -> u32 {
         self.last_stamp
+    }
+
+    /// Identifies the active picture across displays and reconnects.
+    ///
+    /// The server can repeat a stamp with the same number of active pixels in
+    /// different places. Give a texture a new serial when a tile paints any
+    /// block or a clear removes pixels. An empty overlay needs no texture.
+    #[must_use]
+    pub const fn serial(&self) -> Option<u64> {
+        if self.has_active_overlay() {
+            Some(self.serial)
+        } else {
+            None
+        }
     }
 
     /// Clears all active overlay pixels while preserving allocated canvas dimensions.
@@ -282,6 +298,8 @@ impl StillOverlayCompositor {
             return;
         }
 
+        let before = self.active_pixels;
+        let mut painted = false;
         let cols = stride.div_ceil(BLOCK);
         for by in y / BLOCK..y_end.div_ceil(BLOCK) {
             for bx in x / BLOCK..x_end.div_ceil(BLOCK) {
@@ -293,6 +311,7 @@ impl StillOverlayCompositor {
                 if pixels.is_none() && self.active_pixels == 0 {
                     continue;
                 }
+                painted |= pixels.is_some();
                 let left = x.max(bx * BLOCK);
                 let len = x_end.min((bx + 1) * BLOCK) - left;
                 for row in y.max(by * BLOCK)..y_end.min((by + 1) * BLOCK) {
@@ -311,6 +330,10 @@ impl StillOverlayCompositor {
                     }
                 }
             }
+        }
+        if painted || self.active_pixels != before {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -603,6 +626,41 @@ mod tests {
 
         comp.apply(&tile(4)).expect("a tile from the changed frame");
         assert_eq!(comp.active_pixel_count(), 48 * 16);
+    }
+
+    #[test]
+    fn only_a_tile_that_paints_or_a_clear_that_removes_pixels_changes_the_texture() {
+        let mut comp = StillOverlayCompositor::new();
+        let tile = |x| StillTileUpdate::Tile {
+            stamp: 2,
+            frame_width: 48,
+            frame_height: 16,
+            rect: [x, 0, 16, 16],
+            more: false,
+            png: encode_test_png_rgba(16, 16, &[255; 16 * 16 * 4]),
+        };
+        let clear = StillTileUpdate::Clear {
+            stamp: 3,
+            frame_width: 48,
+            frame_height: 16,
+            rects: vec![[0, 0, 16, 16]],
+        };
+        comp.apply(&tile(0)).unwrap();
+        comp.apply(&tile(16)).unwrap();
+        let first = comp.serial().unwrap();
+        comp.apply(&clear).unwrap();
+        let cleared = comp.serial().unwrap();
+        assert_ne!(cleared, first);
+        comp.apply(&clear).unwrap();
+        comp.apply(&tile(0)).unwrap();
+        assert_eq!(comp.serial(), Some(cleared));
+
+        comp.apply(&tile(32)).unwrap();
+        assert_eq!((comp.last_stamp(), comp.active_pixel_count()), (2, 512));
+        assert_ne!(comp.serial(), Some(first));
+        assert_ne!(comp.serial(), Some(cleared));
+        comp.clear();
+        assert_eq!(comp.serial(), None);
     }
 
     #[test]
