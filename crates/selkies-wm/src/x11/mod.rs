@@ -420,6 +420,14 @@ enum FocusHandoff {
     ReturnTo(WindowId),
 }
 
+/// A press replayed to a client, tracked until it climbs to the frame or another grab takes over.
+#[derive(Clone, Copy)]
+struct Replayed {
+    button: u8,
+    time: u32,
+    climbed: bool,
+}
+
 /// The window manager on an X server.
 pub struct Manager {
     conn: RustConnection,
@@ -451,8 +459,8 @@ pub struct Manager {
     deferred: VecDeque<XEvent>,
     /// The stamp of the last focus the manager set, `CurrentTime` before the first.
     focus_time: u32,
-    /// The button and the time of the press last replayed to a client, until its release.
-    replayed: Option<(u8, u32)>,
+    /// The press last replayed to a client, until its climbed release arrives.
+    replayed: Option<Replayed>,
     focus: Option<WindowId>,
     focus_handoff: Option<FocusHandoff>,
     shell: Option<ShellSupervisor>,
@@ -1309,6 +1317,7 @@ impl Manager {
         }
         self.grabbed = on;
         if on {
+            self.replayed = None;
             let _ = self.conn.grab_pointer(
                 true,
                 self.root,
@@ -2536,20 +2545,21 @@ impl Manager {
         let on_client = self.clients.contains_key(&event);
         // A press replayed to a client that takes none climbs to its frame, with its release. It
         // was handled already, and what came between would be undone by it: the window a click had
-        // activated would lose the focus to the one clicked.
-        if !on_client
-            && let Some((button, at)) = self.replayed
-            && button == detail
-        {
-            if !pressed {
-                self.replayed = None;
-                return;
+        // activated would lose the focus to the one clicked. A client that takes presses consumes
+        // the replay itself, so `climbed` stays false and active WM grabs never lose a release.
+        if !on_client && !self.moveresize_grab && !self.grabbed {
+            if let Some(replayed) = &mut self.replayed {
+                if pressed && replayed.button == detail && replayed.time == time {
+                    replayed.climbed = true;
+                    return;
+                }
+                if !pressed && replayed.button == detail && replayed.climbed {
+                    self.replayed = None;
+                    return;
+                }
             }
-            if at == time {
-                return;
-            }
-        }
-        if pressed {
+            self.replayed = None;
+        } else if pressed {
             self.replayed = None;
         }
         let kind = match detail {
@@ -2606,7 +2616,11 @@ impl Manager {
             };
             let _ = self.conn.allow_events(mode, time);
             if verdict == Verdict::Pass {
-                self.replayed = Some((detail, time));
+                self.replayed = Some(Replayed {
+                    button: detail,
+                    time,
+                    climbed: false,
+                });
             }
             if verdict == Verdict::Pass
                 && let PointerKind::Button { button, .. } = kind
@@ -2890,6 +2904,7 @@ impl Manager {
                 9 => Request::Resize(ResizeEdge::None),
                 _ => return,
             };
+            self.replayed = None;
             let _ = self.conn.grab_pointer(
                 true,
                 self.root,

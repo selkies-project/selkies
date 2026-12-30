@@ -15,6 +15,7 @@
 //! input focus once `_NET_ACTIVE_WINDOW` names it; the server ignores a `SetInputFocus` stamped
 //! before the last focus change, which leaves the keys with a window that is no longer active.
 
+use std::cell::Cell;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -45,6 +46,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_UTILITY,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _MOTIF_WM_HINTS,
+        _NET_WM_MOVERESIZE,
         _NET_WM_STATE,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
@@ -1009,5 +1011,289 @@ fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
         }),
         "leaving the frame did not apply the reloaded default cursor"
     );
+    manager.stop();
+}
+
+/// Wait until `window` receives a button press (`pressed = true`) or release for `button`,
+/// answering any `WM_TAKE_FOCUS` offers that arrive while waiting.
+fn wait_button_event(client: &Client, window: Window, button: u8, pressed: bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        while let Some(event) = client.conn.poll_for_event().expect("events") {
+            match event {
+                Event::ButtonPress(e) if pressed && e.event == window && e.detail == button => return,
+                Event::ButtonRelease(e) if !pressed && e.event == window && e.detail == button => return,
+                Event::ClientMessage(message) => {
+                    let data = message.data.as_data32();
+                    if message.type_ == client.atoms.WM_PROTOCOLS && data[0] == client.atoms.WM_TAKE_FOCUS {
+                        let _ = client
+                            .conn
+                            .set_input_focus(InputFocus::PARENT, message.window, data[1]);
+                        let _ = client.conn.flush();
+                    }
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let kind = if pressed { "ButtonPress" } else { "ButtonRelease" };
+    panic!("no {kind}({button}) delivered to {window:#x}");
+}
+
+/// Move the pointer to `(x, y)` and press button 1 via XTEST without releasing it.
+fn fake_press(client: &Client, x: i32, y: i32) {
+    for (kind, detail) in [(xproto::MOTION_NOTIFY_EVENT, 0), (xproto::BUTTON_PRESS_EVENT, 1)] {
+        client
+            .conn
+            .xtest_fake_input(
+                kind,
+                detail,
+                x11rb::CURRENT_TIME,
+                client.root,
+                x as i16,
+                y as i16,
+                0,
+            )
+            .expect("fake press");
+    }
+    client.conn.flush().expect("flush");
+}
+
+/// Send `_NET_WM_MOVERESIZE` (move with button 1) for `window` at root coordinates `(x, y)`.
+fn send_moveresize_move(client: &Client, window: Window, x: i32, y: i32) {
+    let msg = ClientMessageEvent::new(
+        32,
+        window,
+        client.atoms._NET_WM_MOVERESIZE,
+        [x as u32, y as u32, 8, 1, 1],
+    );
+    client
+        .conn
+        .send_event(
+            false,
+            client.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            msg,
+        )
+        .expect("_NET_WM_MOVERESIZE");
+    client.conn.flush().expect("flush");
+}
+
+/// Verify via `observer` that no active pointer grab remains stuck on the root window.
+fn assert_no_stuck_pointer_grab(client: &Client, observer: &RustConnection) {
+    assert!(
+        client.until(Duration::from_secs(3), |_| {
+            let reply = observer
+                .grab_pointer(
+                    false,
+                    client.root,
+                    EventMask::NO_EVENT,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .expect("grab_pointer")
+                .reply()
+                .expect("grab_pointer");
+            if reply.status == xproto::GrabStatus::SUCCESS {
+                let _ = observer.ungrab_pointer(x11rb::CURRENT_TIME);
+                let _ = observer.flush();
+                true
+            } else {
+                false
+            }
+        }),
+        "pointer remained grabbed after first ButtonRelease"
+    );
+}
+
+/// Drag `window` via XTEST from `start`, send a single `ButtonRelease(1)`, and assert the grab
+/// ends immediately and later pointer motion no longer moves `window`.
+fn assert_moveresize_drag_releases(
+    client: &Client,
+    observer: &RustConnection,
+    window: Window,
+    start: (i32, i32),
+) {
+    let before = client.frame(window);
+    let step = Cell::new(0i32);
+    assert!(
+        client.until(Duration::from_secs(3), |c| {
+            let next = step.get() + 1;
+            step.set(next);
+            let _ = c.conn.xtest_fake_input(
+                xproto::MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                c.root,
+                (start.0 + 40 + next) as i16,
+                (start.1 + 30 + next) as i16,
+                0,
+            );
+            let _ = c.conn.flush();
+            let now = c.frame(window);
+            now.0 > before.0 && now.1 > before.1
+        }),
+        "window did not move during _NET_WM_MOVERESIZE drag: before={before:?}, now={:?}",
+        client.frame(window)
+    );
+
+    let rx = (start.0 + 40 + step.get()) as i16;
+    let ry = (start.1 + 30 + step.get()) as i16;
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::BUTTON_RELEASE_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            client.root,
+            rx,
+            ry,
+            0,
+        )
+        .expect("fake release");
+    client.conn.flush().expect("flush");
+    assert_no_stuck_pointer_grab(client, observer);
+    // Capture the settled geometry after the grab ends so any queued pre-release drag motion
+    // has already been applied before testing post-release pointer movement.
+    let settled = client.frame(window);
+
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::MOTION_NOTIFY_EVENT,
+            0,
+            x11rb::CURRENT_TIME,
+            client.root,
+            rx + 80,
+            ry + 60,
+            0,
+        )
+        .expect("post-release motion");
+    client.conn.flush().expect("flush");
+    assert!(
+        !client.until(Duration::from_millis(300), |c| c.frame(window) != settled),
+        "window kept moving after first ButtonRelease: settled={settled:?}, after={:?}",
+        client.frame(window)
+    );
+}
+
+/// Dragging a CSD window that selects `ButtonPress` via `_NET_WM_MOVERESIZE` must end the
+/// manager's pointer grab on the first `ButtonRelease` rather than swallowing it as a climbed
+/// replayed release.
+#[test]
+fn csd_moveresize_releases_on_first_button_release() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let (observer, _) = x11rb::connect(Some(&display)).expect("connect observer");
+    let manager = start_manager(&display, &client);
+
+    let window = client.create_toplevel("csd-window", Some((100, 100)), 320, 200);
+    let motif = client.atoms._MOTIF_WM_HINTS;
+    client
+        .conn
+        .change_property32(PropMode::REPLACE, window, motif, motif, &[2, 0, 0, 0, 0])
+        .expect("disable decorations");
+    client
+        .conn
+        .change_window_attributes(
+            window,
+            &xproto::ChangeWindowAttributesAux::new().event_mask(
+                EventMask::STRUCTURE_NOTIFY
+                    | EventMask::FOCUS_CHANGE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE,
+            ),
+        )
+        .expect("select button events");
+    client.conn.map_window(window).expect("map");
+    client.conn.flush().expect("flush");
+    client.holds_focus(window, "CSD window");
+
+    let initial = client.frame(window);
+    let (px, py) = (initial.0 + 80, initial.1 + 20);
+    fake_press(&client, px, py);
+
+    wait_button_event(&client, window, 1, true);
+    client
+        .conn
+        .ungrab_pointer(x11rb::CURRENT_TIME)
+        .expect("ungrab_pointer");
+    send_moveresize_move(&client, window, px, py);
+    assert_moveresize_drag_releases(&client, &observer, window, (px, py));
+
+    manager.stop();
+}
+
+/// A prior normal click on a `ButtonPress`-selecting client must not leave stale replay state
+/// that swallows a later WM grab's `ButtonRelease` (e.g., when a press happens on an
+/// override-redirect popup before `_NET_WM_MOVERESIZE`).
+#[test]
+fn prior_client_click_does_not_swallow_subsequent_moveresize_release() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let (observer, _) = x11rb::connect(Some(&display)).expect("connect observer");
+    let manager = start_manager(&display, &client);
+
+    let window = client.create_toplevel("client", Some((100, 100)), 300, 200);
+    client
+        .conn
+        .change_window_attributes(
+            window,
+            &xproto::ChangeWindowAttributesAux::new().event_mask(
+                EventMask::STRUCTURE_NOTIFY
+                    | EventMask::FOCUS_CHANGE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE,
+            ),
+        )
+        .expect("select button events");
+    client.conn.map_window(window).expect("map");
+    client.conn.flush().expect("flush");
+    client.holds_focus(window, "client");
+
+    // Normal click+release inside the client arms replay state for button 1.
+    let (fx, fy, _, _) = client.frame(window);
+    client.click(fx + 100, fy + 100);
+    wait_button_event(&client, window, 1, true);
+    wait_button_event(&client, window, 1, false);
+
+    // Press on an override-redirect window (bypassing the WM's passive client grab), then start
+    // `_NET_WM_MOVERESIZE` on `window`.
+    let popup = client.conn.generate_id().expect("id");
+    client
+        .conn
+        .create_window(
+            0,
+            popup,
+            client.root,
+            520,
+            120,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0x00ff_ffff)
+                .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+        )
+        .expect("create popup");
+    client.conn.map_window(popup).expect("map popup");
+    client.conn.flush().expect("flush");
+
+    fake_press(&client, 550, 150);
+    wait_button_event(&client, popup, 1, true);
+    client
+        .conn
+        .ungrab_pointer(x11rb::CURRENT_TIME)
+        .expect("ungrab popup");
+    send_moveresize_move(&client, window, 550, 150);
+    assert_moveresize_drag_releases(&client, &observer, window, (550, 150));
+
     manager.stop();
 }
