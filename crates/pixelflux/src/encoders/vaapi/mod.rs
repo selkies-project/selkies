@@ -3365,6 +3365,9 @@ const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = 0x0100_0000_0000_000e;
 /// Intel Meteor Lake / Arrow Lake render-compressed Tile 4 layout with a clear-color plane
 /// (3 planes, software aux table).
 const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
+/// Intel Lunar Lake / Panther Lake compressed Tile 4 layout (1 plane, compression state outside the
+/// buffer).
+const I915_FORMAT_MOD_4_TILED_LNL_CCS: u64 = 0x0100_0000_0000_0010;
 
 /// `DRM_FORMAT_MOD_VENDOR_AMD`, the top byte of every AMD modifier.
 const DRM_FORMAT_MOD_VENDOR_AMD: u64 = 0x02;
@@ -3394,7 +3397,8 @@ fn amd_dcc(modifier: u64) -> bool {
 /// `Surf.MmcMode` disabled (`GMM_MMC_DISABLED`), and leaves `BaseHeight` unaligned, so VPP
 /// converts the buffer into striped corruption (or hangs on 10-bit surfaces). The same switch
 /// also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain `TILING_Y` without setting
-/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle.
+/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle. Lunar Lake / Panther Lake's
+/// single-plane `I915_FORMAT_MOD_4_TILED_LNL_CCS` imports as well, and VPP converts it into noise.
 ///
 /// Mesa's radeonsi imports AMD's DCC modifiers, then reads the compressed bytes as plain pixels
 /// where it converts the frame off the shader cores: on VCN's own converter (EFC, VCN 2 and
@@ -3411,7 +3415,7 @@ pub enum DmabufReader {
     /// Every layout the import takes is read as laid out (NVENC, and other VA-API drivers).
     #[default]
     Any,
-    /// Intel's iHD: no Yf tiling and no multi-plane software-aux-table CCS.
+    /// Intel's iHD: no Yf tiling, no multi-plane software-aux-table CCS, and no `LNL_CCS`.
     IntelIhd,
     /// Mesa's radeonsi: no DCC.
     Radeonsi,
@@ -3450,6 +3454,7 @@ impl DmabufReader {
                     | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
                     | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
                     | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+                    | I915_FORMAT_MOD_4_TILED_LNL_CCS
             ),
             Self::Radeonsi => !amd_dcc(modifier),
         }
@@ -3559,9 +3564,10 @@ mod tests {
     }
 
     /// iHD refuses Intel's Yf-tiled and multi-plane software-aux-table CCS modifiers (including
-    /// Arrow Lake / Meteor Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC`) ahead of
-    /// `vaCreateSurfaces`, while keeping linear, uncompressed X/Y/Tile-4, and Xe2 single-plane
-    /// FlatCCS layouts, and leaving other drivers untouched.
+    /// Arrow Lake / Meteor Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC`) and Lunar Lake / Panther
+    /// Lake's `I915_FORMAT_MOD_4_TILED_LNL_CCS` ahead of `vaCreateSurfaces`, while keeping linear,
+    /// uncompressed X/Y/Tile-4, and Battlemage's single-plane CCS layouts, and leaving other
+    /// drivers untouched.
     #[test]
     fn ihd_refuses_modifiers_that_it_misimports() {
         let ihd = DmabufReader::of_vaapi(IHD);
@@ -3573,6 +3579,7 @@ mod tests {
             I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
             I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
             I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_LNL_CCS,
         ] {
             assert!(!ihd.reads(broken), "{broken:#x} on iHD");
             assert!(radeonsi.reads(broken), "{broken:#x} on non-iHD");
@@ -3580,7 +3587,6 @@ mod tests {
         let x_tiled = 0x0100_0000_0000_0001;
         let y_tiled = 0x0100_0000_0000_0002;
         let tile4 = 0x0100_0000_0000_0009;
-        let lnl_ccs = 0x0100_0000_0000_0010;
         let bmg_ccs = 0x0100_0000_0000_0011;
         for allowed in [
             DRM_FORMAT_MOD_LINEAR,
@@ -3588,7 +3594,6 @@ mod tests {
             x_tiled,
             y_tiled,
             tile4,
-            lnl_ccs,
             bmg_ccs,
         ] {
             assert!(ihd.reads(allowed), "{allowed:#x} on iHD");
