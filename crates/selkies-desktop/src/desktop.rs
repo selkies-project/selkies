@@ -24,6 +24,31 @@ use crate::ui::settings::Page;
 use crate::ui::{self, background, desktop_menu, launcher, menu, panel, popups, settings, tray_menu};
 use crate::xkb::Key;
 
+/// Returns whether the panel battery indicator looks different between `prev` and `next`.
+fn battery_bar_changed(
+    prev: Option<crate::battery::BatteryInfo>,
+    next: Option<crate::battery::BatteryInfo>,
+    display: crate::config::BatteryDisplay,
+) -> bool {
+    match (prev, next) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            if a.status != b.status || a.is_low() != b.is_low() {
+                return true;
+            }
+            match display {
+                crate::config::BatteryDisplay::Icon => {
+                    ui::battery_fill_width(a.percent) != ui::battery_fill_width(b.percent)
+                }
+                crate::config::BatteryDisplay::Percent | crate::config::BatteryDisplay::Both => {
+                    a.percent != b.percent
+                }
+            }
+        }
+    }
+}
+
 /// Height of the strip that brings an auto-hidden bar back.
 const REVEAL_STRIP: i32 = 3;
 /// Milliseconds the pointer is away from the bar before it hides.
@@ -352,8 +377,6 @@ pub enum Popup {
     Launcher,
     /// The volume slider.
     Volume,
-    /// The battery details popup.
-    Battery,
     /// The month calendar.
     Calendar,
     /// The notification center.
@@ -1230,9 +1253,6 @@ impl Desktop {
         if !self.config.panel_autohide {
             self.panel_hidden = false;
             self.hide_at = None;
-        }
-        if !self.config.show_battery && self.popup == Popup::Battery {
-            self.close_popup();
         }
         crate::i18n::select(self.config.language.as_deref());
         ui::set_theme(self.config.theme);
@@ -2980,15 +3000,19 @@ impl Desktop {
 
     /// Sets the system battery reading reported by sysfs.
     ///
+    /// Marks the bars dirty only when the visible panel indicator changes,
+    /// while updating the cached reading so tooltips read the latest details
+    /// when they open.
+    ///
     /// # Arguments
     /// * `battery` - The new battery reading, or `None` when no system battery exists.
     pub fn set_battery(&mut self, battery: Option<crate::battery::BatteryInfo>) {
         if self.battery != battery {
+            let redraw = battery_bar_changed(self.battery, battery, self.config.battery_display);
             self.battery = battery;
-            if battery.is_none() && self.popup == Popup::Battery {
-                self.close_popup();
+            if redraw {
+                self.mark_bars_dirty();
             }
-            self.mark_bars_dirty();
         }
     }
 
@@ -3341,7 +3365,6 @@ impl Desktop {
                         Popup::Menu => menu::click(self, x, y, button),
                         Popup::Launcher => launcher::click(self, x, y, button),
                         Popup::Volume => popups::volume_click(self, x, y, button),
-                        Popup::Battery => popups::battery_click(self, x, y, button),
                         Popup::Calendar => popups::calendar_click(self, x, y, button),
                         Popup::TaskMenu(_) => popups::task_menu_click(self, x, y, button),
                         Popup::PanelMenu(..) => settings::panel_menu_click(self, x, y, button),
@@ -3366,12 +3389,6 @@ impl Desktop {
                     }
                     if let Hover::Volume = panel::hit(self, x, y)
                         && was == Popup::Volume
-                        && button == Button::Left
-                    {
-                        return;
-                    }
-                    if let Hover::Battery = panel::hit(self, x, y)
-                        && was == Popup::Battery
                         && button == Button::Left
                     {
                         return;

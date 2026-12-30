@@ -1,0 +1,4 @@
+# Containers expose the host's /sys/class/power_supply, so hide the panel
+# battery indicator by default in the desktop image (users can still enable it
+# in the panel settings).
+show_battery = false

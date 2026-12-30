@@ -522,6 +522,16 @@ pub fn draw_battery_badge(
     }
 }
 
+/// Width in logical pixels of the inner fill bar for a given percentage.
+pub fn battery_fill_width(percent: u8) -> i32 {
+    let max_w = 14;
+    if percent == 0 {
+        0
+    } else {
+        ((max_w as f32 * f32::from(percent.min(100)) / 100.0).round() as i32).clamp(2, max_w)
+    }
+}
+
 /// Draws a compact battery glyph inside `rect`: outline, positive terminal nub,
 /// charge-level fill, and a charging bolt or AC plug badge when connected to AC.
 ///
@@ -558,12 +568,7 @@ pub fn draw_battery(canvas: &mut Canvas<'_>, rect: Rect, battery: crate::battery
     canvas.stroke_rounded(body, 2.0, 1.4, outline_color);
     canvas.fill_rounded(nub, 1.0, outline_color);
 
-    let max_w = body.w - 4;
-    let fill_w = if battery.percent == 0 {
-        0
-    } else {
-        ((max_w as f32 * f32::from(battery.percent.min(100)) / 100.0).round() as i32).clamp(2, max_w)
-    };
+    let fill_w = battery_fill_width(battery.percent);
     if fill_w > 0 {
         let fill = Rect::new(body.x + 2, body.y + 2, fill_w, body.h - 4);
         canvas.fill_rounded(fill, 1.0, fill_color);

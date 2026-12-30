@@ -6,15 +6,13 @@ use crate::describe::{self, Element};
 use crate::desktop::{Desktop, Hover, Popup};
 use crate::event::{Button, WindowAction};
 use crate::geom::Rect;
-use crate::i18n::{tr, trf};
-use crate::render::{Align, Canvas, rgb, rgba};
+use crate::i18n::tr;
+use crate::render::{Align, Canvas, rgba};
 use crate::ui::{self, launcher, menu, notifications, panel, settings};
 use crate::xkb::Key;
 
 /// Volume popup size.
 const VOLUME_SIZE: (i32, i32) = (260, 56);
-/// Battery popup width.
-const BATTERY_WIDTH: i32 = 268;
 /// Width of a calendar day cell.
 const DAY: i32 = 34;
 /// Height of a calendar row.
@@ -59,7 +57,6 @@ pub fn draw(d: &mut Desktop, canvas: &mut Canvas<'_>) -> Vec<Rect> {
         Popup::Menu => rects.push(menu::draw(d, canvas)),
         Popup::Launcher => rects.push(launcher::draw(d, canvas)),
         Popup::Volume => rects.extend(draw_volume(d, canvas)),
-        Popup::Battery => rects.extend(draw_battery(d, canvas)),
         Popup::Calendar => rects.extend(draw_calendar(d, canvas)),
         Popup::Notifications => rects.extend(notifications::draw_center(d, canvas)),
         Popup::TaskMenu(index) => rects.extend(draw_task_menu(d, canvas, index)),
@@ -159,122 +156,6 @@ pub fn describe_volume(d: &mut Desktop) -> Option<Element> {
         format!("{}%", volume.percent)
     });
     Some(describe::holding("panel", "", frame, vec![mute, slider]))
-}
-
-/// Detail lines shown in the battery popup.
-fn battery_details(battery: crate::battery::BatteryInfo) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(time) = battery.time_label() {
-        lines.push(time);
-    }
-    if let Some(mw) = battery.power_mw {
-        let watts = format!("{:.1}", f64::from(mw) / 1000.0);
-        lines.push(trf("Power: {w} W", &[("w", &watts)]));
-    }
-    if let Some(cycles) = battery.cycle_count {
-        lines.push(trf("Cycles: {n}", &[("n", &cycles.to_string())]));
-    }
-    if battery.count > 1 {
-        lines.push(trf("{n} batteries", &[("n", &battery.count.to_string())]));
-    }
-    lines
-}
-
-/// The battery popup rectangle, when it can be placed.
-fn battery_rect(d: &mut Desktop) -> Option<Rect> {
-    let anchor = panel::layout(d).battery?;
-    let battery = d.battery?;
-    let details = battery_details(battery);
-    let h = if details.is_empty() {
-        68
-    } else {
-        74 + details.len() as i32 * 20
-    };
-    Some(anchor_above(d, anchor, BATTERY_WIDTH, h))
-}
-
-/// Draws the battery popup.
-fn draw_battery(d: &mut Desktop, canvas: &mut Canvas<'_>) -> Option<Rect> {
-    let frame = battery_rect(d)?;
-    let battery = d.battery?;
-    ui::draw_popup_frame(canvas, frame);
-
-    let icon_rect = Rect::new(frame.x + 14, frame.y + 12, 34, 34);
-    ui::draw_battery(canvas, icon_rect, battery);
-
-    let warn = rgb(0xda, 0x44, 0x53);
-    let pct_color = if battery.is_low() { warn } else { ui::text() };
-    let text_x = frame.x + 56;
-    let text_w = frame.w - 70;
-    let pct = format!("{}%", battery.percent);
-    ui::label(
-        canvas,
-        &mut d.fonts,
-        &pct,
-        Rect::new(text_x, frame.y + 10, text_w, 20),
-        15.0,
-        true,
-        Align::Left,
-        pct_color,
-    );
-    ui::label(
-        canvas,
-        &mut d.fonts,
-        battery.status_label(),
-        Rect::new(text_x, frame.y + 29, text_w, 16),
-        ui::FONT_SMALL,
-        false,
-        Align::Left,
-        ui::text_dim(),
-    );
-
-    let track = Rect::new(frame.x + 14, frame.y + 52, frame.w - 28, 6);
-    canvas.fill_rounded(track, 3.0, ui::field_bg());
-    let fill_w = (f64::from(track.w) * (f64::from(battery.percent.min(100)) / 100.0)).round() as i32;
-    if fill_w > 0 {
-        let fill_color = if battery.is_low() { warn } else { ui::accent() };
-        canvas.fill_rounded(Rect::new(track.x, track.y, fill_w, track.h), 3.0, fill_color);
-    }
-
-    let details = battery_details(battery);
-    for (row, line) in details.iter().enumerate() {
-        let rect = Rect::new(frame.x + 14, frame.y + 66 + row as i32 * 20, frame.w - 28, 18);
-        ui::label(
-            canvas,
-            &mut d.fonts,
-            line,
-            rect,
-            ui::FONT_SMALL,
-            false,
-            Align::Left,
-            ui::text_dim(),
-        );
-    }
-    Some(frame)
-}
-
-/// The battery popup's summary and detail lines, as [`crate::describe`] reports them.
-pub fn describe_battery(d: &mut Desktop) -> Option<Element> {
-    let frame = battery_rect(d)?;
-    let battery = d.battery?;
-    let mut children = vec![describe::node(
-        "label",
-        battery.summary(),
-        Rect::new(frame.x + 14, frame.y + 10, frame.w - 28, 36),
-    )];
-    for (row, line) in battery_details(battery).into_iter().enumerate() {
-        children.push(describe::node(
-            "label",
-            line,
-            Rect::new(frame.x + 14, frame.y + 66 + row as i32 * 20, frame.w - 28, 18),
-        ));
-    }
-    Some(describe::holding("panel", "", frame, children))
-}
-
-/// Handles a click; returns whether it landed in the battery popup.
-pub fn battery_click(d: &mut Desktop, x: f64, y: f64, _button: Button) -> bool {
-    battery_rect(d).is_some_and(|frame| frame.contains(x, y))
 }
 
 /// The calendar's controls, as [`crate::describe`] reports them: the month shown, which a

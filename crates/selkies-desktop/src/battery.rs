@@ -1,7 +1,7 @@
 //! Battery and AC adapter reader backed by Linux `sysfs` (`/sys/class/power_supply/`).
 //!
-//! Reads battery charge, charging/AC status, optional time remaining, power draw,
-//! and cycle count without requiring UPower or D-Bus, so isolated `selkies session`
+//! Reads battery charge, charging/AC status, and optional time remaining
+//! without requiring UPower or D-Bus, so isolated `selkies session`
 //! environments and containers with host sysfs expose accurate battery status while
 //! headless hosts without system batteries stay idle with no wake-up timer.
 
@@ -45,10 +45,6 @@ pub struct BatteryInfo {
     /// Estimated minutes until full (when charging) or empty (when discharging),
     /// omitted when rate information is unavailable.
     pub time_remaining_mins: Option<u32>,
-    /// Aggregate charge or discharge power in milliwatts, when reported and non-zero.
-    pub power_mw: Option<u32>,
-    /// Reported battery cycle count, when available.
-    pub cycle_count: Option<u32>,
     /// Number of usable system batteries included in this reading.
     pub count: usize,
 }
@@ -181,6 +177,7 @@ struct RawBattery {
     capacity: Option<u8>,
     raw_status: RawStatus,
     charge_inhibited: bool,
+    charge_control_end_threshold: Option<u8>,
     energy_now: Option<u64>,
     energy_full: Option<u64>,
     charge_now: Option<u64>,
@@ -188,7 +185,6 @@ struct RawBattery {
     voltage_now: Option<u64>,
     power_now: Option<u64>,
     current_now: Option<u64>,
-    cycle_count: Option<u32>,
 }
 
 impl RawBattery {
@@ -293,16 +289,19 @@ fn parse_raw_status(text: &str) -> RawStatus {
     }
 }
 
-/// Parses a `charge_behaviour` sysfs value, checking whether `[inhibit-charge]`
-/// (or bare `inhibit-charge`) is currently selected.
+/// Parses a `charge_behaviour` sysfs value, checking whether `[inhibit-charge]` /
+/// `[inhibit-charge-awake]` (or bare `inhibit-charge` / `inhibit-charge-awake`) is selected.
 fn is_charge_inhibited(text: &str) -> bool {
     let trimmed = text.trim();
-    if let Some(start) = trimmed.find('[')
+    let active = if let Some(start) = trimmed.find('[')
         && let Some(end) = trimmed[start + 1..].find(']')
     {
-        return trimmed[start + 1..start + 1 + end].eq_ignore_ascii_case("inhibit-charge");
-    }
-    trimmed.eq_ignore_ascii_case("inhibit-charge")
+        &trimmed[start + 1..start + 1 + end]
+    } else {
+        trimmed
+    };
+    active.eq_ignore_ascii_case("inhibit-charge")
+        || active.eq_ignore_ascii_case("inhibit-charge-awake")
 }
 
 /// Reads and aggregates system batteries and external power supplies under `root`.
@@ -327,10 +326,17 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
             if read_trimmed(&dir.join("scope")).as_deref() == Some("Device") {
                 continue;
             }
+            // Note: output-only USB port controllers (e.g. `ucs1002`) without `scope = Device`
+            // also expose `type = USB` with `online = 1`, which cannot be distinguished here
+            // from USB-C PD chargers (`tcpm`).
             let online = read_trimmed(&dir.join("online"));
             if kind == "Mains" || online.is_some() {
                 saw_ac = true;
-                if online.as_deref() == Some("1") {
+                if online
+                    .as_deref()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|v| v > 0)
+                {
                     any_ac_online = true;
                 }
             }
@@ -354,6 +360,9 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
                 .unwrap_or(RawStatus::Unknown),
             charge_inhibited: read_trimmed(&dir.join("charge_behaviour"))
                 .is_some_and(|s| is_charge_inhibited(&s)),
+            charge_control_end_threshold: read_trimmed(&dir.join("charge_control_end_threshold"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
             energy_now: read_u64_abs(&dir.join("energy_now")),
             energy_full: read_u64_abs(&dir.join("energy_full")),
             charge_now: read_u64_abs(&dir.join("charge_now")),
@@ -361,7 +370,6 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
             voltage_now: read_u64_abs(&dir.join("voltage_now")),
             power_now: read_u64_abs(&dir.join("power_now")),
             current_now: read_u64_abs(&dir.join("current_now")),
-            cycle_count: read_trimmed(&dir.join("cycle_count")).and_then(|s| s.parse::<u32>().ok()),
         };
 
         if raw.percent().is_some() {
@@ -377,16 +385,12 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
     let percent = aggregate_percent(&batteries);
     let (status, charge_inhibited) = aggregate_status(&batteries, ac_online, percent);
     let time_remaining_mins = estimate_time_remaining(&batteries, status);
-    let power_mw = aggregate_power_mw(&batteries, status);
-    let cycle_count = batteries.iter().filter_map(|b| b.cycle_count).max();
 
     Some(BatteryInfo {
         percent,
         status,
         charge_inhibited,
         time_remaining_mins,
-        power_mw,
-        cycle_count,
         count: batteries.len(),
     })
 }
@@ -450,15 +454,22 @@ fn aggregate_status(batteries: &[RawBattery], ac_online: Option<bool>, percent: 
         if all_full {
             return (BatteryStatus::Full, false);
         }
+        let threshold_reached = batteries.iter().any(|b| {
+            b.raw_status == RawStatus::Discharging
+                && b.charge_control_end_threshold
+                    .is_some_and(|t| b.percent().is_some_and(|p| p >= t))
+        });
         let active_drain = any_discharging
             && !inhibit_flag
+            && !threshold_reached
             && batteries
                 .iter()
                 .any(|b| b.raw_status == RawStatus::Discharging && b.has_rate());
         if active_drain {
             return (BatteryStatus::Discharging, false);
         }
-        let inhibited = inhibit_flag || any_discharging || (any_not_charging && percent < 99);
+        let inhibited =
+            inhibit_flag || threshold_reached || any_discharging || (any_not_charging && percent < 99);
         return (BatteryStatus::PluggedIn, inhibited);
     }
 
@@ -475,11 +486,11 @@ fn aggregate_status(batteries: &[RawBattery], ac_online: Option<bool>, percent: 
 
 /// Estimates minutes until empty or full across `batteries`.
 ///
-/// Prefers energy/power (`µWh / µW`, which handles differing pack voltages) before falling back to
-/// charge/current (`µAh / µA`). Omits estimates when batteries have conflicting charge/discharge
-/// directions, when any battery in the active direction lacks a usable rate, when total rate is
-/// below the noise floor (`10_000` µW = 10 mW or `1_000` µA = 1 mA), or when the estimate reaches
-/// 100 hours (`6_000` minutes) or more.
+/// Uses energy/power (`µWh / µW`, or `charge * voltage` when energy/power are absent).
+/// Omits estimates when batteries have conflicting charge/discharge directions, when
+/// any battery in the active direction lacks energy/power/voltage, when total power is
+/// below the noise floor (`10_000` µW = 10 mW), or when the estimate reaches 100 hours
+/// (`6_000` minutes) or more.
 fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> Option<u32> {
     if !matches!(status, BatteryStatus::Charging | BatteryStatus::Discharging) {
         return None;
@@ -494,94 +505,29 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
         _ => return None,
     };
 
-    // Prefer energy / power (works across batteries with differing voltages).
     let mut total_energy_uwh: u128 = 0;
     let mut total_power_uw: u128 = 0;
-    let mut energy_complete = true;
-    let mut energy_rates_complete = true;
     for bat in batteries {
-        if let Some((e_now, e_full)) = bat.energy_uwh() {
-            total_energy_uwh += match status {
-                BatteryStatus::Discharging => e_now,
-                BatteryStatus::Charging => e_full.saturating_sub(e_now),
-                _ => 0,
-            };
-        } else {
-            energy_complete = false;
-        }
+        let (e_now, e_full) = bat.energy_uwh()?;
+        total_energy_uwh += match status {
+            BatteryStatus::Discharging => e_now,
+            BatteryStatus::Charging => e_full.saturating_sub(e_now),
+            _ => 0,
+        };
         if let Some(p) = bat.power_uw() {
             total_power_uw += p;
         } else if bat.raw_status == active_raw {
-            energy_rates_complete = false;
+            return None;
         }
     }
-    if energy_complete && energy_rates_complete && total_energy_uwh > 0 && total_power_uw >= 10_000 {
+    if total_energy_uwh > 0 && total_power_uw >= 10_000 {
         let hours = total_energy_uwh as f64 / total_power_uw as f64;
         if hours > 0.0 && hours < 100.0 {
             return Some((hours * 60.0).round().clamp(1.0, 6_000.0) as u32);
         }
     }
 
-    // Fall back to charge / current when voltage or energy is absent.
-    let mut total_charge_uah: u128 = 0;
-    let mut total_current_ua: u128 = 0;
-    let mut charge_complete = true;
-    let mut charge_rates_complete = true;
-    for bat in batteries {
-        if let Some((c_now, c_full)) = bat.charge_uah() {
-            total_charge_uah += match status {
-                BatteryStatus::Discharging => c_now,
-                BatteryStatus::Charging => c_full.saturating_sub(c_now),
-                _ => 0,
-            };
-        } else {
-            charge_complete = false;
-        }
-        if let Some(c) = bat.current_now.filter(|&c| c > 0) {
-            total_current_ua += u128::from(c);
-        } else if bat.raw_status == active_raw {
-            charge_rates_complete = false;
-        }
-    }
-    if charge_complete && charge_rates_complete && total_charge_uah > 0 && total_current_ua >= 1_000 {
-        let hours = total_charge_uah as f64 / total_current_ua as f64;
-        if hours > 0.0 && hours < 100.0 {
-            return Some((hours * 60.0).round().clamp(1.0, 6_000.0) as u32);
-        }
-    }
-
     None
-}
-
-/// Aggregates total charge or discharge power in milliwatts across `batteries`.
-///
-/// Omits the reading when idle/full, when batteries have conflicting charge/discharge
-/// directions, when any battery in the active direction lacks a rate, or when total
-/// power is below 100 mW (`100_000` µW).
-fn aggregate_power_mw(batteries: &[RawBattery], status: BatteryStatus) -> Option<u32> {
-    if !matches!(status, BatteryStatus::Charging | BatteryStatus::Discharging) {
-        return None;
-    }
-    if status == BatteryStatus::Charging && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging) {
-        return None;
-    }
-    let active_raw = match status {
-        BatteryStatus::Charging => RawStatus::Charging,
-        BatteryStatus::Discharging => RawStatus::Discharging,
-        _ => return None,
-    };
-    if batteries
-        .iter()
-        .any(|b| b.raw_status == active_raw && b.power_uw().is_none())
-    {
-        return None;
-    }
-    let total_uw: u128 = batteries.iter().filter_map(RawBattery::power_uw).sum();
-    if total_uw >= 100_000 {
-        u32::try_from((total_uw / 1_000).min(u128::from(u32::MAX))).ok()
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -610,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_discharging_with_time_remaining_and_power() {
+    fn normal_discharging_with_time_remaining() {
         let tmp = TempDir::new().unwrap();
         write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "0")]);
         write_supply(
@@ -624,7 +570,6 @@ mod tests {
                 ("energy_now", "21000000"),
                 ("energy_full", "50000000"),
                 ("power_now", "10500000"),
-                ("cycle_count", "87"),
             ],
         );
 
@@ -633,8 +578,6 @@ mod tests {
         assert_eq!(info.status, BatteryStatus::Discharging);
         assert!(!info.charge_inhibited);
         assert_eq!(info.time_remaining_mins, Some(120));
-        assert_eq!(info.power_mw, Some(10_500));
-        assert_eq!(info.cycle_count, Some(87));
         assert_eq!(info.count, 1);
     }
 
@@ -660,7 +603,6 @@ mod tests {
         assert_eq!(info.status, BatteryStatus::Charging);
         assert!(!info.charge_inhibited);
         assert_eq!(info.time_remaining_mins, Some(30));
-        assert_eq!(info.power_mw, Some(24_000));
     }
 
     #[test]
@@ -763,7 +705,6 @@ mod tests {
         assert_eq!(info.percent, 50);
         assert_eq!(info.status, BatteryStatus::Discharging);
         assert_eq!(info.time_remaining_mins, Some(300));
-        assert_eq!(info.power_mw, Some(10_000));
         assert_eq!(info.count, 2);
     }
 
@@ -854,11 +795,10 @@ mod tests {
         assert!(!info.charge_inhibited);
         assert!(info.is_low());
         assert_eq!(info.time_remaining_mins, Some(60));
-        assert_eq!(info.power_mw, Some(5_000));
     }
 
     #[test]
-    fn two_discharging_batteries_with_missing_rate_omit_time_and_power() {
+    fn two_discharging_batteries_with_missing_rate_omit_time() {
         let tmp = TempDir::new().unwrap();
         write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "0")]);
         write_supply(
@@ -885,11 +825,10 @@ mod tests {
         let info = read_from(tmp.path()).expect("battery reading");
         assert_eq!(info.status, BatteryStatus::Discharging);
         assert_eq!(info.time_remaining_mins, None);
-        assert_eq!(info.power_mw, None);
     }
 
     #[test]
-    fn mixed_charging_and_discharging_batteries_omit_time_and_power() {
+    fn mixed_charging_and_discharging_batteries_omit_time() {
         let tmp = TempDir::new().unwrap();
         write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "1")]);
         write_supply(
@@ -917,7 +856,86 @@ mod tests {
         let info = read_from(tmp.path()).expect("battery reading");
         assert_eq!(info.status, BatteryStatus::Charging);
         assert_eq!(info.time_remaining_mins, None);
-        assert_eq!(info.power_mw, None);
+    }
+
+    #[test]
+    fn charge_and_current_without_voltage_omits_time_remaining() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "0")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("charge_now", "2000000"),
+                ("charge_full", "4000000"),
+                ("current_now", "1000000"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.percent, 50);
+        assert_eq!(info.time_remaining_mins, None);
+    }
+
+    #[test]
+    fn usb_c_pd_online_pps_and_avs_values_count_as_ac_online() {
+        for online in ["2", "3"] {
+            let tmp = TempDir::new().unwrap();
+            write_supply(tmp.path(), "tcpm-source-psy-0", &[("type", "USB"), ("online", online)]);
+            write_supply(
+                tmp.path(),
+                "BAT0",
+                &[
+                    ("type", "Battery"),
+                    ("present", "1"),
+                    ("status", "Not charging"),
+                    ("capacity", "80"),
+                ],
+            );
+            let info = read_from(tmp.path()).expect("battery reading");
+            assert_eq!(info.status, BatteryStatus::PluggedIn);
+            assert!(info.charge_inhibited);
+        }
+    }
+
+    #[test]
+    fn inhibit_charge_awake_and_end_threshold_report_plugged_in() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("capacity", "80"),
+                ("power_now", "5000000"),
+                ("charge_behaviour", "auto [inhibit-charge-awake]"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.status, BatteryStatus::PluggedIn);
+        assert!(info.charge_inhibited);
+
+        let tmp2 = TempDir::new().unwrap();
+        write_supply(tmp2.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        write_supply(
+            tmp2.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("capacity", "80"),
+                ("power_now", "5000000"),
+                ("charge_control_end_threshold", "80"),
+            ],
+        );
+        let info2 = read_from(tmp2.path()).expect("battery reading");
+        assert_eq!(info2.status, BatteryStatus::PluggedIn);
+        assert!(info2.charge_inhibited);
     }
 
     #[test]

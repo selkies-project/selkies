@@ -502,11 +502,11 @@ pub fn click(d: &mut Desktop, x: f64, y: f64, button: Button, _time: u32) {
             Button::Middle => d.toggle_mute(),
             Button::Right => d.open_popup(Popup::PanelMenu(x as i32, PanelTarget::Volume)),
         },
-        Hover::Battery => match button {
-            Button::Left => d.open_popup(Popup::Battery),
-            Button::Right => d.open_popup(Popup::PanelMenu(x as i32, PanelTarget::Battery)),
-            Button::Middle => {}
-        },
+        Hover::Battery => {
+            if button == Button::Right {
+                d.open_popup(Popup::PanelMenu(x as i32, PanelTarget::Battery));
+            }
+        }
         Hover::Bell => match button {
             Button::Left => d.open_popup(Popup::Notifications),
             Button::Right => d.open_popup(Popup::PanelMenu(x as i32, PanelTarget::Notifications)),
@@ -822,16 +822,8 @@ pub fn draw(d: &mut Desktop, canvas: &mut Canvas<'_>) {
     }
 
     if let Some(rect) = layout.battery {
-        if d.hover == Hover::Battery || d.popup == Popup::Battery {
-            canvas.fill_rounded(
-                rect,
-                5.0,
-                if d.popup == Popup::Battery {
-                    ui::active_bg()
-                } else {
-                    ui::hover_bg()
-                },
-            );
+        if d.hover == Hover::Battery {
+            canvas.fill_rounded(rect, 5.0, ui::hover_bg());
         }
         if let Some(battery) = d.battery {
             let color = if battery.is_low() {
@@ -1147,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn battery_widget_hides_without_battery_and_opens_popup_and_menu() {
+    fn battery_widget_hides_without_battery_and_opens_menu() {
         let mut d = desktop();
         d.config.show_volume = true;
         d.volume = Some(crate::desktop::Volume {
@@ -1161,8 +1153,6 @@ mod tests {
             status: crate::battery::BatteryStatus::PluggedIn,
             charge_inhibited: true,
             time_remaining_mins: None,
-            power_mw: None,
-            cycle_count: Some(42),
             count: 1,
         };
         d.set_battery(Some(reading));
@@ -1183,14 +1173,24 @@ mod tests {
         );
         assert_eq!(hit(&mut d, center.0, center.1), Hover::Battery);
         click(&mut d, center.0, center.1, Button::Left, 0);
-        assert_eq!(d.popup, Popup::Battery);
-        assert!(
-            crate::describe::describe(&mut d, |_| Some((0, 0)))
-                .surfaces
-                .iter()
-                .any(|s| s.name == tr("Battery"))
-        );
+        assert_eq!(d.popup, Popup::None);
         assert!(d.render_panel().is_some());
+
+        // Changing only time_remaining_mins does not mark the bar dirty, while tooltip reads it.
+        let updated = crate::battery::BatteryInfo {
+            percent: 60,
+            status: crate::battery::BatteryStatus::Discharging,
+            charge_inhibited: false,
+            time_remaining_mins: Some(120),
+            count: 1,
+        };
+        d.set_battery(Some(updated));
+        assert!(d.render_panel().is_some());
+        d.set_battery(Some(crate::battery::BatteryInfo {
+            time_remaining_mins: Some(90),
+            ..updated
+        }));
+        assert!(d.render_panel().is_none());
 
         click(&mut d, center.0, center.1, Button::Right, 0);
         assert_eq!(d.popup, Popup::PanelMenu(center.0 as i32, PanelTarget::Battery));
