@@ -31,10 +31,11 @@
 //! percent more bytes; QOI has no browser decoder.
 //!
 //! Every update carries the frame it describes (`stamp`, counted across every capture of the
-//! process, so a capture that replaced another never repeats one), and neither its own ordering
-//! nor that of a transport is relied on: a tile is dropped here where damage reached one of its
-//! blocks after the frame it was read from, and the consumer drops one that a clear stamped later
-//! than it reaches. A resize starts over with [`StillUpdate::Reset`], as a capture's first frame
+//! process, wrapping at 32 bits). Consumers order nearby stamps by their signed difference.
+//! A reset starts a new sequence when the previous reset is half a turn old, or the capture
+//! itself paused for that long while others ran. A tile is dropped here where damage reached
+//! one of its blocks after the frame it was read from, and the consumer drops one that a
+//! clear stamped later than it reaches. A resize starts over with [`StillUpdate::Reset`], as a capture's first frame
 //! does. A requested key frame, or a request for the tiles alone, comes of a page joining or
 //! resynchronizing: every tile is sent again after a [`StillUpdate::Restart`], which leaves those
 //! on the pages that follow the screen standing. Every capture hands its
@@ -233,6 +234,8 @@ pub struct StillRefresh {
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
     stamp: u32,
+    /// The last reset every page saw. A restart can leave older blocks on screen.
+    reset_at: u32,
     last_change: Instant,
     last_refresh: Option<Instant>,
     /// The frame of the first canceled refresh whose tiles we are trying again.
@@ -261,6 +264,7 @@ impl StillRefresh {
             covered: Vec::new(),
             changed_at: Vec::new(),
             stamp: 0,
+            reset_at: 0,
             last_change: Instant::now(),
             last_refresh: None,
             retry_since: None,
@@ -282,10 +286,15 @@ impl StillRefresh {
         restart: bool,
         now: Instant,
     ) -> Vec<StillUpdate> {
+        let previous = self.stamp;
         self.stamp = next_stamp();
         let mut out = Vec::new();
         let (w, h) = (wire(width), wire(height));
-        if width != self.width || height != self.height {
+        if width != self.width
+            || height != self.height
+            || self.stamp.wrapping_sub(self.reset_at).cast_signed() < 0
+            || self.stamp.wrapping_sub(previous).cast_signed() < 0
+        {
             self.restart(width, height);
             out.push(StillUpdate::Reset {
                 stamp: self.stamp,
@@ -356,6 +365,7 @@ impl StillRefresh {
     /// Start over at `width` x `height`: every block dirty, none covered, the refresh in flight
     /// abandoned.
     fn restart(&mut self, width: i32, height: i32) {
+        self.reset_at = self.stamp;
         self.width = width.max(0);
         self.height = height.max(0);
         self.cols = in_blocks(self.width) as usize;
@@ -1142,6 +1152,39 @@ mod tests {
             area(&tiles_of(&first, &a, w)) + area(&tiles_of(&second, &a, w)),
             (w * h) as u32
         );
+    }
+
+    #[test]
+    fn an_old_reset_is_renewed_even_when_a_key_frame_was_requested() {
+        let t = Instant::now();
+        let mut still = StillRefresh::default();
+        still.frame(W, H, None, None, false, t);
+        let a = picture(1);
+        let t = t + STILL_AFTER;
+        still.frame(W, H, Some(&[]), pixels(&a), false, t);
+        still.settle();
+        still.reset_at = still.stamp.wrapping_sub(1 << 31);
+        let updates = still.frame(W, H, Some(&[]), None, true, t);
+        assert!(matches!(updates[..], [StillUpdate::Reset { .. }]));
+        let t = t + REFRESH_EVERY;
+        assert!(
+            still
+                .frame(W, H, Some(&[]), pixels(&a), false, t)
+                .is_empty()
+        );
+        still.settle();
+        let updates = still.frame(W, H, Some(&[]), None, false, t);
+        assert_eq!(area(&tiles(&updates, &a)), (W * H) as u32);
+    }
+
+    #[test]
+    fn a_capture_that_missed_half_a_turn_starts_over() {
+        let t = Instant::now();
+        let mut still = StillRefresh::default();
+        still.frame(W, H, None, None, false, t);
+        still.stamp = still.reset_at.wrapping_add(i32::MAX.cast_unsigned());
+        let updates = still.frame(W, H, Some(&[]), None, false, t);
+        assert!(matches!(updates[..], [StillUpdate::Reset { .. }]));
     }
 
     #[test]

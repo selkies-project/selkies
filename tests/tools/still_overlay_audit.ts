@@ -11,7 +11,7 @@
  * of another refresh came or the server ended it, refreshes land in their order however they decode, a
  * tile sent in parts lands as one sent whole, a clear stamped later than a tile still decoding
  * clears its blocks again once it lands, a tile every block of which a later
- * clear reached is not decoded,
+ * clear reached is not decoded, even across a wrap of the frame counter,
  * a reset drops a tile decoding across it, a server's that counts its stamps
  * from the beginning again included, and a tile of another frame size
  * starts the canvas over. The canvas is sized, put in the page and given a
@@ -423,5 +423,47 @@ await land();
 check('the image path ignores bitmap reuse',
     urlSerial === imageStart + 2 && urls.size === 0 && at(0, 0) === 'image' && at(16, 0) === 'image');
 imagesOnly.reset();
+
+const max = 0xffffffff;
+overlay.receive(message(2, max - 3, FRAME, []));
+overlay.receive(tile(max - 2, 0, 0, 16, 16, 'old'));
+await land();
+const shown = at(0, 0);
+overlay.receive(tile(max - 1, 16, 0, 32, 16, 'pending', true));
+overlay.receive(clear(0, [0, 0, 32, 16]));
+overlay.receive(end(max - 1));
+await land();
+check('frame zero clears both a tile on screen and the changed part of one still decoding',
+    shown === 'old' && at(0, 0) === null && at(16, 0) === null && at(32, 0) === 'pending');
+overlay.receive(tile(0, 0, 0, 16, 16, 'new', true));
+overlay.receive(end(0));
+await land();
+check('a tile at the clear itself and its explicit end still count after wrap', at(0, 0) === 'new');
+
+overlay.receive(message(2, 0, FRAME, []));
+const afterReset = decoded;
+for (const part of parts(tile(max, 0, 0, 16, 16, 'late'), 9)) overlay.receive(part);
+overlay.receive(tile(1, 16, 0, 16, 16, 'current'));
+await land();
+overlay.receive(clear(max, [16, 0, 16, 16]));
+check('a reset at zero keeps out an earlier tile and clear', decoded === afterReset + 1
+    && at(0, 0) === null && at(16, 0) === 'current');
+
+overlay.receive(message(2, 1, FRAME, []));
+overlay.receive(clear(0x40000000, [0, 0, 16, 16]));
+overlay.receive(clear(0x80000000, [0, 0, 16, 16]));
+overlay.receive(tile(0x80000002, 0, 0, 32, 16, 'later'));
+await land();
+check('the reset and an untouched block can both be over half a turn old',
+    at(0, 0) === 'later' && at(16, 0) === 'later');
+overlay.reset();
+overlay.receive(tile(max, 0, 0, 16, 16, 'first'));
+await land();
+const first = at(0, 0);
+overlay.receive(clear(0, [0, 0, 16, 16]));
+overlay.receive(tile(max, 0, 0, 16, 16, 'stale'));
+await land();
+check('without a reset the first stamp can be high and the next clear can wrap',
+    first === 'first' && at(0, 0) === null);
 
 process.exit(failed ? 1 : 0);
