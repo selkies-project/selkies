@@ -1250,12 +1250,14 @@ impl Manager {
         self.client_grabs = {
             let mut grabs = vec![(1u8, 0u16), (2, 0), (3, 0)];
             for bind in self.engine.mousebinds() {
-                if bind.context == crate::config::Context::Client
-                    && bind.modifiers != Modifiers::default()
-                    && bind.button <= 5
+                if matches!(
+                    bind.context,
+                    crate::config::Context::Client | crate::config::Context::Frame
+                ) && bind.modifiers != Modifiers::default()
+                    && (1..=5).contains(&bind.button)
                 {
                     let mask = self.keymap.mask(bind.modifiers);
-                    if !grabs.contains(&(bind.button as u8, mask)) {
+                    if mask != 0 && !grabs.contains(&(bind.button as u8, mask)) {
                         grabs.push((bind.button as u8, mask));
                     }
                 }
@@ -1275,11 +1277,7 @@ impl Manager {
             .conn
             .ungrab_button(xproto::ButtonIndex::ANY, window, ModMask::ANY);
         for (button, mask) in &self.client_grabs {
-            for lock in if *mask == 0 {
-                vec![0]
-            } else {
-                self.keymap.lock_variants()
-            } {
+            for lock in self.keymap.lock_variants() {
                 let index = match button {
                     1 => xproto::ButtonIndex::M1,
                     2 => xproto::ButtonIndex::M2,
