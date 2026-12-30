@@ -947,19 +947,18 @@ const AUDIO_RELAY_CEILING_MS = 80;
 const playbackContextOptions = (lowLatency: boolean): AudioContextOptions => ({ sampleRate: 48000, latencyHint: lowLatency ? 0 : 'interactive' });
 /**
  * Whether to ask the browser for its smallest output buffer
- * (`audio_low_latency_hint`): off until the setting is on, and in the
- * WebTransport mode, whose menu does not have it.
- * @returns True where the setting is on and applies.
+ * (`audio_low_latency_hint`): off until the setting is on.
+ * @returns True where the setting is on.
  */
-const wantsLowLatencyAudio = (): boolean => !webTransportWanted && window['audio_low_latency_hint'] === true;
+const wantsLowLatencyAudio = (): boolean => window['audio_low_latency_hint'] === true;
 
 /**
  * The sound the player never lets its reserve shrink under, in milliseconds
  * (lib/audio-buffer.ts): this page's `audio_target_buffer_ms`, its own pick or
- * the server's value; neither applies in the WebTransport mode.
+ * the server's value.
  * @returns 0 where it is the packet's own duration.
  */
-const audioReserveMs = (): number => webTransportWanted ? 0 : audioReserveFor(Number(window['audio_target_buffer_ms'] ?? getFloatParam('audio_target_buffer_ms', 0)));
+const audioReserveMs = (): number => audioReserveFor(Number(window['audio_target_buffer_ms'] ?? getFloatParam('audio_target_buffer_ms', 0)));
 /**
  * What the server's marks on 0x09 pieces say of the audio's path, each for
  * AUDIO_PATH_HOLD_MS after the newest piece so marked: 'starved' (flag 0x04, a
@@ -9424,8 +9423,6 @@ class WorkerWebSocket {
     const wanted = mode === 'webtransport';
     if (wanted === webTransportWanted) { tellTransport(); return; }
     webTransportWanted = wanted;
-    refitAudio();
-    if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ reserveMs: audioReserveMs() });
     webTransportFailed = 0;
     webTransportOutcome = null;
     dropBeside();

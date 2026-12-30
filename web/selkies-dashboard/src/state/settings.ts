@@ -768,8 +768,9 @@ export function useStreamSettings() {
     const videoCRFChoices: number[] = stopsWithin(CRF_STOPS, serverSettings?.video_crf?.min ?? 5, serverSettings?.video_crf?.max ?? 50);
     const videoPaintoverCRFChoices: number[] = stopsWithin(CRF_STOPS, serverSettings?.video_paintover_crf?.min ?? 5, serverSettings?.video_paintover_crf?.max ?? 50);
     const audioBitrateChoices: number[] = (serverSettings?.audio_bitrate?.allowed?.map((v: string) => Number.parseInt(v, 10))) || audioBitrateOptions;
-    // WebRTC and WebTransport take no PCM and none of the buffer's settings, and a second display plays no sound.
-    const picksAudioFormat = streamMode === STREAM_MODE_WEBSOCKETS && !isSecondaryDisplay;
+    // Over WebRTC the browser buffers the sound itself, WebTransport takes no PCM, and a second display plays no sound.
+    const picksAudioBuffer = streamMode !== STREAM_MODE_WEBRTC && !isSecondaryDisplay;
+    const picksAudioCodec = streamMode === STREAM_MODE_WEBSOCKETS && !isSecondaryDisplay;
     // Derived like the webcam encoder: the server's value stands in for a missing or refused choice.
     const audioCodecChoices: string[] = serverSettings?.audio_codec?.allowed ?? [];
     const audioCodec: string = (audioCodecChoices.includes(audioCodecChoice ?? "") ? audioCodecChoice : stringOr(serverSettings?.audio_codec?.value)) ?? "opus";
@@ -777,7 +778,7 @@ export function useStreamSettings() {
      * What PCM takes, which nothing but the channel count sets, or null while Opus is what plays: a session
      * set to PCM sends Opus while one of its pages plays nothing else. Before any sound the codec set counts.
      */
-    const pcmBitrateKbps: number | null = picksAudioFormat && audioCodec === 'pcm' && audioRaw !== false
+    const pcmBitrateKbps: number | null = picksAudioCodec && audioCodec === 'pcm' && audioRaw !== false
         ? PCM_CHANNEL_KBPS * (Number(serverSettings?.audio_channels?.value) || 2) : null;
     const audioPacketAllowed: string[] = serverSettings?.audio_frame_duration_ms?.allowed ?? [];
     /** The packet duration the display runs with: this page's pick or another's, held in storage, else the server's. */
@@ -936,9 +937,9 @@ export function useStreamSettings() {
         cpu: softwareChoiceAvailable(encoder, conditionalCtx.encoderBackends) && renderable.useCpu,
         cpuThreading: cpuEncodeThreadingApplies(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit) && renderable.cpuEncodeThreading,
         audioBitrate: renderable.audioBitrate || pcmBitrateKbps !== null,
-        audioCodec: renderable.audioCodec && audioCodecChoices.length > 1 && picksAudioFormat,
-        audioBufferSize: audioBufferChoices.length > 1 && picksAudioFormat,
-        audioLowLatencyHint: renderable.audioLowLatencyHint && picksAudioFormat,
+        audioCodec: renderable.audioCodec && audioCodecChoices.length > 1 && picksAudioCodec,
+        audioBufferSize: audioBufferChoices.length > 1 && picksAudioBuffer,
+        audioLowLatencyHint: renderable.audioLowLatencyHint && picksAudioBuffer,
         audioInputDevice: renderable.audioInputDevice,
         hidpi: !isSecondaryDisplay && renderable.hidpi,
         forceAligned: !isSecondaryDisplay && renderable.forceAlignedResolution,

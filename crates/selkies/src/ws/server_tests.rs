@@ -1903,10 +1903,10 @@ async fn a_picked_audio_format_reaches_the_capture_once() {
     );
 }
 
-/// Over WebTransport the capture sends Opus in the server's packets whatever is picked, and the
-/// picks are in force again once the mode is WebSockets.
+/// Over WebTransport the capture sends Opus whatever is picked, in packets of the duration picked,
+/// and the codec picked is in force again once the mode is WebSockets.
 #[tokio::test]
-async fn picked_audio_formats_hold_over_the_websocket_alone() {
+async fn a_picked_audio_codec_holds_over_the_websocket_alone() {
     let rig = Rig::new();
     let mut owner = rig.owner("a").await;
     owner
@@ -1914,16 +1914,20 @@ async fn picked_audio_formats_hold_over_the_websocket_alone() {
         .await;
     settle().await;
     let last = || rig.audio.formats.lock().last().cloned();
-    let format = |codec: &str, ms: &str| Some((Some(codec.to_string()), Some(ms.to_string())));
-    rig.service.follow_audio_picks(false);
-    assert_eq!(last(), format("opus", "10"));
+    let codec = |codec: &str| Some((Some(codec.to_string()), None));
+    rig.service.follow_codec_picks(false);
+    assert_eq!(last(), codec("opus"), "the packets stay as picked");
     owner
         .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"5"}"#)
         .await;
     settle().await;
-    assert_eq!(last(), format("opus", "10"), "a pick meanwhile waits");
-    rig.service.follow_audio_picks(true);
-    assert_eq!(last(), format("pcm", "5"));
+    assert_eq!(
+        last(),
+        Some((None, Some("5".into()))),
+        "of a pick meanwhile the codec waits"
+    );
+    rig.service.follow_codec_picks(true);
+    assert_eq!(last(), codec("pcm"));
 }
 
 /// A page's first word on the audio it takes stands: a payload that says nothing of it, as the

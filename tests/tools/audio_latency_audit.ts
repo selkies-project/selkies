@@ -214,10 +214,10 @@ for (const [smallest, hint] of [[true, 0], [false, 'interactive']] as const) {
 }
 
 {
-  const fits = (hint: unknown, channels: unknown, overWebTransport = false): unknown => {
+  const fits = (hint: unknown, channels: unknown): unknown => {
     Object.assign(globalThis, { window: { audio_low_latency_hint: hint, audio_channels: channels } });
     return vm.runInThisContext(`(() => {
-      const playbackLowLatency = false, playbackChannels = 2, webTransportWanted = ${overWebTransport};
+      const playbackLowLatency = false, playbackChannels = 2;
       ${declaration(core, 'getAudioChannelCount')}
       const wantsLowLatencyAudio = ${literal(core, 'wantsLowLatencyAudio')};
       return (${literal(core, 'playbackFitsSettings')})();
@@ -226,7 +226,6 @@ for (const [smallest, hint] of [[true, 0], [false, 'interactive']] as const) {
   check('a pipeline built before the settings came stays for low latency off and stereo', fits(undefined, undefined) === true && fits(false, 2) === true);
   check('and is rebuilt for a mono or surround session, whose raw samples it would misread', fits(false, 1) === false && fits(false, 6) === false);
   check('and for low latency on', fits(true, 2) === false);
-  check('but not in the WebTransport mode, which takes no hint', fits(true, 2, true) === true);
 }
 
 console.log(`[audio-latency] ${passed} passed, ${failed} failed`);
