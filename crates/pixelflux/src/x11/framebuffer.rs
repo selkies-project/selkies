@@ -19,6 +19,11 @@
 //! drawn since the last frame, with the overlays that moved or changed their image, are the
 //! frame's whole change, which the pipeline takes in place of a content hash.
 //!
+//! A canvas may be drawn again for one mark. A lossless refresh reads a packed surface
+//! that direct conversion to video planes leaves intact. For the next large repaint
+//! [`FramebufferGrab::still_damage`] can narrow the damage to the colors that changed.
+//! The video and the surfaces' own missing tiles always take the full report.
+//!
 //! The framebuffer's head counts drawing operations, odd while one runs, so a read is whole
 //! where the count stood even before it and unchanged after it; one an operation ran across
 //! reads again what that operation drew, and a frame that cannot get a whole read in
@@ -805,6 +810,10 @@ impl Drop for CopyCrew {
 /// next, which is the first that holds it.
 pub(crate) struct FramebufferGrab {
     pub fb: SharedFramebuffer,
+    /// The last packed surface whose pixels match the reported damage.
+    rgb: Option<usize>,
+    /// The drawing count of a successful conversion to planes.
+    converted: Option<u64>,
     pending: Vec<Vec<u64>>,
     drawn: Vec<u64>,
     /// The tiles the last XShm grab took, named again with the frame after it.
@@ -823,6 +832,8 @@ impl FramebufferGrab {
         let crew = Self::copy_crew(&fb);
         Self {
             fb,
+            rgb: None,
+            converted: None,
             pending: vec![vec![u64::MAX; words]; surfaces],
             drawn: vec![u64::MAX; words],
             carry: vec![0; words],
@@ -910,6 +921,7 @@ impl FramebufferGrab {
     /// region moved, the surfaces were recreated): the next frame differs from the one before
     /// wherever it lies, which no drawing reported.
     pub(crate) fn invalidate(&mut self) {
+        self.forget_rgb();
         for p in self.pending.iter_mut() {
             p.fill(u64::MAX);
         }
@@ -927,6 +939,7 @@ impl FramebufferGrab {
     /// Mark the area at (`x`, `y`), `width` x `height`, in screen coordinates, missing from
     /// surface `idx`: an overlay drawn onto it.
     pub(crate) fn overlaid(&mut self, idx: usize, x: i32, y: i32, width: i32, height: i32) {
+        self.forget_rgb();
         let tile = self.fb.tile as i32;
         let (tiles_x, tiles_y) = (self.fb.tiles_x as i32, self.fb.tiles_y as i32);
         let tx0 = x.max(0) / tile;
@@ -957,6 +970,7 @@ impl FramebufferGrab {
         dst_stride: usize,
         region: (u32, u32, u32, u32),
     ) -> bool {
+        self.forget_rgb();
         let (x, y, width, height) = region;
         if x + width > self.fb.width || y + height > self.fb.height {
             return false;
@@ -1005,6 +1019,7 @@ impl FramebufferGrab {
         region: (u32, u32, u32, u32),
         bands: usize,
     ) -> bool {
+        self.converted = None;
         if !self.converts(region) || planes.size() != (region.2 as usize, region.3 as usize) {
             return false;
         }
@@ -1022,6 +1037,7 @@ impl FramebufferGrab {
             fence(Ordering::Acquire);
             if self.fb.framebuffer.word64(HEAD_SEQ).load(Ordering::Acquire) == before {
                 self.pending[idx].fill(0);
+                self.converted = Some(before);
                 return true;
             }
             self.take();
@@ -1029,10 +1045,60 @@ impl FramebufferGrab {
         false
     }
 
+    /// Keep the index after a packed still read only. A draw between taking
+    /// damage and copying can already be in the pixels without having been
+    /// reported to the encoder. Its pending bits rule the reference out.
+    pub(super) fn remember_rgb(&mut self, idx: usize) {
+        self.rgb = (!self.fb.drawn() && !self.fb.retired()).then_some(idx);
+    }
+
+    pub(super) fn forget_rgb(&mut self) {
+        self.rgb = None;
+        self.converted = None;
+    }
+
+    /// After an idle still read, compare only the first substantial repaint.
+    /// Consume the reference even on equality so continuous redraws cannot
+    /// turn this into a full scan every frame. A race keeps the full report.
+    pub(super) fn still_damage(
+        &mut self,
+        surfaces: &[super::ShmSurface],
+        region: (u32, u32, u32, u32),
+        changed: &[StillRect],
+    ) -> Option<Repaint> {
+        if self.rgb.is_none() || !large_report(changed) {
+            return None;
+        }
+        let idx = self.rgb.take()?;
+        let seq = self.converted?;
+        let old = surfaces.get(idx)?;
+        let (x, y, w, h) = region;
+        if (u32::from(old.width), u32::from(old.height)) != (w, h)
+            || self.fb.retired()
+            || self.fb.drawing_count() != seq
+        {
+            return None;
+        }
+        let start = y as usize * self.fb.stride + x as usize * 4;
+        let area = compare_repaint(
+            old.as_slice(),
+            old.stride,
+            &self.fb.pixels()[start..],
+            self.fb.stride,
+            changed,
+        )?;
+        fence(Ordering::Acquire);
+        if self.fb.drawing_count() != seq || self.fb.retired() {
+            return None;
+        }
+        Some(area)
+    }
+
     /// Surface `idx` was grabbed whole through XShm: it misses nothing drawn before the server
     /// answered. The tiles taken here may have been drawn after that answer, so they stay
     /// missing from the surface and are named with the next frame as well (`carry`).
     pub(crate) fn grabbed(&mut self, idx: usize) {
+        self.forget_rgb();
         self.pending[idx].fill(0);
         let (pending, drawn, carry) = (&mut self.pending, &mut self.drawn, &mut self.carry);
         self.fb.take(|i, bits| {
@@ -1045,8 +1111,83 @@ impl FramebufferGrab {
     }
 }
 
+/// Damage in frame pixels.
+pub(super) type StillRect = smithay::utils::Rectangle<i32, smithay::utils::Physical>;
+
+/// One annotation and a distant indicator, with empty slots last.
+pub(super) type Repaint = [StillRect; 2];
+
+/// Only check large repaints. Small reports often precede the canvas draw
+/// and are cheap enough to refresh as they are.
+pub(super) fn large_report(rects: &[StillRect]) -> bool {
+    rects
+        .iter()
+        .map(|r| i64::from(r.size.w) * i64::from(r.size.h))
+        .sum::<i64>()
+        >= 65_536
+}
+
+/// Compare equal-length runs of whole BGRX pixels. OR keeps every differing
+/// bit, so a change in one pixel can never cancel a change in another. The
+/// fourth byte is padding, even on a canvas that rewrites all of it.
+fn same_bgr(a: &[u8], b: &[u8]) -> bool {
+    let (a, _) = a.as_chunks::<4>();
+    let (b, _) = b.as_chunks::<4>();
+    let diff = a.iter().zip(b).fold(0u32, |bits, (x, y)| {
+        bits | (u32::from_le_bytes(*x) ^ u32::from_le_bytes(*y))
+    });
+    diff & 0x00ff_ffff == 0
+}
+
+/// Group the differing 16-pixel runs into at most two small rectangles.
+/// A repaint may change an annotation and an indicator far from it.
+fn compare_repaint(
+    old: &[u8],
+    old_stride: usize,
+    current: &[u8],
+    current_stride: usize,
+    rects: &[StillRect],
+) -> Option<Repaint> {
+    let mut boxes = [StillRect::new((0, 0).into(), (0, 0).into()); 2];
+    for r in rects {
+        let x = r.loc.x as usize;
+        let w = r.size.w as usize;
+        for row in r.loc.y as usize..(r.loc.y + r.size.h) as usize {
+            let a = row * old_stride + x * 4;
+            let b = row * current_stride + x * 4;
+            let before = old.get(a..a + 4 * w)?;
+            let after = current.get(b..b + 4 * w)?;
+            if same_bgr(before, after) {
+                continue;
+            }
+            for (j, (src, dst)) in before.chunks(64).zip(after.chunks(64)).enumerate() {
+                if same_bgr(src, dst) {
+                    continue;
+                }
+                let x0 = (x + j * 16) as i32;
+                let x1 = (x + ((j + 1) * 16).min(w)) as i32;
+                let run = StillRect::new((x0, row as i32).into(), (x1 - x0, 1).into());
+                let mut fit = false;
+                for r in &mut boxes {
+                    let joined = if r.size.w == 0 { run } else { r.merge(run) };
+                    if joined.size.w <= 128 && joined.size.h <= 64 {
+                        *r = joined;
+                        fit = true;
+                        break;
+                    }
+                }
+                if !fit {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(boxes)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::ShmSurface;
     use super::*;
     use crate::encoders::session::{PlaneLayout, Planes};
     use crate::encoders::software::Nv12Planes;
@@ -1089,6 +1230,233 @@ mod tests {
             tiles_x,
             tiles_y,
         }
+    }
+
+    fn repaint_mark_all(fb: &SharedFramebuffer) {
+        for word in 0..fb.words() {
+            fb.watch
+                .word64(WATCH_BITS + 8 * word)
+                .store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    const REPAINT_REGION: (u32, u32, u32, u32) = (8, 4, 256, 256);
+
+    fn repaint_rect(x: i32, y: i32, w: i32, h: i32) -> StillRect {
+        StillRect::new((x, y).into(), (w, h).into())
+    }
+
+    /// Keep a fake packed surface alive through the callback and convert
+    /// in place at its index to check that the packed bytes survive.
+    fn repaint_fixture(run: impl FnOnce(&mut FramebufferGrab, &[ShmSurface], &mut HostPlanes)) {
+        let mut grab = FramebufferGrab::new(fake(288, 272, 16), 2);
+        let mut bytes = vec![0u8; 256 * 256 * 4];
+        assert!(grab.read(0, &mut bytes, 256 * 4, REPAINT_REGION));
+        grab.remember_rgb(0);
+        assert_eq!(grab.rgb, Some(0));
+        assert!(!grab.changed(REPAINT_REGION).is_empty());
+        let surfaces = [ShmSurface {
+            shmseg: 0,
+            addr: bytes.as_mut_ptr(),
+            size: bytes.len(),
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+        }];
+        let mut host = HostPlanes::new(PlaneLayout::Nv12, 256, 256);
+        grab.refill();
+        // Converting at the reference index must not modify the packed copy.
+        assert!(grab.convert(0, &mut host, REPAINT_REGION, 1));
+        let idle = grab.changed(REPAINT_REGION);
+        assert!(idle.is_empty());
+        assert!(
+            grab.still_damage(&surfaces, REPAINT_REGION, &idle)
+                .is_none()
+        );
+        assert_eq!(grab.rgb, Some(0));
+        run(&mut grab, &surfaces, &mut host);
+        drop(bytes);
+    }
+
+    #[test]
+    fn a_draw_waiting_to_be_reported_rules_out_a_new_reference() {
+        repaint_fixture(|grab, _, _| {
+            let mut bytes = vec![0; 256 * 256 * 4];
+            assert!(grab.read(1, &mut bytes, 256 * 4, REPAINT_REGION));
+            draw(&grab.fb, (32, 16, 1, 1), 7);
+            grab.remember_rgb(1);
+            assert!(grab.rgb.is_none());
+            assert!(grab.fb.drawn());
+        });
+    }
+
+    #[test]
+    fn even_an_equal_repaint_spends_the_one_comparison_per_packed_read() {
+        repaint_fixture(|grab, surfaces, host| {
+            repaint_mark_all(&grab.fb);
+            assert!(grab.convert(1, host, REPAINT_REGION, 1));
+            let changed = grab.changed(REPAINT_REGION);
+            let pending = grab.pending.clone();
+            assert_eq!(
+                grab.still_damage(surfaces, REPAINT_REGION, &changed),
+                Some([repaint_rect(0, 0, 0, 0); 2])
+            );
+            assert_eq!(grab.pending, pending);
+            assert!(grab.convert(0, host, REPAINT_REGION, 1));
+            assert!(
+                grab.still_damage(surfaces, REPAINT_REGION, &changed)
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn an_overlay_a_fallback_or_a_pan_invalidates_the_reference() {
+        for mode in 0..5 {
+            repaint_fixture(|grab, surfaces, host| {
+                let mut region = REPAINT_REGION;
+                match mode {
+                    0 => grab.overlaid(0, 8, 4, 10, 10),
+                    1 => {
+                        repaint_mark_all(&grab.fb);
+                        grab.grabbed(1);
+                        assert!(!grab.changed(region).is_empty());
+                        assert!(
+                            grab.drawn.iter().any(|bits| *bits != 0),
+                            "carry is preserved"
+                        );
+                    }
+                    2 => {
+                        // Live origin changes call invalidate even at identical dimensions.
+                        grab.invalidate();
+                        region.0 += 2;
+                    }
+                    3 => grab.forget_rgb(),
+                    _ => {
+                        let mut dst = vec![0u8; 256 * 256 * 4];
+                        assert!(!grab.read(1, &mut dst, 1024, (64, 4, 256, 256)));
+                    }
+                }
+                assert!(grab.rgb.is_none());
+                assert!(grab.converted.is_none());
+                repaint_mark_all(&grab.fb);
+                assert!(grab.convert(1, host, region, 1));
+                let changed = grab.changed(region);
+                assert!(!changed.is_empty());
+                assert!(grab.still_damage(surfaces, region, &changed).is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn a_repaint_requires_a_stable_screen_and_a_successful_conversion() {
+        for mode in 0..5 {
+            repaint_fixture(|grab, surfaces, host| {
+                repaint_mark_all(&grab.fb);
+                assert!(grab.convert(1, host, REPAINT_REGION, 1));
+                let mut changed = grab.changed(REPAINT_REGION);
+                match mode {
+                    0 => grab
+                        .fb
+                        .framebuffer
+                        .word64(HEAD_SEQ)
+                        .store(1, Ordering::Release),
+                    1 => grab
+                        .fb
+                        .framebuffer
+                        .word64(HEAD_SEQ)
+                        .store(2, Ordering::Release),
+                    2 => grab
+                        .fb
+                        .framebuffer
+                        .word(HEAD_RETIRED)
+                        .store(1, Ordering::Release),
+                    3 => assert!(!grab.convert(1, host, (7, 4, 256, 256), 1)),
+                    _ => changed.truncate(1),
+                }
+                assert!(
+                    grab.still_damage(surfaces, REPAINT_REGION, &changed)
+                        .is_none()
+                );
+                assert_eq!(grab.rgb.is_some(), mode == 4);
+            });
+        }
+    }
+
+    #[test]
+    fn two_distant_changes_fit_and_a_third_keeps_the_whole_report() {
+        let a = 512 * 4;
+        let old = vec![0u8; a * 160];
+        let mut new = old.clone();
+        let rows = [repaint_rect(0, 0, 512, 160)];
+        new[8 * a + 16 * 4] = 1;
+        new[71 * a + 143 * 4] = 1;
+        new[135 * a + 472 * 4] = 1;
+        let boxes = [repaint_rect(16, 8, 128, 64), repaint_rect(464, 135, 16, 1)];
+        assert_eq!(compare_repaint(&old, a, &new, a, &rows), Some(boxes));
+        new[71 * a + 144 * 4] = 1;
+        assert!(compare_repaint(&old, a, &new, a, &rows).is_none());
+        new[71 * a + 144 * 4] = 0;
+        new[7 * a + 17 * 4] = 1;
+        assert!(compare_repaint(&old, a, &new, a, &rows).is_none());
+        new[7 * a + 17 * 4] = 0;
+        new[72 * a + 474 * 4] = 1;
+        let flipped = [repaint_rect(0, 72, 512, 88), repaint_rect(0, 0, 512, 72)];
+        let actual = compare_repaint(&old, a, &new, a, &flipped).unwrap();
+        assert_eq!(actual, [repaint_rect(464, 72, 16, 64), boxes[0]]);
+    }
+
+    #[test]
+    fn a_small_report_leaves_the_reference_for_the_canvas_repaint() {
+        repaint_fixture(|grab, surfaces, host| {
+            draw(&grab.fb, (245, 241, 1, 1), 2);
+            assert!(grab.convert(1, host, REPAINT_REGION, 1));
+            let small = grab.changed(REPAINT_REGION);
+            assert!(!small.is_empty() && !large_report(&small));
+            assert!(
+                grab.still_damage(surfaces, REPAINT_REGION, &small)
+                    .is_none()
+            );
+            assert_eq!(grab.rgb, Some(0));
+            draw(&grab.fb, (15, 11, 1, 1), 7);
+            repaint_mark_all(&grab.fb);
+            assert!(grab.convert(0, host, REPAINT_REGION, 1));
+            let big = grab.changed(REPAINT_REGION);
+            assert!(large_report(&big));
+            assert_eq!(
+                grab.still_damage(surfaces, REPAINT_REGION, &big),
+                Some([repaint_rect(0, 7, 16, 1), repaint_rect(224, 237, 16, 1)])
+            );
+            assert_eq!(grab.rgb, None);
+        });
+    }
+
+    #[test]
+    fn repaint_ignores_only_x_even_on_the_last_pixel_of_a_short_run() {
+        let (a, b) = (4 * 303 + 7, 4 * 303 + 4);
+        let src = vec![0u8; a * 257];
+        let mut dst = vec![0u8; b * 257];
+        for row in dst.chunks_exact_mut(b) {
+            for p in row[..4 * 303].as_chunks_mut::<4>().0 {
+                p[3] = 0xff;
+            }
+            row[4 * 303..].fill(42);
+        }
+        let area = [repaint_rect(3, 0, 300, 257)];
+        let empty = repaint_rect(0, 0, 0, 0);
+        assert_eq!(compare_repaint(&src, a, &dst, b, &area), Some([empty; 2]));
+        for c in 0..3 {
+            let i = b * 256 + 302 * 4 + c;
+            dst[i] = 1;
+            assert_eq!(
+                compare_repaint(&src, a, &dst, b, &area),
+                Some([repaint_rect(291, 256, 12, 1), empty])
+            );
+            dst[i] = 0;
+        }
+        dst[b * 256 + 301 * 4] = 1;
+        dst[b * 256 + 302 * 4] = 1;
+        assert_ne!(compare_repaint(&src, a, &dst, b, &area), Some([empty; 2]));
     }
 
     #[test]

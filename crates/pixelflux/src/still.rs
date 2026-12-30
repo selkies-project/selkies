@@ -233,6 +233,9 @@ pub struct StillRefresh {
     cols: usize,
     dirty: Vec<bool>,
     covered: Vec<bool>,
+    /// A failed replay can leave a new page behind even when an older
+    /// page still needs every covered block cleared on its next change.
+    missed_replay: bool,
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
     stamp: u32,
@@ -264,6 +267,7 @@ impl StillRefresh {
             cols: 0,
             dirty: Vec::new(),
             covered: Vec::new(),
+            missed_replay: false,
             changed_at: Vec::new(),
             stamp: 0,
             anchor: 0,
@@ -382,6 +386,17 @@ impl StillRefresh {
         }
     }
 
+    /// Repainting equal pixels must not hide a refresh we still owe.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settled_at(&self, width: i32, height: i32) -> bool {
+        (self.width, self.height) == (width, height)
+            && !self.missed_replay
+            && self.in_flight.is_none()
+            && self.retry_since.is_none()
+            && !self.dirty.contains(&true)
+            && !self.covered.contains(&false)
+    }
+
     /// Whether a refresh is due at `now` and waits for a frame's pixels.
     pub fn wants_pixels(&self, now: Instant) -> bool {
         self.in_flight.is_none()
@@ -408,6 +423,8 @@ impl StillRefresh {
 
     /// Give the refresh in flight up: it finishes for no one.
     fn abandon(&mut self) {
+        // Both callers mark the whole picture dirty for all pages.
+        self.missed_replay = false;
         self.retry_since = None;
         if let Some(job) = self.in_flight.take() {
             job.cancel.store(true, Ordering::Relaxed);
@@ -483,6 +500,9 @@ impl StillRefresh {
             return;
         }
         self.retry_since = None;
+        if (done.tiles.is_none() || done.over_budget) && self.covered.contains(&true) {
+            self.missed_replay = true;
+        }
         let Some(tiles) = done.tiles else {
             return;
         };
@@ -621,6 +641,8 @@ impl StillRefresh {
         if tx.send((job, bands, change)).is_ok() {
             self.in_flight = Some(in_flight);
             self.last_refresh = Some(now);
+        } else {
+            self.missed_replay = true;
         }
     }
 
@@ -645,7 +667,7 @@ impl StillRefresh {
 
     /// Wait for the refresh in flight to finish, for the tests.
     #[cfg(test)]
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         if let Some((_, rx)) = &self.worker {
             self.ready = rx.recv_timeout(Duration::from_secs(10)).ok();
         }
@@ -1358,6 +1380,64 @@ mod tests {
             );
         }
         (still, tiles_of(&updates, &frame, w))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repaint_cannot_hide_a_rejection_or_a_partially_covered_retry() {
+        let (missed, none) = retry_after_damage(&[]);
+        assert!(none.is_empty());
+        assert!(!missed.dirty.contains(&true));
+        assert!(!missed.settled_at(768, 512));
+        let (partial, one) = retry_after_damage(&[rect(51, 70, 1, 1)]);
+        assert_eq!(one, [[48, 64, 16, 16]]);
+        assert!(!partial.dirty.contains(&true));
+        assert!(!partial.settled_at(768, 512));
+        let (complete, all) = retry_after_damage(&[rect(0, 0, 768, 80)]);
+        assert_eq!(area(&all), 768 * 512);
+        assert!(complete.settled_at(768, 512));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repaint_cannot_hide_a_restart_that_exceeds_the_budget() {
+        // A follower has both halves. A joining page has neither.
+        let (w, h) = (768, 512);
+        let frame = noise(w, h);
+        let half = rect(0, 0, w, h / 2);
+        let mut first = frame.clone();
+        first[frame.len() / 2..].fill(0);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        let mut refresh = |s: &mut StillRefresh, pixels: &[u8], change: &[_], restart| {
+            let start = s.frame(w, h, Some(change), None, restart, t);
+            t += REFRESH_EVERY + STILL_AFTER;
+            s.frame(w, h, Some(&[]), pixels_of(pixels, w), false, t);
+            s.settle();
+            let done = s.ready.as_ref().unwrap();
+            assert_eq!(done.over_budget, restart);
+            let updates = s.frame(w, h, Some(&[]), None, false, t);
+            let sent = area(&tiles_of(&updates, pixels, w));
+            (start, sent)
+        };
+        assert_eq!(refresh(&mut still, &first, &[], false).1, (w * h) as u32);
+        let bottom = rect(0, h / 2, w, h / 2);
+        assert_eq!(
+            refresh(&mut still, &frame, &[bottom], false).1,
+            (w * h / 2) as u32
+        );
+        assert!(still.settled_at(w, h));
+
+        let (start, sent) = refresh(&mut still, &frame, &[], true);
+        assert!(matches!(start.as_slice(), [StillUpdate::Restart { .. }]));
+        assert_eq!(sent, 0);
+        // Keep the old page's coverage to issue clears. Do not elide the
+        // top-half repaint, even when its pixels match the packed surface.
+        assert!(!still.settled_at(w, h));
+        let (clear, recovered) = refresh(&mut still, &frame, &[half], false);
+        assert!(matches!(clear.as_slice(), [StillUpdate::Clear { .. }]));
+        assert_eq!(recovered, (w * h / 2) as u32);
+        assert!(!still.settled_at(w, h), "the bottom half is still missing");
     }
 
     #[test]
