@@ -37,7 +37,8 @@ people reach for in a multi-application container:
   active window, middle click to close, a right-click menu with minimize,
   maximize and close, and wheel scrolling to cycle windows.
 * **Clock** with a calendar popup, **volume** control for the PulseAudio
-  sink that Selkies streams, and a **show desktop** button.
+  sink that Selkies streams, a **battery** status indicator when system
+  batteries are present, and a **show desktop** button.
 * **Wallpaper** layer: an image of the user's choosing over a solid color or
   a dithered gradient, the Selkies logo centered on black by default, and
   the `~/Desktop` folder's launchers, folders, and files, which open on a
@@ -234,6 +235,8 @@ applies within a moment.
 | `clock_format` | `%H:%M` | strftime pattern of the panel clock |
 | `show_clock` | `true` | Show the clock and its calendar |
 | `show_volume` | `true` | Show the volume control when PulseAudio answers |
+| `show_battery` | `true` | Show the battery status icon when a system battery is present |
+| `battery_display` | `icon` | How the battery item appears on the bar: `icon`, `percent` or `both` |
 | `show_desktop_button` | `true` | Show the strip at the right end of the bar |
 | `favorites` | the installed browsers, a terminal, and Files | Comma separated desktop file IDs (`foot`, `firefox-esr.desktop`) pinned at the top of the menu; unset, the first installed of Firefox, Chrome, Chromium, and a terminal are pinned ahead of the file manager |
 | `background_style_2`, `background_2`, `wallpaper_2`, `wallpaper_mode_2` | | The same four keys with a `_N` suffix override them for monitor N, numbered from 1 with the primary first |

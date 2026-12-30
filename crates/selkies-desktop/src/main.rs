@@ -4,6 +4,7 @@
 
 mod audio;
 mod backend;
+mod battery;
 mod clock;
 mod config;
 mod describe;
@@ -187,6 +188,7 @@ fn run() -> i32 {
     } else {
         None
     };
+    let mut battery = battery::Battery::new();
     let mut tray = if desktop.config.show_tray {
         tray::Tray::new(backend.tray_parent())
     } else {
@@ -213,6 +215,14 @@ fn run() -> i32 {
             && let Some(volume) = audio.poll(now)
         {
             desktop.set_volume(volume);
+        }
+        if desktop.config.show_battery {
+            if let Some(reading) = battery.poll(now) {
+                desktop.set_battery(reading);
+            }
+        } else {
+            battery.reset();
+            desktop.set_battery(None);
         }
 
         for request in desktop.take_requests() {
@@ -300,9 +310,18 @@ fn run() -> i32 {
         }
 
         let mut deadline = desktop.next_deadline(now);
-        for candidate in [watcher.deadline(), audio.as_ref().map(|a| a.deadline(now))]
-            .into_iter()
-            .flatten()
+        let battery_deadline = desktop
+            .config
+            .show_battery
+            .then(|| battery.deadline(now))
+            .flatten();
+        for candidate in [
+            watcher.deadline(),
+            audio.as_ref().map(|a| a.deadline(now)),
+            battery_deadline,
+        ]
+        .into_iter()
+        .flatten()
         {
             deadline = Some(deadline.map_or(candidate, |d| d.min(candidate)));
         }

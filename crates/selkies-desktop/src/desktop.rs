@@ -24,6 +24,31 @@ use crate::ui::settings::Page;
 use crate::ui::{self, background, desktop_menu, launcher, menu, panel, popups, settings, tray_menu};
 use crate::xkb::Key;
 
+/// Returns whether the panel battery indicator looks different between `prev` and `next`.
+fn battery_bar_changed(
+    prev: Option<crate::battery::BatteryInfo>,
+    next: Option<crate::battery::BatteryInfo>,
+    display: crate::config::BatteryDisplay,
+) -> bool {
+    match (prev, next) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            if a.status != b.status || a.is_low() != b.is_low() {
+                return true;
+            }
+            match display {
+                crate::config::BatteryDisplay::Icon => {
+                    ui::battery_fill_width(a.percent) != ui::battery_fill_width(b.percent)
+                }
+                crate::config::BatteryDisplay::Percent | crate::config::BatteryDisplay::Both => {
+                    a.percent != b.percent
+                }
+            }
+        }
+    }
+}
+
 /// Height of the strip that brings an auto-hidden bar back.
 const REVEAL_STRIP: i32 = 3;
 /// Milliseconds the pointer is away from the bar before it hides.
@@ -331,6 +356,8 @@ pub enum PanelTarget {
     Clock,
     /// The volume control.
     Volume,
+    /// The battery status indicator.
+    Battery,
     /// The system tray strip.
     Tray,
     /// The show desktop button.
@@ -376,6 +403,8 @@ pub enum Hover {
     Task(usize),
     /// The volume control.
     Volume,
+    /// The battery status indicator.
+    Battery,
     /// The clock.
     Clock,
     /// The show desktop button.
@@ -535,6 +564,8 @@ pub struct Desktop {
     pub volume: Option<Volume>,
     /// Whether the volume slider is being dragged.
     pub volume_drag: bool,
+    /// Battery reading, or `None` when no system battery is present.
+    pub battery: Option<crate::battery::BatteryInfo>,
     /// The clock text.
     pub clock: String,
     /// The month the calendar shows, offset in months from the current one.
@@ -749,6 +780,7 @@ impl Desktop {
             shown_desktop: Vec::new(),
             volume: None,
             volume_drag: false,
+            battery: None,
             clock: String::new(),
             calendar_offset: 0,
             requests: Vec::new(),
@@ -2882,6 +2914,7 @@ impl Desktop {
                     trf("Volume {n}%", &[("n", &v.percent.to_string())])
                 }
             }),
+            Hover::Battery => self.battery.map(crate::battery::BatteryInfo::summary),
             Hover::Clock => Some(crate::clock::format_now("%A, %B %-d, %Y")),
             Hover::ShowDesktop => Some(tr("Show desktop").to_string()),
             Hover::Bell => Some(notifications::bell_tooltip(self)),
@@ -2962,6 +2995,35 @@ impl Desktop {
                 self.close_popup();
             }
             self.panel_dirty = true;
+        }
+    }
+
+    /// Sets the system battery reading reported by sysfs.
+    ///
+    /// Marks the bars dirty only when the visible panel indicator changes,
+    /// while updating the cached reading and refreshing any open battery
+    /// tooltip so hover details stay current across polls.
+    ///
+    /// # Arguments
+    /// * `battery` - The new battery reading, or `None` when no system battery exists.
+    pub fn set_battery(&mut self, battery: Option<crate::battery::BatteryInfo>) {
+        if self.battery != battery {
+            let redraw = battery_bar_changed(self.battery, battery, self.config.battery_display);
+            self.battery = battery;
+            if redraw {
+                self.mark_bars_dirty();
+            }
+            let next_tooltip = self.tooltip_for(Hover::Battery);
+            if self.hover == Hover::Battery && self.tooltip.is_some() && self.tooltip != next_tooltip {
+                self.tooltip.clone_from(&next_tooltip);
+                self.panel_dirty = true;
+            }
+            for bar in &mut self.bars {
+                if bar.hover == Hover::Battery && bar.tooltip.is_some() && bar.tooltip != next_tooltip {
+                    bar.tooltip.clone_from(&next_tooltip);
+                    bar.dirty = true;
+                }
+            }
         }
     }
 
@@ -4263,5 +4325,29 @@ mod tests {
         assert!(d.menu.favorite_drag.is_none());
         assert_eq!(d.launcher.selected, 0);
         assert!(d.desktop_press.is_some());
+    }
+
+    #[test]
+    fn set_battery_refreshes_open_battery_tooltip_without_bar_redraw() {
+        let mut d = Desktop::load(false);
+        let initial = crate::battery::BatteryInfo {
+            percent: 80,
+            status: crate::battery::BatteryStatus::Charging,
+            charge_inhibited: false,
+            time_remaining_mins: Some(35),
+        };
+        d.set_battery(Some(initial));
+        d.hover = super::Hover::Battery;
+        d.tooltip = Some(initial.summary());
+        d.panel_dirty = false;
+
+        let updated = crate::battery::BatteryInfo {
+            time_remaining_mins: Some(25),
+            ..initial
+        };
+        d.set_battery(Some(updated));
+
+        assert_eq!(d.tooltip.as_deref(), Some(updated.summary().as_str()));
+        assert!(d.panel_dirty);
     }
 }

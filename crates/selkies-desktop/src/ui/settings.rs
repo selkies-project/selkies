@@ -58,8 +58,8 @@ use tiny_skia::{Color, PathBuilder, Pixmap};
 use xkeysym::Keysym;
 
 use crate::config::{
-    self, BackgroundStyle, ButtonSide, COLOR_KEYS, Config, FILES_KEYS, Glyphs, MenuLayout, PANEL_KEYS,
-    Surface, WALLPAPER_KEYS, WINDOW_KEYS, WallpaperMode,
+    self, BackgroundStyle, BatteryDisplay, ButtonSide, COLOR_KEYS, Config, FILES_KEYS, Glyphs, MenuLayout,
+    PANEL_KEYS, Surface, WALLPAPER_KEYS, WINDOW_KEYS, WallpaperMode,
 };
 use crate::describe::{self, Element};
 use crate::desktop::{Desktop, Geometry, Hover, PanelTarget, Popup};
@@ -1203,6 +1203,10 @@ fn panel_menu_entries(target: PanelTarget, facts: &MenuFacts) -> Vec<MenuEntry> 
             },
             set_entry(tr("Hide the volume control"), "show_volume", "false"),
             settings(tr("Sound settings…"), Page::Panel),
+        ],
+        PanelTarget::Battery => vec![
+            set_entry(tr("Hide the battery"), "show_battery", "false"),
+            settings(tr("Panel settings…"), Page::Panel),
         ],
         PanelTarget::Start | PanelTarget::Launcher(_) => {
             let mut entries = vec![
@@ -2514,6 +2518,22 @@ fn build(d: &Desktop, frame: Rect, scroll: f64, view: View) -> Layout {
                 &[],
             );
             groups.switch(tr("Volume"), "show_volume", d.config.show_volume);
+            groups.switch(tr("Battery"), "show_battery", d.config.show_battery);
+            if d.config.show_battery {
+                groups.segments(
+                    tr("Display"),
+                    &[
+                        (tr("Icon").to_string(), set("battery_display", "icon")),
+                        (tr("Percentage").to_string(), set("battery_display", "percent")),
+                        (tr("Both").to_string(), set("battery_display", "both")),
+                    ],
+                    match d.config.battery_display {
+                        BatteryDisplay::Icon => tr("Icon"),
+                        BatteryDisplay::Percent => tr("Percentage"),
+                        BatteryDisplay::Both => tr("Both"),
+                    },
+                );
+            }
             groups.switch(tr("Tray"), "show_tray", d.config.show_tray);
             groups.switch(tr("Desktop"), "show_desktop_button", d.config.show_desktop_button);
             groups.group(tr("Quick launch"));
@@ -5157,6 +5177,10 @@ mod tests {
             &panel_menu_entries(PanelTarget::Volume, &silent)[0],
             MenuEntry::Item { enabled: false, .. }
         ));
+        assert_eq!(
+            labels(&panel_menu_entries(PanelTarget::Battery, &facts)),
+            vec!["Hide the battery", "Panel settings…"]
+        );
 
         let start = panel_menu_entries(PanelTarget::Start, &MenuFacts::default());
         assert_eq!(labels(&start), vec!["Panel settings…", "Edit favorites…"]);
