@@ -285,7 +285,7 @@ One application at a time has the camera, until **Allow multiple apps to use cam
 
 `--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side, and the page asks the webcam for that size; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
 
-Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open. After an upgrade the camera can stay black, since that service goes on with the library it has loaded: restart the computer.
+Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open. Nobody has tried yet whether another account of the same computer can still get at them, so leave the camera out where several people use the computer. After an upgrade the camera can stay black, since that service goes on with the library it has loaded: restart the computer.
 
 The page shows the webcam's switch disabled, as not available on this host, on Windows 10, on an edition without the media features, and where the installer did not bring the camera, as with a server that runs from the single file alone. The log says which.
 
