@@ -4158,6 +4158,17 @@ export class Input {
     }
 
     /**
+     * Whether every Alt-position key recorded in `_altKeysymByCode` resolved
+     * to a level shift rather than Alt.
+     */
+    _altKeysymShiftsLevel(): boolean {
+        for (const keysym of this._altKeysymByCode.values()) {
+            if (keysym === KeyTable.XK_Alt_L || keysym === KeyTable.XK_Alt_R) return false;
+        }
+        return this._altKeysymByCode.size > 0;
+    }
+
+    /**
      * Whether every Alt-position key down is a level shift rather than Alt.
      * This client wraps Alt_L around a chord because it read the Alt-position
      * key as Alt, so a key it read as anything else must not be wrapped: the
@@ -4175,10 +4186,7 @@ export class Input {
             return typeof event.getModifierState === 'function' &&
                 event.getModifierState('AltGraph');
         }
-        for (const keysym of this._altKeysymByCode.values()) {
-            if (keysym === KeyTable.XK_Alt_L || keysym === KeyTable.XK_Alt_R) return false;
-        }
-        return true;
+        return this._altKeysymShiftsLevel();
     }
 
     /**
@@ -4375,9 +4383,12 @@ export class Input {
      * the page-drawn cursor.
      * Ctrl+Shift+Click takes pointer lock, and in gaming mode a click re-arms
      * it after an Escape unlock while the click still goes to the server.
-     * A trusted primary press or release reporting Control or Shift that the
-     * session does not hold, its keydown having gone elsewhere, carries them
-     * around itself alone, as a key chord does (`_missingChordModifiers`).
+     * A trusted press or release reporting a modifier that the session does
+     * not hold, its keydown having gone elsewhere, carries it around itself
+     * alone, as a key chord does (`_missingChordModifiers`): Control and Shift
+     * on the primary button, and Alt (when not AltGr, a non-Alt level shift,
+     * or an unmapped Apple Option) on the primary, middle, and secondary
+     * buttons.
      */
     _mouseButtonMovement(event: ButtonMotionEvent): void {
         const raw = event.type === 'pointerrawupdate';
@@ -4516,8 +4527,16 @@ export class Input {
             this._queueCoalescedMouseMove(pen === null ? mtype : "pn", outX, outY, this.buttonMask, pen ?? undefined);
         } else {
             this._flushCoalescedMouseMove();
-            const missingMods = pen === null && mask === 1 && event.isTrusted
-                ? this._missingChordModifiers({ ctrl: event.ctrlKey && !altGraph, alt: false, meta: false, shift: event.shiftKey })
+            const alt = (mask & 0x7) !== 0 && event.altKey && !altGraph &&
+                (!(browser.isMac() || browser.isIOS()) || Input.macOptionAsAlt) &&
+                !this._altKeysymShiftsLevel();
+            const missingMods = pen === null && event.isTrusted && (mask === 1 || alt)
+                ? this._missingChordModifiers({
+                    ctrl: mask === 1 && event.ctrlKey && !altGraph,
+                    alt,
+                    meta: false,
+                    shift: mask === 1 && event.shiftKey,
+                })
                 : [];
             for (const m of missingMods) this.send("kd," + m);
             if (pen !== null) {
