@@ -206,10 +206,17 @@ pub fn bind_ports(port_range: Option<(u16, u16)>) -> Vec<u16> {
 
 /// Bind a non-blocking UDP socket on `address` at the first of `ports` the kernel grants.
 ///
-/// An occupied port (`EADDRINUSE`) costs one try; any other failure ends the attempt, since
+/// An occupied port ([`is_taken`]) costs one try; any other failure ends the attempt, since
 /// no other port could cure it.
 pub fn bind_udp(address: IpAddr, ports: &[u16]) -> io::Result<tokio::net::UdpSocket> {
     first_bound(ports, |port| bind_udp_once(address, port))
+}
+
+/// Whether a bind failed for its port alone. Windows refuses a port that it has set aside, as it
+/// does ranges of them for Hyper-V, or that a program holds for itself with `WSAEACCES`.
+fn is_taken(refusal: io::ErrorKind) -> bool {
+    refusal == io::ErrorKind::AddrInUse
+        || cfg!(windows) && refusal == io::ErrorKind::PermissionDenied
 }
 
 /// The first of `ports` that `bind` grants, moving past an occupied port and nothing else.
@@ -218,7 +225,7 @@ fn first_bound<T>(ports: &[u16], mut bind: impl FnMut(u16) -> io::Result<T>) -> 
     for &port in ports {
         match bind(port) {
             Ok(bound) => return Ok(bound),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => last = e,
+            Err(e) if is_taken(e.kind()) => last = e,
             Err(e) => return Err(e),
         }
     }
@@ -320,13 +327,16 @@ mod tests {
     }
 
     /// Which bind failures are worth another port, by the ports they cost: only an occupied
-    /// port can be cured by trying another.
+    /// port can be cured by trying another, which Windows also says as one it does not permit.
     #[test]
     fn what_each_refusal_costs() {
         let window = [50000, 50001, 50002, 50003];
         for (kind, expect) in [
             (io::ErrorKind::AddrInUse, 4),
-            (io::ErrorKind::PermissionDenied, 1),
+            (
+                io::ErrorKind::PermissionDenied,
+                if cfg!(windows) { 4 } else { 1 },
+            ),
             (io::ErrorKind::AddrNotAvailable, 1),
         ] {
             let mut tried = 0;
