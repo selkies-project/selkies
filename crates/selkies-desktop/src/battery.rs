@@ -111,7 +111,7 @@ fn format_duration(mins: u32) -> String {
 pub struct Battery {
     root: PathBuf,
     last_poll: Option<Instant>,
-    active: bool,
+    seen: bool,
 }
 
 impl Battery {
@@ -125,36 +125,41 @@ impl Battery {
         Battery {
             root,
             last_poll: None,
-            active: false,
+            seen: false,
         }
     }
 
     /// Clears cached poll timing so the next `poll` reads sysfs immediately.
     pub fn reset(&mut self) {
         self.last_poll = None;
-        self.active = false;
+        self.seen = false;
     }
 
-    /// Polls sysfs when due; returns `Some(reading)` when a poll ran, or `None` when
-    /// no poll was due or no system battery was found on initial discovery.
+    /// Polls sysfs when due.
+    ///
+    /// Returns `None` when no poll was due, `Some(None)` when a poll ran and
+    /// found no usable system battery, and `Some(Some(info))` when a poll ran
+    /// and found a battery.
     pub fn poll(&mut self, now: Instant) -> Option<Option<BatteryInfo>> {
         if let Some(last) = self.last_poll
-            && (!self.active || now.duration_since(last) < POLL_INTERVAL)
+            && (!self.seen || now.duration_since(last) < POLL_INTERVAL)
         {
             return None;
         }
         self.last_poll = Some(now);
         let reading = read_from(&self.root);
-        self.active = reading.is_some();
+        if reading.is_some() {
+            self.seen = true;
+        }
         Some(reading)
     }
 
-    /// Next instant `poll` has work to do, or `None` when no system battery exists.
+    /// Next instant `poll` has work to do, or `None` when no system battery has been seen.
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
         let Some(last) = self.last_poll else {
             return Some(now);
         };
-        if self.active {
+        if self.seen {
             Some(last + POLL_INTERVAL)
         } else {
             None
@@ -210,7 +215,7 @@ impl RawBattery {
         if let Some(full) = self.energy_full.filter(|&f| f > 0) {
             let now = self.energy_now.or_else(|| {
                 self.capacity
-                    .map(|c| (u128::from(full) * u128::from(c) / 100) as u64)
+                    .and_then(|c| u64::try_from(u128::from(full) * u128::from(c) / 100).ok())
             })?;
             return Some((u128::from(now), u128::from(full)));
         }
@@ -220,7 +225,7 @@ impl RawBattery {
         ) {
             let now = self.charge_now.or_else(|| {
                 self.capacity
-                    .map(|c| (u128::from(full) * u128::from(c) / 100) as u64)
+                    .and_then(|c| u64::try_from(u128::from(full) * u128::from(c) / 100).ok())
             })?;
             let e_now = u128::from(now) * u128::from(voltage) / 1_000_000;
             let e_full = u128::from(full) * u128::from(voltage) / 1_000_000;
@@ -236,9 +241,14 @@ impl RawBattery {
         let full = self.charge_full.filter(|&f| f > 0)?;
         let now = self.charge_now.or_else(|| {
             self.capacity
-                .map(|c| (u128::from(full) * u128::from(c) / 100) as u64)
+                .and_then(|c| u64::try_from(u128::from(full) * u128::from(c) / 100).ok())
         })?;
         Some((u128::from(now), u128::from(full)))
+    }
+
+    /// Whether a measurable power or current rate is available for this battery.
+    fn has_rate(&self) -> bool {
+        self.power_uw().is_some() || self.current_now.is_some_and(|c| c > 0)
     }
 
     /// Power rate in µW, directly from `power_now` or `current_now * voltage_now`.
@@ -260,13 +270,15 @@ impl RawBattery {
 }
 
 fn rounded_percent(now: u128, full: u128) -> u8 {
-    ((now * 100 + full / 2) / full).min(100) as u8
+    u8::try_from(((now * 100 + full / 2) / full).min(100)).unwrap_or(100)
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+/// Reads a signed integer sysfs file and returns its unsigned magnitude, since
+/// some battery drivers report discharging `current_now` or `power_now` as negative.
 fn read_u64_abs(path: &Path) -> Option<u64> {
     read_trimmed(path)?.parse::<i64>().ok().map(i64::unsigned_abs)
 }
@@ -281,6 +293,8 @@ fn parse_raw_status(text: &str) -> RawStatus {
     }
 }
 
+/// Parses a `charge_behaviour` sysfs value, checking whether `[inhibit-charge]`
+/// (or bare `inhibit-charge`) is currently selected.
 fn is_charge_inhibited(text: &str) -> bool {
     let trimmed = text.trim();
     if let Some(start) = trimmed.find('[')
@@ -291,7 +305,7 @@ fn is_charge_inhibited(text: &str) -> bool {
     trimmed.eq_ignore_ascii_case("inhibit-charge")
 }
 
-/// Reads and aggregates system batteries and mains adapters under `root`.
+/// Reads and aggregates system batteries and external power supplies under `root`.
 pub fn read_from(root: &Path) -> Option<BatteryInfo> {
     let entries = fs::read_dir(root).ok()?;
     let mut dirs: Vec<PathBuf> = entries
@@ -301,22 +315,25 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
         .collect();
     dirs.sort();
 
-    let mut saw_mains = false;
-    let mut any_mains_online = false;
+    let mut saw_ac = false;
+    let mut any_ac_online = false;
     let mut batteries = Vec::new();
 
     for dir in dirs {
         let Some(kind) = read_trimmed(&dir.join("type")) else {
             continue;
         };
-        if kind == "Mains" {
-            saw_mains = true;
-            if read_trimmed(&dir.join("online")).as_deref() == Some("1") {
-                any_mains_online = true;
-            }
-            continue;
-        }
         if kind != "Battery" {
+            if read_trimmed(&dir.join("scope")).as_deref() == Some("Device") {
+                continue;
+            }
+            let online = read_trimmed(&dir.join("online"));
+            if kind == "Mains" || online.is_some() {
+                saw_ac = true;
+                if online.as_deref() == Some("1") {
+                    any_ac_online = true;
+                }
+            }
             continue;
         }
         if read_trimmed(&dir.join("scope")).as_deref() == Some("Device") {
@@ -331,7 +348,7 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
         let raw = RawBattery {
             capacity: read_trimmed(&dir.join("capacity"))
                 .and_then(|s| s.parse::<i64>().ok())
-                .map(|v| v.clamp(0, 100) as u8),
+                .and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
             raw_status: read_trimmed(&dir.join("status"))
                 .map(|s| parse_raw_status(&s))
                 .unwrap_or(RawStatus::Unknown),
@@ -356,7 +373,7 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
         return None;
     }
 
-    let ac_online = saw_mains.then_some(any_mains_online);
+    let ac_online = saw_ac.then_some(any_ac_online);
     let percent = aggregate_percent(&batteries);
     let (status, charge_inhibited) = aggregate_status(&batteries, ac_online, percent);
     let time_remaining_mins = estimate_time_remaining(&batteries, status);
@@ -374,6 +391,10 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
     })
 }
 
+/// Aggregates state-of-charge percentage across one or more system batteries.
+///
+/// Prefers total `energy_now / energy_full` (in µWh), then `charge_now / charge_full`
+/// (in µAh), and falls back to the unweighted mean of reported `capacity` values.
 fn aggregate_percent(batteries: &[RawBattery]) -> u8 {
     if batteries.len() == 1 {
         return batteries[0].percent().unwrap_or(0);
@@ -402,10 +423,18 @@ fn aggregate_percent(batteries: &[RawBattery]) -> u8 {
         .filter_map(RawBattery::percent)
         .map(u32::from)
         .sum();
-    let len = batteries.len() as u32;
-    ((sum + len / 2) / len).min(100) as u8
+    let len = u32::try_from(batteries.len()).unwrap_or(u32::MAX);
+    u8::try_from(((sum + len / 2) / len).min(100)).unwrap_or(100)
 }
 
+/// Resolves aggregate charging status and `charge_inhibited` from battery states and AC online state.
+///
+/// `Charging` takes precedence. When AC is explicitly online (`Some(true)`), full batteries report
+/// `Full`; an inhibited or idle/`Not charging` battery reports `PluggedIn` (marking `inhibited`
+/// when `charge_behaviour` is `inhibit-charge` or charging is paused below 99%), whereas a battery
+/// actively discharging with a measurable rate and no `inhibit-charge` flag reports `Discharging`
+/// so weak-charger drain still triggers low-battery warnings and time estimates. When AC is
+/// explicitly offline (`Some(false)`), `Not charging` does not infer `PluggedIn`.
 fn aggregate_status(batteries: &[RawBattery], ac_online: Option<bool>, percent: u8) -> (BatteryStatus, bool) {
     let any_charging = batteries.iter().any(|b| b.raw_status == RawStatus::Charging);
     let any_discharging = batteries.iter().any(|b| b.raw_status == RawStatus::Discharging);
@@ -421,6 +450,14 @@ fn aggregate_status(batteries: &[RawBattery], ac_online: Option<bool>, percent: 
         if all_full {
             return (BatteryStatus::Full, false);
         }
+        let active_drain = any_discharging
+            && !inhibit_flag
+            && batteries
+                .iter()
+                .any(|b| b.raw_status == RawStatus::Discharging && b.has_rate());
+        if active_drain {
+            return (BatteryStatus::Discharging, false);
+        }
         let inhibited = inhibit_flag || any_discharging || (any_not_charging && percent < 99);
         return (BatteryStatus::PluggedIn, inhibited);
     }
@@ -429,22 +466,41 @@ fn aggregate_status(batteries: &[RawBattery], ac_online: Option<bool>, percent: 
         (BatteryStatus::Discharging, false)
     } else if all_full {
         (BatteryStatus::Full, false)
-    } else if any_not_charging || inhibit_flag {
+    } else if (any_not_charging || inhibit_flag) && ac_online != Some(false) {
         (BatteryStatus::PluggedIn, inhibit_flag)
     } else {
         (BatteryStatus::Discharging, false)
     }
 }
 
+/// Estimates minutes until empty or full across `batteries`.
+///
+/// Prefers energy/power (`µWh / µW`, which handles differing pack voltages) before falling back to
+/// charge/current (`µAh / µA`). Omits estimates when batteries have conflicting charge/discharge
+/// directions, when any battery in the active direction lacks a usable rate, when total rate is
+/// below the noise floor (`10_000` µW = 10 mW or `1_000` µA = 1 mA), or when the estimate reaches
+/// 100 hours (`6_000` minutes) or more.
 fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> Option<u32> {
     if !matches!(status, BatteryStatus::Charging | BatteryStatus::Discharging) {
         return None;
     }
+    if status == BatteryStatus::Charging
+        && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging)
+    {
+        return None;
+    }
+
+    let active_raw = match status {
+        BatteryStatus::Charging => RawStatus::Charging,
+        BatteryStatus::Discharging => RawStatus::Discharging,
+        _ => return None,
+    };
 
     // Prefer energy / power (works across batteries with differing voltages).
     let mut total_energy_uwh: u128 = 0;
     let mut total_power_uw: u128 = 0;
     let mut energy_complete = true;
+    let mut energy_rates_complete = true;
     for bat in batteries {
         if let Some((e_now, e_full)) = bat.energy_uwh() {
             total_energy_uwh += match status {
@@ -457,12 +513,18 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
         }
         if let Some(p) = bat.power_uw() {
             total_power_uw += p;
+        } else if bat.raw_status == active_raw {
+            energy_rates_complete = false;
         }
     }
-    if energy_complete && total_energy_uwh > 0 && total_power_uw >= 10_000 {
+    if energy_complete
+        && energy_rates_complete
+        && total_energy_uwh > 0
+        && total_power_uw >= 10_000
+    {
         let hours = total_energy_uwh as f64 / total_power_uw as f64;
         if hours > 0.0 && hours < 100.0 {
-            return Some((hours * 60.0).round().max(1.0) as u32);
+            return Some((hours * 60.0).round().clamp(1.0, 6_000.0) as u32);
         }
     }
 
@@ -470,6 +532,7 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
     let mut total_charge_uah: u128 = 0;
     let mut total_current_ua: u128 = 0;
     let mut charge_complete = true;
+    let mut charge_rates_complete = true;
     for bat in batteries {
         if let Some((c_now, c_full)) = bat.charge_uah() {
             total_charge_uah += match status {
@@ -482,25 +545,52 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
         }
         if let Some(c) = bat.current_now.filter(|&c| c > 0) {
             total_current_ua += u128::from(c);
+        } else if bat.raw_status == active_raw {
+            charge_rates_complete = false;
         }
     }
-    if charge_complete && total_charge_uah > 0 && total_current_ua >= 1_000 {
+    if charge_complete
+        && charge_rates_complete
+        && total_charge_uah > 0
+        && total_current_ua >= 1_000
+    {
         let hours = total_charge_uah as f64 / total_current_ua as f64;
         if hours > 0.0 && hours < 100.0 {
-            return Some((hours * 60.0).round().max(1.0) as u32);
+            return Some((hours * 60.0).round().clamp(1.0, 6_000.0) as u32);
         }
     }
 
     None
 }
 
+/// Aggregates total charge or discharge power in milliwatts across `batteries`.
+///
+/// Omits the reading when idle/full, when batteries have conflicting charge/discharge
+/// directions, when any battery in the active direction lacks a rate, or when total
+/// power is below 100 mW (`100_000` µW).
 fn aggregate_power_mw(batteries: &[RawBattery], status: BatteryStatus) -> Option<u32> {
     if !matches!(status, BatteryStatus::Charging | BatteryStatus::Discharging) {
         return None;
     }
+    if status == BatteryStatus::Charging
+        && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging)
+    {
+        return None;
+    }
+    let active_raw = match status {
+        BatteryStatus::Charging => RawStatus::Charging,
+        BatteryStatus::Discharging => RawStatus::Discharging,
+        _ => return None,
+    };
+    if batteries
+        .iter()
+        .any(|b| b.raw_status == active_raw && b.power_uw().is_none())
+    {
+        return None;
+    }
     let total_uw: u128 = batteries.iter().filter_map(RawBattery::power_uw).sum();
     if total_uw >= 100_000 {
-        Some((total_uw / 1_000).min(u128::from(u32::MAX)) as u32)
+        u32::try_from((total_uw / 1_000).min(u128::from(u32::MAX))).ok()
     } else {
         None
     }
@@ -710,5 +800,162 @@ mod tests {
         );
         let updated = reader.poll(t0 + POLL_INTERVAL).flatten().unwrap();
         assert_eq!(updated.percent, 85);
+    }
+
+    #[test]
+    fn usb_pd_supply_counts_as_ac_online() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "ucsi-source-psy-1", &[("type", "USB_PD"), ("online", "1")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Not charging"),
+                ("capacity", "80"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.status, BatteryStatus::PluggedIn);
+        assert!(info.charge_inhibited);
+    }
+
+    #[test]
+    fn offline_mains_with_not_charging_does_not_report_plugged_in() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "0")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Not charging"),
+                ("capacity", "55"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.status, BatteryStatus::Discharging);
+        assert!(!info.charge_inhibited);
+    }
+
+    #[test]
+    fn weak_charger_discharging_with_rate_preserves_low_warning_and_time() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("capacity", "10"),
+                ("energy_now", "5000000"),
+                ("energy_full", "50000000"),
+                ("power_now", "5000000"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.status, BatteryStatus::Discharging);
+        assert!(!info.charge_inhibited);
+        assert!(info.is_low());
+        assert_eq!(info.time_remaining_mins, Some(60));
+        assert_eq!(info.power_mw, Some(5_000));
+    }
+
+    #[test]
+    fn two_discharging_batteries_with_missing_rate_omit_time_and_power() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "0")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("energy_now", "20000000"),
+                ("energy_full", "50000000"),
+                ("power_now", "10000000"),
+            ],
+        );
+        write_supply(
+            tmp.path(),
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("energy_now", "20000000"),
+                ("energy_full", "50000000"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.status, BatteryStatus::Discharging);
+        assert_eq!(info.time_remaining_mins, None);
+        assert_eq!(info.power_mw, None);
+    }
+
+    #[test]
+    fn mixed_charging_and_discharging_batteries_omit_time_and_power() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Charging"),
+                ("energy_now", "20000000"),
+                ("energy_full", "50000000"),
+                ("power_now", "15000000"),
+            ],
+        );
+        write_supply(
+            tmp.path(),
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("energy_now", "30000000"),
+                ("energy_full", "50000000"),
+                ("power_now", "5000000"),
+            ],
+        );
+        let info = read_from(tmp.path()).expect("battery reading");
+        assert_eq!(info.status, BatteryStatus::Charging);
+        assert_eq!(info.time_remaining_mins, None);
+        assert_eq!(info.power_mw, None);
+    }
+
+    #[test]
+    fn seen_battery_recovers_after_transient_empty_reading() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[("type", "Battery"), ("present", "1"), ("status", "Discharging"), ("capacity", "70")],
+        );
+        let mut reader = Battery::with_root(tmp.path().to_path_buf());
+        let t0 = Instant::now();
+        assert!(reader.poll(t0).flatten().is_some());
+
+        // Simulate transient absence (e.g. during resume).
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[("type", "Battery"), ("present", "0"), ("status", "Unknown"), ("capacity", "0")],
+        );
+        assert_eq!(reader.poll(t0 + POLL_INTERVAL), Some(None));
+        assert_eq!(reader.deadline(t0 + POLL_INTERVAL), Some(t0 + POLL_INTERVAL * 2));
+
+        // Battery returns on the next poll.
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[("type", "Battery"), ("present", "1"), ("status", "Discharging"), ("capacity", "68")],
+        );
+        let recovered = reader.poll(t0 + POLL_INTERVAL * 2).flatten().unwrap();
+        assert_eq!(recovered.percent, 68);
     }
 }

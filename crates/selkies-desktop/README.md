@@ -37,7 +37,8 @@ people reach for in a multi-application container:
   active window, middle click to close, a right-click menu with minimize,
   maximize and close, and wheel scrolling to cycle windows.
 * **Clock** with a calendar popup, **volume** control for the PulseAudio
-  sink that Selkies streams, and a **show desktop** button.
+  sink that Selkies streams, a **battery** status indicator when system
+  batteries are present, and a **show desktop** button.
 * **Wallpaper** layer: an image of the user's choosing over a solid color or
   a dithered gradient, the Selkies logo centered on black by default, and
   the `~/Desktop` folder's launchers, folders, and files, which open on a
