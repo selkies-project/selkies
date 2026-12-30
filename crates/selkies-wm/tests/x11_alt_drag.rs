@@ -39,9 +39,12 @@ const HEIGHT: u16 = 768;
 const XK_CAPS_LOCK: u32 = 0xffe5;
 const XK_ALT_L: u32 = 0xffe9;
 
+/// A throwaway X server, stopped when the test ends.
 struct Xvfb(Child);
 
 impl Drop for Xvfb {
+    /// Ended with SIGTERM, on which it removes its lock and socket, so its display number is
+    /// free for the next run.
     fn drop(&mut self) {
         if let Ok(pid) = i32::try_from(self.0.id()) {
             // SAFETY: kill has no memory preconditions; the pid is our own unreaped child.
@@ -58,6 +61,7 @@ impl Drop for Xvfb {
     }
 }
 
+/// The process holding display `number`'s lock, if one does.
 fn lock_holder(number: u32) -> Option<i32> {
     std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
         .ok()?
@@ -66,6 +70,9 @@ fn lock_holder(number: u32) -> Option<i32> {
         .ok()
 }
 
+/// `Xvfb` on PATH, on a display number no running server holds, and its display name. A lock
+/// whose process is gone is the server's to clear; a number another server takes first is
+/// passed over, as the lock names that server rather than this one.
 fn xvfb() -> (Xvfb, String) {
     // SAFETY: kill with signal 0 only checks that the process exists.
     let held = |number| lock_holder(number).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
@@ -100,14 +107,17 @@ fn xvfb() -> (Xvfb, String) {
     panic!("no display number from 160 yielded an Xvfb of this test's own");
 }
 
+/// An X11 test client with XTEST input injection and recorded `ButtonPress` delivery.
 struct Client {
     conn: RustConnection,
     root: Window,
     atoms: Atoms,
+    /// `ButtonPress` event windows observed on this connection since the last drain.
     button_presses: RefCell<Vec<Window>>,
 }
 
 impl Client {
+    /// Connects to `display` and interns the WM atoms used by the assertions.
     fn connect(display: &str) -> Self {
         let (conn, screen) = x11rb::connect(Some(display)).expect("connect");
         let root = conn.setup().roots[screen].root;
@@ -120,6 +130,7 @@ impl Client {
         }
     }
 
+    /// Drains queued X11 events and records any `ButtonPress` event windows.
     fn drain_events(&self) {
         while let Some(event) = self.conn.poll_for_event().expect("events") {
             if let Event::ButtonPress(e) = event {
@@ -128,16 +139,19 @@ impl Client {
         }
     }
 
+    /// Drains queued events and clears the recorded `ButtonPress` list.
     fn clear_button_presses(&self) {
         self.drain_events();
         self.button_presses.borrow_mut().clear();
     }
 
+    /// Drains queued events and returns all recorded `ButtonPress` event windows.
     fn take_button_presses(&self) -> Vec<Window> {
         self.drain_events();
         std::mem::take(&mut *self.button_presses.borrow_mut())
     }
 
+    /// Polls `done` every 20 ms until it returns `true` or `timeout` elapses.
     fn until(&self, timeout: Duration, done: impl Fn(&Client) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -152,6 +166,7 @@ impl Client {
         }
     }
 
+    /// Reads a single `WINDOW` property on the root window.
     fn root_window(&self, atom: u32) -> Option<Window> {
         self.conn
             .get_property(false, self.root, atom, AtomEnum::WINDOW, 0, 1)
@@ -162,10 +177,12 @@ impl Client {
             .next()
     }
 
+    /// Returns `_NET_ACTIVE_WINDOW` from the root window, if set.
     fn active(&self) -> Option<Window> {
         self.root_window(self.atoms._NET_ACTIVE_WINDOW)
     }
 
+    /// Returns the window that currently holds X11 input focus.
     fn input_focus(&self) -> Window {
         self.conn
             .get_input_focus()
@@ -175,6 +192,7 @@ impl Client {
             .focus
     }
 
+    /// Returns the reparented frame window of `window`.
     fn frame_window(&self, window: Window) -> Window {
         self.conn
             .query_tree(window)
@@ -184,6 +202,7 @@ impl Client {
             .parent
     }
 
+    /// Returns the `(x, y, width, height)` geometry of `window`'s reparented frame.
     fn frame(&self, window: Window) -> (i32, i32, i32, i32) {
         let frame = self.frame_window(window);
         let g = self
@@ -200,6 +219,7 @@ impl Client {
         )
     }
 
+    /// Creates, names, disables decorations on, maps, and waits for focus on a CSD window.
     fn map_csd(&self, name: &str, at: (i16, i16), width: u16, height: u16) -> Window {
         let window = self.conn.generate_id().expect("id");
         self.conn
@@ -263,6 +283,7 @@ impl Client {
         window
     }
 
+    /// Looks up the X11 keycode whose first keysym matches `target_keysym`.
     fn keycode_for(&self, target_keysym: u32) -> u8 {
         let setup = self.conn.setup();
         let min = setup.min_keycode;
@@ -282,6 +303,7 @@ impl Client {
         panic!("no keycode found for keysym {target_keysym:#x}");
     }
 
+    /// Injects a synthetic key press or release via XTEST.
     fn fake_key(&self, keycode: u8, pressed: bool) {
         let kind = if pressed {
             xproto::KEY_PRESS_EVENT
@@ -294,6 +316,7 @@ impl Client {
         self.conn.flush().expect("flush");
     }
 
+    /// Injects a synthetic root-coordinate pointer motion event via XTEST.
     fn fake_motion(&self, x: i32, y: i32) {
         self.conn
             .xtest_fake_input(
@@ -309,6 +332,7 @@ impl Client {
         self.conn.flush().expect("flush");
     }
 
+    /// Injects a synthetic pointer button press or release at `(x, y)` via XTEST.
     fn fake_button(&self, button: u8, pressed: bool, x: i32, y: i32) {
         let kind = if pressed {
             xproto::BUTTON_PRESS_EVENT
@@ -329,6 +353,7 @@ impl Client {
         self.conn.flush().expect("flush");
     }
 
+    /// Queries the current root pointer modifier and button mask.
     fn pointer_mask(&self) -> KeyButMask {
         self.conn
             .query_pointer(self.root)
@@ -338,6 +363,7 @@ impl Client {
             .mask
     }
 
+    /// Returns `frame`'s index in the root window's bottom-to-top stacking order.
     fn stack_index(&self, frame: Window) -> usize {
         self.conn
             .query_tree(self.root)
@@ -351,6 +377,7 @@ impl Client {
     }
 }
 
+/// Starts the X11 window manager on `display` and waits until `_NET_SUPPORTING_WM_CHECK` appears.
 fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHandle {
     let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(display))));
     let control = SessionControl::new(SessionPolicy {
@@ -372,6 +399,8 @@ fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHand
     manager
 }
 
+/// Verifies `A-Left` move (held and momentary `Alt`), `A-Right` resize, and `A-Middle` lower
+/// on a `ButtonPress`-selecting CSD window, ensuring consumed presses never reach the client.
 #[test]
 fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
     let (_server, display) = xvfb();
@@ -521,6 +550,8 @@ fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
     manager.stop();
 }
 
+/// Verifies that a plain left click on a background `ButtonPress`-selecting window still
+/// focuses, raises, and replays the click to the client when `CapsLock` is engaged.
 #[test]
 fn plain_click_focuses_raises_and_replays_with_caps_lock_on() {
     let (_server, display) = xvfb();
