@@ -36,9 +36,9 @@ fn display(name: &str) -> Option<String> {
         return Some("primary".to_owned());
     }
     let number = name.strip_prefix("display").unwrap_or(&name);
-    let first = number.bytes().next()?;
     let digits = number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit());
-    (digits && (b'2'..=b'9').contains(&first)).then(|| format!("display{number}"))
+    let named = digits && !number.starts_with('0') && !matches!(number, "" | "1");
+    named.then(|| format!("display{number}"))
 }
 
 impl Keyword {
@@ -319,7 +319,20 @@ mod tests {
                 "display22",
                 right,
             ),
-            ("https://desk/#display12", "https://desk/", "primary", None),
+            (
+                "https://desk/#display10",
+                "https://desk/",
+                "display10",
+                None,
+            ),
+            (
+                "https://desk/?display=19",
+                "https://desk/",
+                "display19",
+                None,
+            ),
+            ("https://desk/#display02", "https://desk/", "primary", None),
+            ("https://desk/#display", "https://desk/", "primary", None),
             (
                 "https://desk/#display3-shared",
                 "https://desk/?role=viewer",
