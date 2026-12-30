@@ -5,13 +5,17 @@
  */
 
 /**
- * What a click under Control or Shift puts on the wire when the modifier's
- * keydown has not gone out. On Windows a physical left Control waits 100 ms
- * for the right Alt that would make it AltGr, and a click inside that wait
- * sends the Control first, once. A trusted primary press or release reporting
- * Control or Shift that the session does not hold carries them around itself
- * alone, so nothing stays held; AltGr's Control, a pen, a secondary button,
- * and an untrusted click carry nothing.
+ * What a click or drag under Control, Alt, or Shift puts on the wire when the
+ * modifier's keydown has not gone out. On Windows a physical left Control waits
+ * 100 ms for the right Alt that would make it AltGr, and a click inside that
+ * wait sends the Control first, once. Control and Shift on a trusted primary
+ * press or release wrap around that transition alone, so nothing stays held.
+ * Alt (when not AltGr, a non-Alt level shift, or an unmapped Apple Option) on
+ * a trusted primary, middle, or secondary press or entered drag is held across
+ * motion until release, blur, physical Alt keyup, or motion with altKey false,
+ * and wraps around a standalone release when not already held. AltGr's Control,
+ * a pen, a back or forward button, a secondary button with Control alone, and
+ * an untrusted click carry nothing.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -29,10 +33,14 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 }
 
 const CONTROL_L = 0xffe3;
+const ALT_L = 0xffe9;
 const SHIFT_L = 0xffe1;
 const ISO_LEVEL3_SHIFT = 0xfe03;
+const MODE_SWITCH = 0xff7e;
 const CONTROL_DOWN = `kd,${CONTROL_L}`;
 const CONTROL_UP = `ku,${CONTROL_L}`;
+const ALT_DOWN = `kd,${ALT_L}`;
+const ALT_UP = `ku,${ALT_L}`;
 const SHIFT_DOWN = `kd,${SHIFT_L}`;
 const SHIFT_UP = `ku,${SHIFT_L}`;
 
@@ -108,6 +116,18 @@ function setWindowsPlatform(): void {
     });
 }
 
+function setMacPlatform(): void {
+    Object.defineProperty(globalThis, 'navigator', {
+        value: {
+            platform: 'MacIntel',
+            userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0',
+            maxTouchPoints: 0,
+        } satisfies StandIn<Navigator>,
+        configurable: true,
+        writable: true,
+    });
+}
+
 function makeInput(): { input: Input; sent: string[] } {
     timers = [];
     lockedElement = null;
@@ -157,6 +177,8 @@ interface PointerOpts {
     omitGetModifierState?: boolean;
     movementX?: number;
     movementY?: number;
+    clientX?: number;
+    clientY?: number;
 }
 
 function pointerEvent(type: string, o: PointerOpts = {}): PointerEvent {
@@ -170,10 +192,10 @@ function pointerEvent(type: string, o: PointerOpts = {}): PointerEvent {
     return standIn<PointerEvent>({
         type,
         target: element,
-        clientX: 10,
-        clientY: 20,
-        screenX: 10,
-        screenY: 20,
+        clientX: o.clientX ?? 10,
+        clientY: o.clientY ?? 20,
+        screenX: o.clientX ?? 10,
+        screenY: o.clientY ?? 20,
         button: o.button ?? 0,
         buttons: o.buttons ?? (type.endsWith('down') ? 1 : 0),
         movementX: o.movementX ?? 0,
@@ -365,6 +387,192 @@ const same = (a: string[], b: string[]): boolean => JSON.stringify(a) === JSON.s
         same(out, [CONTROL_DOWN, 'm2,4,-2,1,0', CONTROL_UP]),
         out.join(' '),
     );
+}
+
+// 8. Lost Alt keydown holds Alt_L across press, drag motion, and release for primary, middle, and secondary buttons.
+{
+    const { input, sent } = makeInput();
+    for (const [label, button, domButtons, mask] of [
+        ['primary', 0, 1, 1],
+        ['middle', 1, 4, 2],
+        ['secondary', 2, 2, 4],
+    ] as const) {
+        sent.length = 0;
+        input._mouseButtonMovement(pointerEvent('mousedown', { button, buttons: domButtons, alt: true, trusted: true }));
+        now += 20;
+        input._mouseButtonMovement(pointerEvent('mousemove', { button: 0, buttons: domButtons, alt: true, trusted: true, clientX: 30, clientY: 40 }));
+        const heldDuringDrag = Object.values(input._keyDownList).includes(ALT_L);
+        now += 20;
+        input._mouseButtonMovement(pointerEvent('mouseup', { button, buttons: 0, alt: true, trusted: true, clientX: 30, clientY: 40 }));
+        const out = wire(sent);
+        check(
+            `lost Alt keydown holds Alt_L across ${label} press, drag motion, and release`,
+            heldDuringDrag &&
+                same(out, [
+                    ALT_DOWN, `m,10,20,${mask},0`,
+                    `m,30,40,${mask},0`,
+                    'm,30,40,0,0', ALT_UP,
+                ]) && Object.keys(input._keyDownList).length === 0,
+            out.join(' '),
+        );
+    }
+
+    // Secondary button with Ctrl+Alt wraps only Alt_L (Control stays excluded on non-primary buttons).
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 2, buttons: 2, ctrl: true, alt: true, trusted: true }));
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mouseup', { button: 2, buttons: 0, ctrl: true, alt: true, trusted: true }));
+    const rightCtrlAlt = wire(sent);
+    check(
+        'lost Ctrl+Alt on secondary button wraps only Alt_L and not Control_L',
+        same(rightCtrlAlt, [ALT_DOWN, 'm,10,20,4,0', 'm,10,20,0,0', ALT_UP]),
+        rightCtrlAlt.join(' '),
+    );
+
+    // Mid-drag blur (releaseInput), physical Alt keyup, and Alt-up motion each release synthesized Alt_L cleanly.
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, alt: true, trusted: true }));
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mousemove', { button: 0, buttons: 1, alt: true, trusted: true, clientX: 25, clientY: 35 }));
+    input.releaseInput();
+    const blurOut = wire(sent);
+    check(
+        'blur/releaseInput mid-drag releases synthesized Alt_L and pointer state',
+        same(blurOut, [ALT_DOWN, 'm,10,20,1,0', 'm,25,35,1,0', ALT_UP, 'm,25,35,0,0']) &&
+            Object.keys(input._keyDownList).length === 0 && input.buttonMask === 0,
+        blurOut.join(' '),
+    );
+
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, alt: true, trusted: true }));
+    now += 20;
+    input._handleKeyUp(keyEvent('keyup', 'AltLeft', 'Alt', { alt: false }));
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mouseup', { button: 0, buttons: 0, alt: false, trusted: true }));
+    const keyupOut = wire(sent);
+    check(
+        'physical Alt keyup mid-drag releases synthesized Alt_L before mouseup',
+        same(keyupOut, [ALT_DOWN, 'm,10,20,1,0', ALT_UP, 'm,10,20,0,0']) &&
+            Object.keys(input._keyDownList).length === 0,
+        keyupOut.join(' '),
+    );
+
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, alt: true, trusted: true }));
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mousemove', { button: 0, buttons: 1, alt: false, trusted: true, clientX: 30, clientY: 40 }));
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mouseup', { button: 0, buttons: 0, alt: false, trusted: true, clientX: 30, clientY: 40 }));
+    const altUpMoveOut = wire(sent);
+    check(
+        'motion reporting altKey=false mid-drag releases synthesized Alt_L',
+        same(altUpMoveOut, [ALT_DOWN, 'm,10,20,1,0', ALT_UP, 'm,30,40,1,0', 'm,30,40,0,0']) &&
+            Object.keys(input._keyDownList).length === 0,
+        altUpMoveOut.join(' '),
+    );
+
+    // Drag crossing from another display (no mousedown seen) holds Alt_L while dragging and releases on mouseup.
+    sent.length = 0;
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mousemove', { button: 0, buttons: 1, alt: true, trusted: true, clientX: 30, clientY: 40 }));
+    now += 20;
+    input._mouseButtonMovement(pointerEvent('mouseup', { button: 0, buttons: 0, alt: true, trusted: true, clientX: 30, clientY: 40 }));
+    const crossDisplayDragOut = wire(sent);
+    check(
+        'drag entering display with altKey=true holds Alt_L until release',
+        same(crossDisplayDragOut, [ALT_DOWN, 'm,30,40,1,0', 'm,30,40,0,0', ALT_UP]) &&
+            Object.keys(input._keyDownList).length === 0,
+        crossDisplayDragOut.join(' '),
+    );
+
+    // Back/forward button (button 3, mask 8), untrusted Alt click, and AltGraph do not wrap Alt_L.
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 3, buttons: 8, alt: true, trusted: true }));
+    input._mouseButtonMovement(pointerEvent('mouseup', { button: 3, buttons: 0, alt: true, trusted: true }));
+    const backOut = wire(sent);
+    check(
+        'back mouse button (mask 8) does not wrap Alt_L',
+        same(backOut, ['m,10,20,8,0', 'm,10,20,0,0']),
+        backOut.join(' '),
+    );
+
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 2, buttons: 2, alt: true, trusted: false }));
+    const untrustedAlt = wire(sent);
+    check(
+        'untrusted secondary Alt click does not wrap Alt_L',
+        same(untrustedAlt, ['m,10,20,4,0']),
+        untrustedAlt.join(' '),
+    );
+
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 2, buttons: 2, alt: true, altGraph: true, trusted: true }));
+    const altGrRight = wire(sent);
+    check(
+        'AltGraph secondary click does not wrap Alt_L',
+        same(altGrRight, ['m,10,20,4,0']),
+        altGrRight.join(' '),
+    );
+}
+
+// 9. Already-held Alt or non-Alt level shift in _altKeysymByCode does not synthesize duplicate or spurious Alt_L.
+{
+    const { input, sent } = makeInput();
+    input._handleKeyDown(keyEvent('keydown', 'AltLeft', 'Alt', { alt: true }));
+    sent.length = 0;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 2, buttons: 2, alt: true, trusted: true }));
+    input._mouseButtonMovement(pointerEvent('mouseup', { button: 2, buttons: 0, alt: true, trusted: true }));
+    const heldOut = wire(sent);
+    check(
+        'held AltLeft click sends pointer packets without duplicate Alt_L wrapping',
+        same(heldOut, ['m,10,20,4,0', 'm,10,20,0,0']),
+        heldOut.join(' '),
+    );
+
+    // A non-Alt level shift (e.g., Mode_switch) held in _altKeysymByCode without AltGraph flag must not wrap Alt_L.
+    const levelShift = makeInput();
+    levelShift.input._altKeysymByCode.set('AltRight', MODE_SWITCH);
+    levelShift.input._keyDownList['AltRight'] = MODE_SWITCH;
+    levelShift.input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, alt: true, trusted: true }));
+    const levelOut = wire(levelShift.sent);
+    check(
+        'non-Alt level shift in _altKeysymByCode does not wrap Alt_L',
+        same(levelOut, ['m,10,20,1,0']),
+        levelOut.join(' '),
+    );
+}
+
+// 10. macOS Option is only wrapped as Alt_L when Input.macOptionAsAlt is enabled.
+{
+    try {
+        const { input, sent } = makeInput();
+        setMacPlatform();
+
+        Input.macOptionAsAlt = false;
+        input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, alt: true, trusted: true }));
+        input._mouseButtonMovement(pointerEvent('mouseup', { button: 0, buttons: 0, alt: true, trusted: true }));
+        const unmappedMac = wire(sent);
+        check(
+            'macOS Option click with macOptionAsAlt=false does not wrap Alt_L',
+            same(unmappedMac, ['m,10,20,1,0', 'm,10,20,0,0']),
+            unmappedMac.join(' '),
+        );
+
+        sent.length = 0;
+        Input.macOptionAsAlt = true;
+        input._mouseButtonMovement(pointerEvent('mousedown', { button: 2, buttons: 2, alt: true, trusted: true }));
+        input._mouseButtonMovement(pointerEvent('mouseup', { button: 2, buttons: 0, alt: true, trusted: true }));
+        const mappedMac = wire(sent);
+        check(
+            'macOS Option click with macOptionAsAlt=true holds Alt_L across press and release',
+            same(mappedMac, [ALT_DOWN, 'm,10,20,4,0', 'm,10,20,0,0', ALT_UP]) &&
+                Object.keys(input._keyDownList).length === 0,
+            mappedMac.join(' '),
+        );
+    } finally {
+        Input.macOptionAsAlt = false;
+        setWindowsPlatform();
+    }
 }
 
 process.exit(failed === 0 ? 0 : 1);
