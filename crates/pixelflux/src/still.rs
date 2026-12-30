@@ -414,7 +414,8 @@ impl StillRefresh {
 
     /// Hand over a finished refresh's tiles that no damage reached since, covering their
     /// blocks, the last of them saying it ends the refresh; the blocks of the others are dirty
-    /// again.
+    /// again. Planning clears each dirty bit and only one refresh can be in flight, so a
+    /// dirty block changed after the read, even when the frame counter wrapped.
     fn collect(&mut self, w: u16, h: u16, out: &mut Vec<StillUpdate>) {
         let Some(done) = self
             .ready
@@ -447,7 +448,7 @@ impl StillRefresh {
         };
         for (rect, png) in tiles {
             let blocks: Vec<usize> = self.blocks(rect).collect();
-            if blocks.iter().any(|&i| self.changed_at[i] > done.stamp) {
+            if blocks.iter().any(|&i| self.dirty[i]) {
                 blocks.iter().for_each(|&i| self.dirty[i] = true);
                 continue;
             }
@@ -1110,6 +1111,44 @@ mod tests {
         let rest = still.frame(w, h, Some(&[]), pixels_of(&b, w), false, t);
         let resent = tiles_of(&rest, &b, w);
         assert_eq!(area(&sent) + area(&resent), (w * h) as u32);
+    }
+
+    #[test]
+    fn damage_after_the_frame_counter_wraps_keeps_an_old_tile_off_the_screen() {
+        let mut still = StillRefresh {
+            stamp: u32::MAX,
+            ..StillRefresh::default()
+        };
+        still.restart(W, H);
+        let t = Instant::now();
+        let a = picture(1);
+        still.refresh(pixels(&a).unwrap(), t + STILL_AFTER);
+        still.settle();
+        let t = t + STILL_AFTER;
+        let change = [rect(0, 0, 1, 1)];
+        assert!(still.frame(W, H, Some(&change), None, false, t).is_empty());
+        let mut b = a;
+        b[0] ^= 1;
+        let t = t + REFRESH_EVERY;
+        still.frame(W, H, Some(&[]), pixels(&b), false, t);
+        still.settle();
+        let updates = still.frame(W, H, Some(&[]), None, false, t);
+        assert_eq!(area(&tiles(&updates, &b)), (W * H) as u32);
+    }
+
+    #[test]
+    fn a_tile_read_after_the_counter_wraps_can_cover_unchanged_blocks() {
+        let mut still = StillRefresh {
+            stamp: u32::MAX,
+            ..StillRefresh::default()
+        };
+        still.restart(W, H);
+        let a = picture(1);
+        let t = Instant::now() + STILL_AFTER;
+        still.frame(W, H, Some(&[]), pixels(&a), false, t);
+        still.settle();
+        let updates = still.frame(W, H, Some(&[]), None, false, t);
+        assert_eq!(area(&tiles(&updates, &a)), (W * H) as u32);
     }
 
     #[test]
