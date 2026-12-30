@@ -890,6 +890,8 @@ let reconnectingInPlace = false;
  * starting, and a reconnect they ended would have that MODE show the notice.
  */
 let modeSinceOpen = false;
+/** Whether this page's opening words, its SETTINGS among them, are out on the current socket. */
+let greeted = false;
 let reconnectNoticeTimer: number | null = null;
 let carriedPipelines: { toggled: Set<unknown>; video: boolean; audio: boolean; microphone: boolean; webcam: boolean; } | null = null;
 let heldInput: { message: string; at: number }[] = [];
@@ -5910,13 +5912,15 @@ function holdInput(message: string): boolean {
 }
 
 /**
- * Sends the input held through a reconnect in place on the new socket, right
- * behind its SETTINGS, and stops holding. Input held past INPUT_HOLD_MS is
- * dropped, except a key's release, which can only let go of what the server
- * still holds.
+ * Sends the input held through a reconnect in place on the new socket, behind
+ * its SETTINGS and once its MODE has come, and stops holding: a socket the
+ * server turns away as it opens, as one that comes back too soon, would take
+ * the input with it. Input held past INPUT_HOLD_MS is dropped, except a key's
+ * release, which can only let go of what the server still holds.
  * @returns
  */
 function flushHeldInput(): void {
+  if (!greeted || !modeSinceOpen) return;
   const held = heldInput;
   heldInput = [];
   inputHeldSince = 0;
@@ -6000,7 +6004,8 @@ const initializeInput = (): void => {
   let inputInstance;
   const websocketSendInput = (message: string): void => {
     if (holdInput(message)) return;
-    if (websocket && websocket.readyState === WebSocket.OPEN) {
+    // Too late to be held, it is not to overtake what is, on a socket not taken yet.
+    if (websocket && websocket.readyState === WebSocket.OPEN && (modeSinceOpen || !inputHeldSince)) {
       websocket.send(message);
     } else {
       console.warn("initializeInput: WebSocket not open, cannot send input message:", message);
@@ -9764,6 +9769,7 @@ class WorkerWebSocket {
     socketOpenedAt = performance.now();
     reconnectUnopened = 0;
     initialSettingsSent = false;
+    greeted = false;
     // Each connection starts over: the server registers it by the start
     // policy, applied here again by its first server_settings payload. A
     // reconnect in place keeps what the user chose (`resumeCarriedPipelines`).
@@ -9939,6 +9945,7 @@ class WorkerWebSocket {
     taggedClipboardFetch.armLegacyWindow(5000);
     websocket!.send('cr');
     console.log('[websockets] Sent initial clipboard request (cr) to server (cache-only).');
+    greeted = true;
     flushHeldInput();
 
     if (metricsIntervalId === null) {
@@ -10519,6 +10526,7 @@ class WorkerWebSocket {
       if (event.data === 'MODE websockets') {
         const inputKept = inputInitialized;
         modeSinceOpen = true;
+        flushHeldInput();
         clientMode = 'websockets';
         console.log('[websockets] Switched to websockets mode.');
         status = 'initializing';

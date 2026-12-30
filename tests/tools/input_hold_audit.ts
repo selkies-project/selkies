@@ -13,7 +13,8 @@
  * of a key, a button, a finger, or a gamepad's control whose press is among what was held
  * is held too, since the press goes out and would stay down without it (the
  * server lets a silent pad go only once it had a heartbeat of it); nothing else
- * is.
+ * is. It goes out behind the page's opening words and the server's MODE, in
+ * whichever order the two come, so a socket turned away as it opened takes none.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -36,11 +37,14 @@ const core = readSource(CORE);
 const load: unknown = vm.runInThisContext(`(function (performance, sent) {
   const INPUT_HOLD_MS = 2000;
   const websocket = { send: (message) => { sent.push(message); } };
-  let heldInput = [], inputHeldSince = performance.now();
+  let heldInput = [], inputHeldSince = performance.now(), greeted = false, modeSinceOpen = false;
   ${declaration(core, 'endsHeldPress')}
   ${declaration(core, 'holdInput')}
   ${declaration(core, 'flushHeldInput')}
-  return { hold: holdInput, flush: flushHeldInput };
+  const greet = () => { greeted = true; flushHeldInput(); };
+  const mode = () => { modeSinceOpen = true; flushHeldInput(); };
+  const refused = () => { greeted = modeSinceOpen = false; inputHeldSince = performance.now(); };
+  return { hold: holdInput, greet, mode, refused };
 })`);
 if (typeof load !== 'function') throw new Error('the core holds no input');
 const holding = load;
@@ -53,12 +57,24 @@ function goesOut(back: number, ...typed: readonly (readonly [number, string])[])
   const sent: string[] = [];
   const clock = { at: 1000, now(): number { return this.at; } };
   const input: unknown = Reflect.apply(holding, undefined, [clock, sent]);
-  const { hold, flush } = fields(input);
-  if (typeof hold !== 'function' || typeof flush !== 'function') throw new Error('the core holds no input');
+  const { hold, greet, mode } = fields(input);
+  if (typeof hold !== 'function' || typeof greet !== 'function' || typeof mode !== 'function') throw new Error('the core holds no input');
   for (const [at, message] of typed) { clock.at = 1000 + at; Reflect.apply(hold, undefined, [message]); }
   clock.at = 1000 + back;
-  Reflect.apply(flush, undefined, []);
+  Reflect.apply(greet, undefined, []);
+  Reflect.apply(mode, undefined, []);
   return sent;
+}
+
+/** What has gone out after each step of the page's opening words, the server's MODE and its refusal, with a key pressed before them and one after a refusal. */
+function turnedAway(...steps: readonly ('greet' | 'mode' | 'refused')[]): string[] {
+  const sent: string[] = [];
+  const input: unknown = Reflect.apply(holding, undefined, [{ now: (): number => 1000 }, sent]);
+  const { hold, ...rest } = fields(input);
+  if (typeof hold !== 'function') throw new Error('the core holds no input');
+  const step = (name: string): void => { const f = rest[name]; if (typeof f !== 'function') throw new Error(name); Reflect.apply(f, undefined, []); };
+  Reflect.apply(hold, undefined, ['kd,97']);
+  return steps.map((name) => { step(name); if (name === 'refused') Reflect.apply(hold, undefined, ['kd,98']); return sent.join(' '); });
 }
 
 check('typed in the gap, everything goes out in order',
@@ -78,6 +94,11 @@ check('a key pressed and let go after them is not held, nor motion with no butto
   goesOut(2500, [1900, 'm,10,10,0,0'], [2100, 'kd,98'], [2200, 'ku,98'], [2300, 'm,50,50,0,0'], [2400, 'm,50,50,1,0']), ['m,10,10,0,0']);
 check('a press too old to go out leaves only its release, which lets go of nothing',
   goesOut(4500, [1900, 'kd,97'], [2100, 'ku,97']), ['ku,97']);
+
+check('a socket turned away before its MODE takes nothing, and the next takes all',
+  turnedAway('greet', 'refused', 'greet', 'mode'), ['', '', '', 'kd,97 kd,98']);
+check('and a MODE that comes before the page\'s opening words waits for them',
+  turnedAway('mode', 'greet'), ['', 'kd,97']);
 
 console.log(`[input-hold] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);
