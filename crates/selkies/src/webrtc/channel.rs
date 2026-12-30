@@ -244,11 +244,6 @@ impl ChannelTx {
         self.still.1.set_parts();
     }
 
-    /// The page can resume a still refresh after a newer change.
-    pub fn resume_still(&self) {
-        self.still.1.set_resume();
-    }
-
     /// Mark the page as laying still tiles over its video (`_still,1`) and start their writer,
     /// until the channel closes; once, which it returns. To a page that joins parts it sends them within a
     /// `StillWindow`; to another it sends a tile once the peer acknowledged everything the

@@ -11,7 +11,7 @@
 //! `/websockets` or `/ws`), attaches Basic or Token authentication credentials, configures
 //! `rustls` through [`crate::tls::build_rustls_client_config`] for `wss://` endpoints,
 //! negotiates Selkies wire capabilities (`_gz,1`, `_ping,1`, `_frag,1`, `_stillparts,1`,
-//! `_stillresume,1`, `_still,1`, `_pad,1`, `_audio,red,pcm`), sends the initial `SETTINGS,{...}` handshake payload followed by
+//! `_still,1`, `_pad,1`, `_audio,red,pcm`), sends the initial `SETTINGS,{...}` handshake payload followed by
 //! `START_VIDEO` and `START_AUDIO`, and spawns bounded background reader and writer tasks.
 
 use std::collections::VecDeque;
@@ -529,7 +529,6 @@ impl WsTransport {
             "_ping,1",
             "_frag,1",
             "_stillparts,1",
-            "_stillresume,1",
             "_still,1",
             "_pad,1",
             SOUND_TAKEN,
@@ -1924,8 +1923,8 @@ mod tests {
             assert_eq!(req.uri().path(), "/api/websockets");
 
             let mut received_texts = Vec::new();
-            // Read capability verbs + initial SETTINGS + START_VIDEO + START_AUDIO (11 text frames).
-            for _ in 0..11 {
+            // Read capability verbs + initial SETTINGS + START_VIDEO + START_AUDIO (10 text frames).
+            for _ in 0..10 {
                 let msg = ws
                     .next()
                     .await
@@ -2217,28 +2216,27 @@ mod tests {
 
         let server_seen = server_task.await.expect("server task finished cleanly");
         assert_eq!(
-            &server_seen[..8],
+            &server_seen[..7],
             [
                 "_gz,1",
                 "_ping,1",
                 "_frag,1",
                 "_stillparts,1",
-                "_stillresume,1",
                 "_still,1",
                 "_pad,1",
                 "_audio,red,pcm"
             ]
         );
-        assert!(server_seen[8].starts_with("SETTINGS,{"));
-        assert_eq!(server_seen[9], "START_VIDEO");
-        assert_eq!(server_seen[10], "START_AUDIO");
-        assert!(server_seen[11].starts_with("CLIENT_FRAME_ACK 42 0.0 "));
-        let ack_parts: Vec<&str> = server_seen[11].split(' ').collect();
+        assert!(server_seen[7].starts_with("SETTINGS,{"));
+        assert_eq!(server_seen[8], "START_VIDEO");
+        assert_eq!(server_seen[9], "START_AUDIO");
+        assert!(server_seen[10].starts_with("CLIENT_FRAME_ACK 42 0.0 "));
+        let ack_parts: Vec<&str> = server_seen[10].split(' ').collect();
         assert_eq!(
             ack_parts.len(),
             5,
             "unexpected ack shape: {}",
-            server_seen[11]
+            server_seen[10]
         );
         let sent_ms: f64 = ack_parts[3].parse().expect("parse sent_ms");
         assert!(
@@ -2247,7 +2245,7 @@ mod tests {
         );
         let received: u64 = ack_parts[4].parse().expect("parse received bytes");
         assert!(received > 0, "received binary byte count must be positive");
-        assert_eq!(server_seen[12], large_ctrl);
+        assert_eq!(server_seen[11], large_ctrl);
     }
 
     #[test]
@@ -2439,12 +2437,12 @@ mod tests {
                 .expect("accept ws handshake");
 
             let mut handshake = Vec::new();
-            for _ in 0..11 {
+            for _ in 0..10 {
                 let msg = ws.next().await.expect("handshake msg").expect("ok");
                 handshake.push(msg.as_text().expect("text").to_owned());
             }
-            assert_eq!(handshake[9], "START_VIDEO");
-            assert_eq!(handshake[10], "START_AUDIO");
+            assert_eq!(handshake[8], "START_VIDEO");
+            assert_eq!(handshake[9], "START_AUDIO");
 
             let padding = encode_padding_frame(64);
             let padding_len = padding.len() as u64;
@@ -2625,7 +2623,7 @@ mod tests {
                 .await
                 .expect("accept ws handshake");
 
-            for _ in 0..11 {
+            for _ in 0..10 {
                 let _ = ws.next().await.expect("handshake msg").expect("ok");
             }
 
@@ -2834,13 +2832,13 @@ mod tests {
                 assert_eq!(req.uri().query(), None);
 
                 // Read capabilities + initial SETTINGS + START_VIDEO + START_AUDIO.
-                let mut handshake = Vec::with_capacity(11);
-                for _ in 0..11 {
+                let mut handshake = Vec::with_capacity(8);
+                for _ in 0..10 {
                     let msg = ws.next().await.expect("handshake frame").expect("ok");
                     handshake.push(msg.as_text().expect("text frame").to_owned());
                 }
-                assert_eq!(handshake[9], "START_VIDEO");
-                assert_eq!(handshake[10], "START_AUDIO");
+                assert_eq!(handshake[8], "START_VIDEO");
+                assert_eq!(handshake[9], "START_AUDIO");
                 ws.send(Message::text("MODE websockets"))
                     .await
                     .expect("send MODE");

@@ -37,8 +37,8 @@
 //! a shared viewer too, which sends no `SETTINGS`. Its first word stands for the connection, since
 //! each change may restart the capture every page hears.
 //!
-//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_stillresume,1`,
-//! `_still,1`, `_audio,` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
+//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1`,
+//! `_audio,` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
 //! `SET_NATIVE_CURSOR_RENDERING,`; then the gamepad slot gate, the secure-input gate, the
@@ -800,10 +800,6 @@ impl Connection {
         if message == "_stillparts,1" {
             // The page joins the parts of a still tile's message.
             self.client.still_tiles.set_parts();
-            return Flow::Continue(());
-        }
-        if message == "_stillresume,1" {
-            self.client.still_tiles.set_resume();
             return Flow::Continue(());
         }
         if message == "_still,1" {

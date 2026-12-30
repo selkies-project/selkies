@@ -9812,7 +9812,6 @@ class WorkerWebSocket {
     // Pieces (0x09) of a large message are joined back before anything reads them.
     try { websocket!.send('_frag,1'); } catch (e) { /* handshake is best-effort */ }
     try { websocket!.send('_stillparts,1'); } catch (e) { /* handshake is best-effort */ }
-    try { websocket!.send('_stillresume,1'); } catch (e) { /* handshake is best-effort */ }
     try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
     // A shared viewer says so too: one page that does not has every page sent plain Opus.
     try { websocket!.send('_audio,red,pcm'); } catch (e) { /* handshake is best-effort */ }

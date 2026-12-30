@@ -15,12 +15,10 @@
 //! again, the rest of that tile can be dropped, even if its edges are still on screen. A page
 //! that joins no parts takes whole tiles, each once it took the one before.
 //!
-//! A page that also says `_stillresume,1` can clear a late tile where it changed and
-//! replace a cached image even if the stamp and coverage repeat. Only such a page
-//! joining parts, caught up before a change, gets the optional group of unchanged
-//! PNGs that can follow it ([`distribute`]). The change keeps its own end.
+//! A page joining parts, caught up before a change, can take an optional group of
+//! unchanged PNGs after it ([`distribute`]). The change keeps its own end.
 //!
-//! A page that can resume a saved refresh keeps its extra tiles behind new changes.
+//! The page keeps the extra tiles behind new changes.
 //! A clear brings the saved tiles it touches ahead of their replacements. The next
 //! saved tile gets a turn after at most two consecutive changes on a busy path.
 //! That lets a small edit pass the background after the initial change and still
@@ -95,8 +93,6 @@ struct Queue {
     passed: u8,
     /// The page joins parts.
     parts: bool,
-    /// The client also understands recovered tiles.
-    resume_capable: bool,
     /// An invalidation while the change is being distributed cancels its saved tiles.
     revision: u64,
     /// The refresh a tile of which went whole, until its end did.
@@ -190,9 +186,7 @@ pub(crate) fn distribute<T>(
     if !saved.is_empty() {
         for page in pages.iter().filter_map(queue) {
             let q = page.queue.lock();
-            // Joining parts alone says nothing about invalidation or texture reuse.
             if q.parts
-                && q.resume_capable
                 && q.follows
                 && q.saved.is_empty()
                 && q.tiles.is_empty()
@@ -353,12 +347,6 @@ impl StillTiles {
     /// The page joins parts of a tile's message (`_stillparts,1`).
     pub fn set_parts(&self) {
         self.queue.lock().parts = true;
-    }
-
-    /// The page can invalidate a delayed tile and replace a cached picture
-    /// even when the frame number and coverage repeat (`_stillresume,1`).
-    pub fn set_resume(&self) {
-        self.queue.lock().resume_capable = true;
     }
 
     pub fn parts(&self) -> bool {
@@ -808,7 +796,6 @@ mod tests {
     fn capable() -> StillTiles {
         let page = StillTiles::default();
         page.set_parts();
-        page.set_resume();
         page.reset();
         page
     }
@@ -827,18 +814,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_page_that_can_resume_and_join_parts_gets_the_background() {
-        let pages = [
-            StillTiles::default(),
-            StillTiles::default(),
-            StillTiles::default(),
-            capable(),
-        ];
-        pages[1].set_parts();
-        pages[2].set_resume();
-        for page in &pages {
-            page.reset();
-        }
+    fn only_a_page_that_joins_parts_gets_the_background() {
+        let pages = [StillTiles::default(), capable()];
+        pages[0].reset();
         distribute(
             &pages,
             &[tile(1, 0, false), tile(2, 16, true), tile(2, 32, false)],
@@ -847,21 +825,16 @@ mod tests {
                 assert!(!page.take(u, msg));
             },
         );
-        for page in &pages[..3] {
-            assert!(page.queue.lock().saved.is_empty());
-            assert!(!page.queue.lock().held.contains(&[0, 1]));
-            if page.parts() {
-                assert_eq!(joined(&rest(page, 50)), (vec![wire(1, 0, false)], vec![]));
-            } else {
-                assert_eq!(page.tile(), Some(wire(1, 0, false)));
-                assert!(page.tile().is_none());
-            }
-            // A later ordinary tile in the skipped area must still get through.
-            offer(page, &[tile(3, 16, false)]);
-            assert_eq!(page.queue.lock().tiles.len(), 1);
-        }
+        let whole = &pages[0];
+        assert!(whole.queue.lock().saved.is_empty());
+        assert!(!whole.queue.lock().held.contains(&[0, 1]));
+        assert_eq!(whole.tile(), Some(wire(1, 0, false)));
+        assert!(whole.tile().is_none());
+        // A later ordinary tile in the skipped area must still get through.
+        offer(whole, &[tile(3, 16, false)]);
+        assert_eq!(whole.tile(), Some(wire(3, 16, false)));
         assert_eq!(
-            joined(&rest(&pages[3], 50)),
+            joined(&rest(&pages[1], 50)),
             (
                 vec![wire(1, 0, false), wire(2, 16, true), wire(2, 32, false)],
                 vec![]

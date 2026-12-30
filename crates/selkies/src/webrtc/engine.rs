@@ -1637,12 +1637,6 @@ impl RtcEngine {
             }
             return;
         }
-        if msg == "_stillresume,1" {
-            if let Some(channel) = channel {
-                channel.resume_still();
-            }
-            return;
-        }
         if msg == "_still,1" {
             if let Some(channel) = channel
                 && channel.start_still()

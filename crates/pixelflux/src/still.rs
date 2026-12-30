@@ -228,8 +228,7 @@ struct Pending {
     tiles: Encoded,
 }
 
-/// Keep at most one MiB of PNGs and 512 records per rejection. Check the largest
-/// (usually missing) tiles first when a change might bring the picture under the limit.
+/// Keep the smallest PNGs first, up to one MiB. Skip a plan with more than 512 records.
 fn keep(mut tiles: Encoded) -> Encoded {
     if tiles.len() > 512 {
         return Vec::new();
@@ -559,6 +558,7 @@ impl StillRefresh {
         // earlier read. Check for damage in (pending.stamp, now] across zero.
         let age = self.stamp.wrapping_sub(pending.stamp);
         let mut missing = 0;
+        // Check the largest (usually missing) tiles first.
         let fits = pending.tiles.iter_mut().rev().all(|(rect, png)| {
             let gaps = self
                 .blocks(*rect)
