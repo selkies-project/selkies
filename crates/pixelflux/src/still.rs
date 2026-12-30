@@ -1602,7 +1602,10 @@ mod tests {
             }
         }
         assert!(bytes <= 1 << 20);
-        assert!(matches!(&ends[..], [first, last] if (last.wrapping_sub(*first) as i32) > 0));
+        let [first, last] = ends[..] else {
+            panic!("expected the change and its background to end separately");
+        };
+        assert!((1..(1 << 31)).contains(&last.wrapping_sub(first)));
         let t = t + REFRESH_EVERY;
         assert!(s.frame(1024, 512, Some(&[]), None, false, t).is_empty());
         assert!(!s.wants_pixels(t));
