@@ -5,7 +5,7 @@
  */
 
 /**
- * The microphone and the camera over a WebRTC reconnect in place.
+ * The input channel, microphone, and camera over a WebRTC reconnect in place.
  *
  * `WebRTCClient` (lib/webrtc.ts) runs over a stand-in peer connection whose
  * offers reserve both uplinks, so it is pinned that the devices that were on
@@ -16,10 +16,13 @@
  * call, as a dialog may hold the page right after it; and that a camera turned
  * on again at once stays the one sent; and that a device a new offer has no
  * m-line for is named, the other one going out.
+ * A replacement input channel restores the session once and retries only
+ * the two still offers if either send throws on the first server message.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
+import { isDeepStrictEqual } from 'node:util';
 import type { WebRTCSignaling } from '../../web/selkies-web-core/lib/signaling.ts';
 import { standIn } from './stand_in.ts';
 
@@ -116,6 +119,71 @@ async function offer(client: Client, sdp = OFFER): Promise<FakePeer> {
 
 /** What a connection's uplinks send. */
 const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ?? null, cam: peer.cam.track?.readyState ?? null, codec: peer.cam.encodings[0]?.codec?.mimeType ?? null, prompts });
+
+/** An input channel that records every attempt, even a send the browser refuses. */
+function input(client: Client, refused: string[]) {
+  const sent: string[] = [];
+  class FakeInput extends EventTarget {
+    label = 'input';
+    readyState: RTCDataChannelState = 'open';
+    close(): void { this.readyState = 'closed'; }
+    send(data: unknown): void {
+      if (typeof data !== 'string') throw new Error('expected text');
+      sent.push(data);
+      if (refused.includes(data)) throw new DOMException('refused', 'OperationError');
+    }
+  }
+  const channel = standIn<RTCDataChannel>(new FakeInput());
+  client._onPeerdDataChannel(standIn<RTCDataChannelEvent>({ channel }));
+  channel.dispatchEvent(new Event('open'));
+  const message = (data: string | ArrayBuffer = '_sent,1'): void => {
+    const event = new MessageEvent('message', { data });
+    channel.dispatchEvent(event);
+    channel.onmessage?.(event);
+  };
+  return { channel, sent, message };
+}
+
+{
+  const client = await connected();
+  const parts = '_stillparts,1', still = '_still,1';
+  const pair = [parts, still];
+  const opening = [...pair, '_gz,1', ...pair, 'SETTINGS'];
+  const events = ['kd,65', 'm,75,60,1,0', 'js,b,0,1,1'];
+  let tiles = 0;
+  client.onstill = () => { tiles++; };
+  client.ondatachannelopen = () => { client.sendDataChannelMessage('SETTINGS'); };
+  for (const refused of [[], [parts], [still], pair]) {
+    const { sent, message } = input(client, refused);
+    message();
+    for (const event of events) client.sendDataChannelMessage(event);
+    const expected = [...opening, ...events];
+    if (refused.length) expected.push(...pair);
+    message();
+    const retried = isDeepStrictEqual(sent, expected);
+    message();
+    check('either refusal retries the pair just once on the next message, without replaying input',
+      retried && isDeepStrictEqual(sent, expected), { refused, sent });
+  }
+  const old = input(client, [parts]);
+  old.message();
+  const current = input(client, []);
+  let late = 0;
+  client.onerror = client.ondatachannelclose = () => { late++; };
+  old.message('_gz,1');
+  old.channel.onerror?.(standIn<RTCErrorEvent>({}));
+  old.channel.onclose?.(new Event('close'));
+  current.message();
+  current.message(Uint8Array.of(0x08, 0).buffer);
+  check('a replaced channel cannot retry, enable gzip, or report a close or error',
+    !late && !client._gzTx && isDeepStrictEqual(old.sent, opening), old.sent);
+  check('still updates on the new channel need no acknowledgment of the parts offer',
+    tiles === 1 && isDeepStrictEqual(current.sent, opening), current.sent);
+  client.reset();
+  const next = input(client, []);
+  next.message();
+  check('a reconnect negotiates both offers and restores settings again', isDeepStrictEqual(next.sent, opening), next.sent);
+}
 
 {
   const client = await connected();

@@ -185,28 +185,33 @@ async function colorAt(page: Page, place: Placement, dpr: number, x: number, y: 
     return rgbAt(shot, 0, 0);
 }
 
-// Lose just the still subscription before the server speaks, with no error
-// event. Then refuse the first subscription after the server speaks.
-// Neither fault touches video or the other sends.
-const LOST_STILL_INIT = `
+/** Lose the opening pair silently, then refuse just one offer when the server speaks. */
+const lostStillInit = (refuse: '_still,1' | '_stillparts,1'): string => `
 window.__lostStill = [];
 window.__refusedStill = false;
+window.__sawStillPart = false;
 window.RTCPeerConnection = class extends RTCPeerConnection {
     constructor(...args) {
         super(...args);
         this.addEventListener('datachannel', ({ channel }) => {
             if (channel.label !== 'input') return;
             let heard = false;
-            channel.addEventListener('message', () => { heard = true; }, { once: true });
+            channel.addEventListener('message', ({ data }) => {
+                heard = true;
+                if (!window.__sawStillPart && data instanceof ArrayBuffer) {
+                    const bytes = new Uint8Array(data);
+                    if (bytes[0] === 0x08 && bytes[1] === 4) window.__sawStillPart = true;
+                }
+            });
             const send = channel.send;
             channel.send = function (data) {
                 if (!heard && (data === '_stillparts,1' || data === '_still,1')) {
                     window.__lostStill.push(data);
                     return;
                 }
-                if (heard && data === '_still,1' && !window.__refusedStill) {
+                if (heard && data === '${refuse}' && !window.__refusedStill) {
                     window.__refusedStill = true;
-                    throw new DOMException('Refused still subscription', 'OperationError');
+                    throw new DOMException('Refused ' + data, 'OperationError');
                 }
                 return send.call(this, data);
             };
@@ -287,8 +292,8 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         res.check(`[${tag}] the tiles' canvas lies at the box of the element showing the video`, laid?.overlay != null && same(laid.overlay, laid), laid);
 
         // A page loaded onto the still screen is sent its exact pixels too.
-        const loseStill = tag === 'x11-wr-chromium-cpu';
-        if (loseStill) await page.addInitScript({ content: LOST_STILL_INIT });
+        const refuse = tag === 'x11-wr-chromium-cpu' ? '_still,1' : tag === 'x11-wr-chromium' ? '_stillparts,1' : null;
+        if (refuse) await page.addInitScript({ content: lostStillInit(refuse) });
         await page.reload({ waitUntil: 'load' });
         const back = await plays();
         place = await fitted(page, dpr);
@@ -297,12 +302,12 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
             return;
         }
         const [reloaded, seenAgain] = await waitExact(page, place, dpr, first, background, EXACT_S + SLACK_S + 5);
-        if (loseStill) {
+        if (refuse) {
             const lost = await within(page.evaluate('window.__lostStill'));
             // Blink can report open twice for a single incoming channel.
             res.check(`[${tag}] the opening still subscription was lost`,
                 Array.isArray(lost) && lost.includes('_stillparts,1') && lost.includes('_still,1'), lost);
-            res.check(`[${tag}] the next still subscription was refused`,
+            res.check(`[${tag}] the channel refused ${refuse} after the greeting`,
                 await within(page.evaluate('window.__refusedStill')) === true);
         }
         res.check(`[${tag}] a page loaded onto the still screen shows its exact colors within ${EXACT_S + SLACK_S} s`,
@@ -330,6 +335,9 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         const [again, after] = await waitExact(page, place, dpr, changed, background, EXACT_S + SLACK_S + 5);
         res.check(`[${tag}] the changed pattern shows its exact colors again within ${EXACT_S + SLACK_S} s of going still`,
             again !== null && again <= EXACT_S + SLACK_S + (showsAfter ?? 0), { again, ...after });
+        // A tile already on its way when the retry arrives can still come whole.
+        if (refuse) res.check(`[${tag}] the server sends tile parts after the refusal`,
+            await within(page.evaluate('window.__sawStillPart')) === true);
 
         // A second page joining the stream is sent the whole picture too, which the first holds already
         // and keeps through the key frame the second is given.

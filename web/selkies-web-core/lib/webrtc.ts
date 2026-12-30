@@ -1045,7 +1045,9 @@ export class WebRTCClient {
 	 * waiting for the page to speak. Restore the session once, on that
 	 * first message, before processing the server's settings.
 	 * Ask for stills early too for servers that offer the first screen
-	 * only at join. Repeating that request starts no second writer.
+	 * only at join. If either still offer throws on the first message,
+	 * retry both once on the next one. A running writer can switch to
+	 * parts, and repeating the subscription starts no second writer.
 	 * @param event
 	 */
 	_onPeerdDataChannel(event: RTCDataChannelEvent): void {
@@ -1072,8 +1074,9 @@ export class WebRTCClient {
 		};
 		const requestStill = (): boolean => {
 			if (this.onstill === null) return true;
-			offer('_stillparts,1');
-			return offer('_still,1');
+			const parts = offer('_stillparts,1');
+			const still = offer('_still,1');
+			return parts && still;
 		};
 		channel.addEventListener('open', () => {
 			if (!heard && active()) requestStill();
@@ -1083,8 +1086,6 @@ export class WebRTCClient {
 			if (!active()) return;
 			if (typeof CompressionStream !== 'undefined') offer('_gz,1');
 			if (!requestStill()) {
-				// The channel refused the subscription itself. Give it one
-				// more chance on the next message, without replaying input.
 				channel.addEventListener('message', () => {
 					if (active()) requestStill();
 				}, { once: true });
