@@ -2887,8 +2887,11 @@ async function hiddenSidebarKeysBlock(host: Host, layout = 'default'): Promise<C
         res.check('the stream has the focus', at.id === 'overlayInput', at.id);
         const atChord = await ev<string>(page, 'window.__focusAtChord');
         res.check('from the chord on, before the drawer moves', atChord === 'overlayInput', atChord);
-        const reachable = await ev<boolean>(page,
-            `(() => { const b = document.querySelector(${JSON.stringify(header)}); b?.focus(); return b !== null && document.activeElement === b; })()`);
+        const reachable = await within(page.evaluate((selector) => {
+            const b = document.querySelector<HTMLElement>(selector);
+            b?.focus();
+            return b !== null && document.activeElement === b;
+        }, header));
         res.check('nothing in the hidden drawer takes the focus', !reachable);
         await page.keyboard.press('Control+Shift+M');
         await sleep(800);
