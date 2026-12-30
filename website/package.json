@@ -35,7 +35,7 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.5",
-    "minimatch": "^11.0.20",
+    "minimatch": "^11.0.31",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.3",
     "typedoc": "^0.28.20",
