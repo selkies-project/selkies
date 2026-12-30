@@ -254,10 +254,16 @@ mod tests {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    /// A picture of `width` x `height` with something to code in it.
-    fn texture(gpu: &Gpu, width: u32, height: u32) -> ID3D11Texture2D {
+    /// A picture of `width` x `height` with something to code in it, or all of one `shade` of gray.
+    fn texture(gpu: &Gpu, width: u32, height: u32, shade: Option<u8>) -> ID3D11Texture2D {
+        let gray = |i| {
+            shade.map_or_else(
+                || (i % width / 16 * 9 + i / width / 16 * 5) % 256,
+                u32::from,
+            )
+        };
         let pixels: Vec<u32> = (0..width * height)
-            .map(|i| 0xff00_0000 | ((i % width / 16 * 9 + i / width / 16 * 5) % 256 * 0x0001_0101))
+            .map(|i| 0xff00_0000 | (gray(i) * 0x0001_0101))
             .collect();
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -329,7 +335,7 @@ mod tests {
             })
         };
         let coded = |width: u32, height: u32, tile_columns: Option<u32>| -> Result<_, String> {
-            let picture = texture(&gpu, width, height);
+            let picture = texture(&gpu, width, height, None);
             let mut session = open(width, height, tile_columns)?;
             let mut decoder = VideoDecoder::new(Codec::Av1)?;
             let (mut slowest, mut bytes) = (std::time::Duration::ZERO, 0);
@@ -367,5 +373,82 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// A session of textures past one AV1 tile, or past the size its level is held to, shrinks and
+    /// grows back in place, the first picture after each resize whole and new.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with an AV1 engine"]
+    fn gpu_an_av1_texture_past_4096x2160_is_coded_and_resized() {
+        let listed = list();
+        let nvidia = listed.iter().find(|a| a.adapter.vendor == 0x10de);
+        let gpu = Gpu::open(Some(nvidia.expect("an NVIDIA adapter"))).unwrap();
+        let mut failed = Vec::new();
+        for (w, h) in [
+            (4096, 2160),
+            (4112, 1440),
+            (4112, 2160),
+            (4112, 2338),
+            (4096, 2304),
+            (5120, 1440),
+            (5120, 2160),
+            (5120, 2880),
+        ] {
+            let mut settings = CaptureSettings {
+                codec: Codec::Av1,
+                width: w,
+                height: h,
+                target_fps: 60.0,
+                video_cbr_mode: true,
+                video_bitrate_kbps: 20_000,
+                omit_stripe_headers: true,
+                ..Default::default()
+            };
+            let mut session = match TextureEncoder::new(&settings, &gpu.device, String::new()) {
+                Ok(session) => session,
+                Err(e) => {
+                    failed.push(format!("{w}x{h}: {e}"));
+                    continue;
+                }
+            };
+            let mut decoder = VideoDecoder::new(Codec::Av1).expect("a decoder");
+            let sizes = [
+                (w, h),
+                (4096.min(w), 1440),
+                (w, h),
+                (1280, 720),
+                (320, 240),
+                (w, h),
+            ];
+            for (i, (width, height)) in (0u8..).zip(sizes) {
+                (settings.width, settings.height) = (width, height);
+                if i > 0
+                    && let Err(e) = session.reconfigure_resolution(&settings)
+                {
+                    failed.push(format!("{w}x{h}: to {width}x{height}: {e}"));
+                    break;
+                }
+                let shade = 40 + 30 * i;
+                let [width, height] = [width, height].map(|side| u32::try_from(side).unwrap());
+                let picture = texture(&gpu, width, height, Some(shade));
+                let coded = session
+                    .encode(&picture, u64::from(i), 25, i == 0)
+                    .expect("encode");
+                assert!(decoder.decode(&coded).expect("decode"), "a picture");
+                let shown = decoder.frame().expect("a picture");
+                let size = [shown.width, shown.height].map(|side| u32::try_from(side).unwrap());
+                assert_eq!(size, [width, height]);
+                // Of the same gray everywhere, across the seam of the tiles too.
+                let y = 16 + (i32::from(shade) * 219 + 127) / 255;
+                let row = &shown.y[shown.y_stride * (shown.height / 2)..][..shown.width];
+                assert!(
+                    row.iter().all(|&seen| (i32::from(seen) - y).abs() <= 3),
+                    "{w}x{h}: {width}x{height} is not {y}: {:?}",
+                    &row[..8]
+                );
+                println!("{w}x{h}: {width}x{height} coded, {} bytes", coded.len());
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
