@@ -173,9 +173,20 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   let frameWidth = 0;
   let frameHeight = 0;
   let cols = 0;
-  let clearedAt = new Uint32Array(0);
+  let clearedAt = new Float64Array(0);
   /** The stamp of the last reset: what was read from an earlier frame is stale, at any size. */
-  let resetAt = 0;
+  let resetAt = -Infinity;
+  let newest: number | undefined;
+  /**
+   * Extend a wire stamp to the frame nearest the newest update. The signed
+   * difference assumes fewer than 2^31 frames between updates or in flight.
+   * A reset or a block's last clear can be much older, so keep their full
+   * frame numbers even as the wire counter wraps.
+   */
+  const extend = (stamp: number): number => {
+    const base = newest ?? stamp;
+    return base + ((stamp - base) | 0);
+  };
   /** Which blocks hold a tile's pixels, and how many. */
   let held = new Uint8Array(0);
   let heldCount = 0;
@@ -241,7 +252,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
       canvas.height = 0;
     }
     cols = Math.ceil(width / BLOCK);
-    clearedAt = new Uint32Array(cols * Math.ceil(height / BLOCK)).fill(stamp);
+    clearedAt = new Float64Array(cols * Math.ceil(height / BLOCK)).fill(stamp);
     held = new Uint8Array(clearedAt.length);
     heldCount = 0;
     flush();
@@ -384,20 +395,22 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
         return;
       }
       if (kind === 5 && data.byteLength >= 6) {
-        finish(v.getUint32(2));
+        finish(extend(v.getUint32(2)));
         return;
       }
       if (data.byteLength < HEADER) return;
-      const stamp = v.getUint32(2);
+      const raw = v.getUint32(2);
       const width = v.getUint16(6);
       const height = v.getUint16(8);
       if (kind === 2) {
-        resetAt = stamp;
-        resize(width, height, stamp);
+        newest = resetAt = raw;
+        resize(width, height, raw);
         return;
       }
+      const stamp = extend(raw);
       if (stamp < resetAt) return;
-      if (width !== frameWidth || height !== frameHeight) resize(width, height, 0);
+      newest = Math.max(newest ?? stamp, stamp);
+      if (width !== frameWidth || height !== frameHeight) resize(width, height, resetAt);
       if ((kind === 0 || kind === 3) && data.byteLength > HEADER + 8) {
         const [x, y, w, h] = [0, 2, 4, 6].map((o: number): number => v.getUint16(HEADER + o));
         draw(x, y, w, h, stamp, new Uint8Array(data, HEADER + 8), kind === 3);
@@ -414,7 +427,8 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     },
     reset(): void {
       parts = [];
-      resetAt = 0;
+      newest = undefined;
+      resetAt = -Infinity;
       resize(0, 0, 0);
     },
   };

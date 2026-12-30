@@ -129,7 +129,9 @@ impl StillTiles {
                 false
             }
             StillUpdate::Clear { stamp, rects, .. } => {
-                self.clear(*stamp, rects);
+                if !rects.is_empty() {
+                    self.clear(*stamp, rects);
+                }
                 true
             }
             StillUpdate::Restart { .. } if self.queue.lock().follows => false,
@@ -519,6 +521,30 @@ mod tests {
             width: 64,
             height: 48,
         }
+    }
+
+    #[test]
+    fn an_empty_clear_passes_a_partial_tile_without_dropping_coverage() {
+        let page = StillTiles::default();
+        page.set_parts();
+        let update = tile(1, 0, false);
+        assert_eq!(taken(&page, std::slice::from_ref(&update)), (vec![], 1));
+        let mut sent = vec![page.part(32).unwrap()];
+        let tick = StillUpdate::Clear {
+            stamp: 1 << 30,
+            width: 64,
+            height: 48,
+            rects: Vec::new(),
+        };
+        let message = crate::ws::protocol::still_message(&tick);
+        assert_eq!(message.len(), 10);
+        assert!(page.take(&tick, &message));
+        sent.extend(rest(&page, 32));
+        assert_eq!(
+            joined(&sent).0,
+            [crate::ws::protocol::still_message(&update)]
+        );
+        assert_eq!(taken(&page, &[tile(1 << 30, 0, false)]), (vec![], 0));
     }
 
     #[test]
