@@ -3001,8 +3001,8 @@ impl Desktop {
     /// Sets the system battery reading reported by sysfs.
     ///
     /// Marks the bars dirty only when the visible panel indicator changes,
-    /// while updating the cached reading so tooltips read the latest details
-    /// when they open.
+    /// while updating the cached reading and refreshing any open battery
+    /// tooltip so hover details stay current across polls.
     ///
     /// # Arguments
     /// * `battery` - The new battery reading, or `None` when no system battery exists.
@@ -3012,6 +3012,17 @@ impl Desktop {
             self.battery = battery;
             if redraw {
                 self.mark_bars_dirty();
+            }
+            let next_tooltip = self.tooltip_for(Hover::Battery);
+            if self.hover == Hover::Battery && self.tooltip.is_some() && self.tooltip != next_tooltip {
+                self.tooltip.clone_from(&next_tooltip);
+                self.panel_dirty = true;
+            }
+            for bar in &mut self.bars {
+                if bar.hover == Hover::Battery && bar.tooltip.is_some() && bar.tooltip != next_tooltip {
+                    bar.tooltip.clone_from(&next_tooltip);
+                    bar.dirty = true;
+                }
             }
         }
     }
@@ -4314,5 +4325,29 @@ mod tests {
         assert!(d.menu.favorite_drag.is_none());
         assert_eq!(d.launcher.selected, 0);
         assert!(d.desktop_press.is_some());
+    }
+
+    #[test]
+    fn set_battery_refreshes_open_battery_tooltip_without_bar_redraw() {
+        let mut d = Desktop::load(false);
+        let initial = crate::battery::BatteryInfo {
+            percent: 80,
+            status: crate::battery::BatteryStatus::Charging,
+            charge_inhibited: false,
+            time_remaining_mins: Some(35),
+        };
+        d.set_battery(Some(initial));
+        d.hover = super::Hover::Battery;
+        d.tooltip = Some(initial.summary());
+        d.panel_dirty = false;
+
+        let updated = crate::battery::BatteryInfo {
+            time_remaining_mins: Some(25),
+            ..initial
+        };
+        d.set_battery(Some(updated));
+
+        assert_eq!(d.tooltip.as_deref(), Some(updated.summary().as_str()));
+        assert!(d.panel_dirty);
     }
 }

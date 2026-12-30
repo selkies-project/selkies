@@ -1153,7 +1153,6 @@ mod tests {
             status: crate::battery::BatteryStatus::PluggedIn,
             charge_inhibited: true,
             time_remaining_mins: None,
-            count: 1,
         };
         d.set_battery(Some(reading));
         let l = layout(&mut d);
@@ -1182,7 +1181,6 @@ mod tests {
             status: crate::battery::BatteryStatus::Discharging,
             charge_inhibited: false,
             time_remaining_mins: Some(120),
-            count: 1,
         };
         d.set_battery(Some(updated));
         assert!(d.render_panel().is_some());

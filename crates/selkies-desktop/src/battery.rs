@@ -45,8 +45,6 @@ pub struct BatteryInfo {
     /// Estimated minutes until full (when charging) or empty (when discharging),
     /// omitted when rate information is unavailable.
     pub time_remaining_mins: Option<u32>,
-    /// Number of usable system batteries included in this reading.
-    pub count: usize,
 }
 
 impl BatteryInfo {
@@ -163,6 +161,7 @@ impl Battery {
     }
 }
 
+/// Parsed sysfs `status` string for a single battery entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RawStatus {
     Charging,
@@ -172,6 +171,7 @@ enum RawStatus {
     Unknown,
 }
 
+/// Raw sysfs properties read for a single system battery entry.
 #[derive(Clone, Copy, Debug)]
 struct RawBattery {
     capacity: Option<u8>,
@@ -300,8 +300,7 @@ fn is_charge_inhibited(text: &str) -> bool {
     } else {
         trimmed
     };
-    active.eq_ignore_ascii_case("inhibit-charge")
-        || active.eq_ignore_ascii_case("inhibit-charge-awake")
+    active.eq_ignore_ascii_case("inhibit-charge") || active.eq_ignore_ascii_case("inhibit-charge-awake")
 }
 
 /// Reads and aggregates system batteries and external power supplies under `root`.
@@ -391,7 +390,6 @@ pub fn read_from(root: &Path) -> Option<BatteryInfo> {
         status,
         charge_inhibited,
         time_remaining_mins,
-        count: batteries.len(),
     })
 }
 
@@ -435,10 +433,11 @@ fn aggregate_percent(batteries: &[RawBattery]) -> u8 {
 ///
 /// `Charging` takes precedence. When AC is explicitly online (`Some(true)`), full batteries report
 /// `Full`; an inhibited or idle/`Not charging` battery reports `PluggedIn` (marking `inhibited`
-/// when `charge_behaviour` is `inhibit-charge` or charging is paused below 99%), whereas a battery
-/// actively discharging with a measurable rate and no `inhibit-charge` flag reports `Discharging`
-/// so weak-charger drain still triggers low-battery warnings and time estimates. When AC is
-/// explicitly offline (`Some(false)`), `Not charging` does not infer `PluggedIn`.
+/// when `charge_behaviour` is `inhibit-charge` or `inhibit-charge-awake`, when a battery reaches
+/// `charge_control_end_threshold`, or when charging is paused below 99%), whereas a battery
+/// actively discharging with a measurable rate and no inhibition or threshold limit reports
+/// `Discharging` so weak-charger drain still triggers low-battery warnings and time estimates. When
+/// AC is explicitly offline (`Some(false)`), `Not charging` does not infer `PluggedIn`.
 fn aggregate_status(batteries: &[RawBattery], ac_online: Option<bool>, percent: u8) -> (BatteryStatus, bool) {
     let any_charging = batteries.iter().any(|b| b.raw_status == RawStatus::Charging);
     let any_discharging = batteries.iter().any(|b| b.raw_status == RawStatus::Discharging);
@@ -508,6 +507,9 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
     let mut total_energy_uwh: u128 = 0;
     let mut total_power_uw: u128 = 0;
     for bat in batteries {
+        if status == BatteryStatus::Charging && bat.raw_status != RawStatus::Charging {
+            continue;
+        }
         let (e_now, e_full) = bat.energy_uwh()?;
         total_energy_uwh += match status {
             BatteryStatus::Discharging => e_now,
@@ -578,7 +580,6 @@ mod tests {
         assert_eq!(info.status, BatteryStatus::Discharging);
         assert!(!info.charge_inhibited);
         assert_eq!(info.time_remaining_mins, Some(120));
-        assert_eq!(info.count, 1);
     }
 
     #[test]
@@ -666,7 +667,6 @@ mod tests {
         assert_eq!(info.percent, 12);
         assert!(info.is_low());
         assert_eq!(info.time_remaining_mins, None);
-        assert_eq!(info.count, 1);
     }
 
     #[test]
@@ -705,7 +705,6 @@ mod tests {
         assert_eq!(info.percent, 50);
         assert_eq!(info.status, BatteryStatus::Discharging);
         assert_eq!(info.time_remaining_mins, Some(300));
-        assert_eq!(info.count, 2);
     }
 
     #[test]
@@ -882,7 +881,11 @@ mod tests {
     fn usb_c_pd_online_pps_and_avs_values_count_as_ac_online() {
         for online in ["2", "3"] {
             let tmp = TempDir::new().unwrap();
-            write_supply(tmp.path(), "tcpm-source-psy-0", &[("type", "USB"), ("online", online)]);
+            write_supply(
+                tmp.path(),
+                "tcpm-source-psy-0",
+                &[("type", "USB"), ("online", online)],
+            );
             write_supply(
                 tmp.path(),
                 "BAT0",
@@ -982,5 +985,43 @@ mod tests {
         );
         let recovered = reader.poll(t0 + POLL_INTERVAL * 2).flatten().unwrap();
         assert_eq!(recovered.percent, 68);
+    }
+
+    #[test]
+    fn multi_battery_charging_ignores_non_charging_battery_remaining_energy() {
+        let tmp = TempDir::new().unwrap();
+        write_supply(tmp.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        // BAT0: 40 Wh / 50 Wh (charging at 10 W -> 10 Wh / 10 W = 60 mins).
+        write_supply(
+            tmp.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Charging"),
+                ("capacity", "80"),
+                ("energy_now", "40000000"),
+                ("energy_full", "50000000"),
+                ("power_now", "10000000"),
+            ],
+        );
+        // BAT1: 40 Wh / 50 Wh held at threshold (`Not charging`, 0 W) should not inflate time-to-full.
+        write_supply(
+            tmp.path(),
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Not charging"),
+                ("capacity", "80"),
+                ("energy_now", "40000000"),
+                ("energy_full", "50000000"),
+                ("power_now", "0"),
+            ],
+        );
+
+        let info = read_from(tmp.path()).expect("aggregated battery");
+        assert_eq!(info.status, BatteryStatus::Charging);
+        assert_eq!(info.time_remaining_mins, Some(60));
     }
 }
