@@ -327,3 +327,6 @@ Full = 충전 완료
 Power: {w} W = 전력: {w} W
 Cycles: {n} = 사이클: {n}
 {n} batteries = 배터리 {n}개
+Display = 표시
+Percentage = 백분율
+Both = 모두

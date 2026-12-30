@@ -327,3 +327,6 @@ Full = Puno
 Power: {w} W = Lakas: {w} W
 Cycles: {n} = Mga cycle: {n}
 {n} batteries = {n} na baterya
+Display = Pagpapakita
+Percentage = Porsyento
+Both = Pareho

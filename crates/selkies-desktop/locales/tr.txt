@@ -327,3 +327,6 @@ Full = Dolu
 Power: {w} W = Güç: {w} W
 Cycles: {n} = Döngü: {n}
 {n} batteries = {n} pil
+Display = Görünüm
+Percentage = Yüzde
+Both = Her ikisi

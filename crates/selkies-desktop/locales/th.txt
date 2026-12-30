@@ -327,3 +327,6 @@ Full = เต็ม
 Power: {w} W = กำลังไฟ: {w} W
 Cycles: {n} = รอบการชาร์จ: {n}
 {n} batteries = แบตเตอรี่ {n} ก้อน
+Display = การแสดงผล
+Percentage = เปอร์เซ็นต์
+Both = ทั้งคู่

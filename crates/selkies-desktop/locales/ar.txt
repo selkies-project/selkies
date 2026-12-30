@@ -327,3 +327,6 @@ Full = ممتلئة
 Power: {w} W = الطاقة: {w} واط
 Cycles: {n} = الدورات: {n}
 {n} batteries = {n} بطاريات
+Display = العرض
+Percentage = النسبة المئوية
+Both = كلاهما

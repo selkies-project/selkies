@@ -13,6 +13,7 @@
 //! always carries its window's index into the desktop's window list, so
 //! filtering changes which buttons exist, never what an index means.
 
+use crate::config::BatteryDisplay;
 use crate::describe::{self, Element};
 use crate::desktop::{Desktop, Hover, PanelTarget, Popup};
 use crate::event::{Button, WindowAction};
@@ -212,9 +213,28 @@ pub fn layout(d: &mut Desktop) -> Layout {
     } else {
         None
     };
-    let battery = if d.config.show_battery && d.battery.is_some() {
-        right -= BATTERY_WIDTH;
-        let r = Rect::new(right, bar.y + 3, BATTERY_WIDTH, bar.h - 6);
+    let battery = if d.config.show_battery
+        && let Some(info) = d.battery
+    {
+        let width = match d.config.battery_display {
+            BatteryDisplay::Icon => BATTERY_WIDTH,
+            BatteryDisplay::Percent => {
+                let pct = format!("{}%", info.percent);
+                let text_w = ui::text_width(&mut d.fonts, &pct, ui::FONT_SIZE, false, d.panel.scale);
+                let has_badge = matches!(
+                    info.status,
+                    crate::battery::BatteryStatus::Charging | crate::battery::BatteryStatus::PluggedIn
+                );
+                text_w + 16 + if has_badge { 10 } else { 0 }
+            }
+            BatteryDisplay::Both => {
+                let pct = format!("{}%", info.percent);
+                let text_w = ui::text_width(&mut d.fonts, &pct, ui::FONT_SIZE, false, d.panel.scale);
+                BATTERY_WIDTH + text_w + 6
+            }
+        };
+        right -= width;
+        let r = Rect::new(right, bar.y + 3, width, bar.h - 6);
         right -= GAP;
         Some(r)
     } else {
@@ -814,7 +834,63 @@ pub fn draw(d: &mut Desktop, canvas: &mut Canvas<'_>) {
             );
         }
         if let Some(battery) = d.battery {
-            ui::draw_battery(canvas, rect, battery);
+            let color = if battery.is_low() {
+                crate::render::rgb(0xda, 0x44, 0x53)
+            } else if battery.status == crate::battery::BatteryStatus::Charging {
+                ui::accent()
+            } else {
+                ui::text()
+            };
+            match d.config.battery_display {
+                BatteryDisplay::Icon => ui::draw_battery(canvas, rect, battery),
+                BatteryDisplay::Percent => {
+                    let pct = format!("{}%", battery.percent);
+                    let has_badge = matches!(
+                        battery.status,
+                        crate::battery::BatteryStatus::Charging | crate::battery::BatteryStatus::PluggedIn
+                    );
+                    let text_rect = if has_badge {
+                        let text_w = ui::text_width(&mut d.fonts, &pct, ui::FONT_SIZE, false, d.panel.scale);
+                        let content_w = 10 + text_w;
+                        let start_x = rect.x + (rect.w - content_w) / 2;
+                        ui::draw_battery_badge(canvas, start_x + 10, rect.y + rect.h / 2, battery.status);
+                        Rect::new(start_x + 10, rect.y, text_w + 2, rect.h)
+                    } else {
+                        rect
+                    };
+                    ui::label(
+                        canvas,
+                        &mut d.fonts,
+                        &pct,
+                        text_rect,
+                        ui::FONT_SIZE,
+                        false,
+                        Align::Center,
+                        color,
+                    );
+                }
+                BatteryDisplay::Both => {
+                    let icon_rect = Rect::new(rect.x + 2, rect.y, BATTERY_WIDTH - 4, rect.h);
+                    ui::draw_battery(canvas, icon_rect, battery);
+                    let pct = format!("{}%", battery.percent);
+                    let text_rect = Rect::new(
+                        icon_rect.right() + 2,
+                        rect.y,
+                        rect.right() - icon_rect.right() - 6,
+                        rect.h,
+                    );
+                    ui::label(
+                        canvas,
+                        &mut d.fonts,
+                        &pct,
+                        text_rect,
+                        ui::FONT_SIZE,
+                        false,
+                        Align::Center,
+                        color,
+                    );
+                }
+            }
         }
     }
 
@@ -1121,5 +1197,12 @@ mod tests {
 
         d.config.show_battery = false;
         assert!(layout(&mut d).battery.is_none());
+
+        d.config.show_battery = true;
+        d.config.battery_display = BatteryDisplay::Percent;
+        let pct_w = layout(&mut d).battery.unwrap().w;
+        d.config.battery_display = BatteryDisplay::Both;
+        let both_w = layout(&mut d).battery.unwrap().w;
+        assert!(both_w > pct_w);
     }
 }

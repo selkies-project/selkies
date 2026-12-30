@@ -327,3 +327,6 @@ Full = पूर्ण
 Power: {w} W = पावर: {w} W
 Cycles: {n} = चक्र: {n}
 {n} batteries = {n} बैटरियाँ
+Display = प्रदर्शन
+Percentage = प्रतिशत
+Both = दोनों

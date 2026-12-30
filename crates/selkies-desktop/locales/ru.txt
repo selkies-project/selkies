@@ -327,3 +327,6 @@ Full = Заряжена
 Power: {w} W = Мощность: {w} Вт
 Cycles: {n} = Циклы: {n}
 {n} batteries = Батарей: {n}
+Display = Отображение
+Percentage = Проценты
+Both = Оба

@@ -327,3 +327,6 @@ Full = Đầy
 Power: {w} W = Công suất: {w} W
 Cycles: {n} = Chu kỳ: {n}
 {n} batteries = {n} pin
+Display = Hiển thị
+Percentage = Phần trăm
+Both = Cả hai

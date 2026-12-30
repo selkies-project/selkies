@@ -58,8 +58,8 @@ use tiny_skia::{Color, PathBuilder, Pixmap};
 use xkeysym::Keysym;
 
 use crate::config::{
-    self, BackgroundStyle, ButtonSide, COLOR_KEYS, Config, FILES_KEYS, Glyphs, MenuLayout, PANEL_KEYS,
-    Surface, WALLPAPER_KEYS, WINDOW_KEYS, WallpaperMode,
+    self, BackgroundStyle, BatteryDisplay, ButtonSide, COLOR_KEYS, Config, FILES_KEYS, Glyphs, MenuLayout,
+    PANEL_KEYS, Surface, WALLPAPER_KEYS, WINDOW_KEYS, WallpaperMode,
 };
 use crate::describe::{self, Element};
 use crate::desktop::{Desktop, Geometry, Hover, PanelTarget, Popup};
@@ -2519,6 +2519,21 @@ fn build(d: &Desktop, frame: Rect, scroll: f64, view: View) -> Layout {
             );
             groups.switch(tr("Volume"), "show_volume", d.config.show_volume);
             groups.switch(tr("Battery"), "show_battery", d.config.show_battery);
+            if d.config.show_battery {
+                groups.segments(
+                    tr("Display"),
+                    &[
+                        (tr("Icon").to_string(), set("battery_display", "icon")),
+                        (tr("Percentage").to_string(), set("battery_display", "percent")),
+                        (tr("Both").to_string(), set("battery_display", "both")),
+                    ],
+                    match d.config.battery_display {
+                        BatteryDisplay::Icon => tr("Icon"),
+                        BatteryDisplay::Percent => tr("Percentage"),
+                        BatteryDisplay::Both => tr("Both"),
+                    },
+                );
+            }
             groups.switch(tr("Tray"), "show_tray", d.config.show_tray);
             groups.switch(tr("Desktop"), "show_desktop_button", d.config.show_desktop_button);
             groups.group(tr("Quick launch"));

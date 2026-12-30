@@ -327,3 +327,6 @@ Full = Carica
 Power: {w} W = Potenza: {w} W
 Cycles: {n} = Cicli: {n}
 {n} batteries = {n} batterie
+Display = Visualizzazione
+Percentage = Percentuale
+Both = Entrambi

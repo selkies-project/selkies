@@ -486,6 +486,42 @@ pub fn speaker_path(rect: Rect, level: u8, muted: bool) -> (Path, Option<Path>) 
     (body, waves.finish())
 }
 
+/// Draws the charging bolt or AC plug badge immediately left of `right_x`, centered vertically on `cy`.
+pub fn draw_battery_badge(
+    canvas: &mut Canvas<'_>,
+    right_x: i32,
+    cy: i32,
+    status: crate::battery::BatteryStatus,
+) {
+    use crate::battery::BatteryStatus;
+    match status {
+        BatteryStatus::Charging => {
+            let gx = (right_x - 6) as f32;
+            let gy = cy as f32;
+            let mut pb = PathBuilder::new();
+            pb.move_to(gx + 1.5, gy - 5.5);
+            pb.line_to(gx - 2.5, gy + 0.5);
+            pb.line_to(gx + 0.5, gy + 0.5);
+            pb.line_to(gx - 1.5, gy + 5.5);
+            pb.line_to(gx + 2.5, gy - 0.5);
+            pb.line_to(gx - 0.5, gy - 0.5);
+            pb.close();
+            if let Some(bolt) = pb.finish() {
+                canvas.fill_path(&bolt, accent());
+            }
+        }
+        BatteryStatus::PluggedIn => {
+            let gx = right_x - 9;
+            let gy = cy - 4;
+            canvas.fill_rect(Rect::new(gx + 1, gy, 1, 3), text());
+            canvas.fill_rect(Rect::new(gx + 4, gy, 1, 3), text());
+            canvas.fill_rounded(Rect::new(gx, gy + 3, 6, 4), 1.5, text());
+            canvas.fill_rect(Rect::new(gx + 2, gy + 7, 2, 2), text());
+        }
+        BatteryStatus::Discharging | BatteryStatus::Full => {}
+    }
+}
+
 /// Draws a compact battery glyph inside `rect`: outline, positive terminal nub,
 /// charge-level fill, and a charging bolt or AC plug badge when connected to AC.
 ///
@@ -533,32 +569,7 @@ pub fn draw_battery(canvas: &mut Canvas<'_>, rect: Rect, battery: crate::battery
         canvas.fill_rounded(fill, 1.0, fill_color);
     }
 
-    match battery.status {
-        BatteryStatus::Charging => {
-            let gx = (body.x - 6) as f32;
-            let gy = body.y as f32 + 6.0;
-            let mut pb = PathBuilder::new();
-            pb.move_to(gx + 1.5, gy - 5.5);
-            pb.line_to(gx - 2.5, gy + 0.5);
-            pb.line_to(gx + 0.5, gy + 0.5);
-            pb.line_to(gx - 1.5, gy + 5.5);
-            pb.line_to(gx + 2.5, gy - 0.5);
-            pb.line_to(gx - 0.5, gy - 0.5);
-            pb.close();
-            if let Some(bolt) = pb.finish() {
-                canvas.fill_path(&bolt, accent());
-            }
-        }
-        BatteryStatus::PluggedIn => {
-            let gx = body.x - 9;
-            let gy = body.y + 2;
-            canvas.fill_rect(Rect::new(gx + 1, gy, 1, 3), text());
-            canvas.fill_rect(Rect::new(gx + 4, gy, 1, 3), text());
-            canvas.fill_rounded(Rect::new(gx, gy + 3, 6, 4), 1.5, text());
-            canvas.fill_rect(Rect::new(gx + 2, gy + 7, 2, 2), text());
-        }
-        BatteryStatus::Discharging | BatteryStatus::Full => {}
-    }
+    draw_battery_badge(canvas, body.x, body.y + 6, battery.status);
 }
 
 /// A cross centered in a box, for close buttons.

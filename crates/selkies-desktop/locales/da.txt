@@ -327,3 +327,6 @@ Full = Fuld
 Power: {w} W = Effekt: {w} W
 Cycles: {n} = Cykler: {n}
 {n} batteries = {n} batterier
+Display = Visning
+Percentage = Procent
+Both = Begge

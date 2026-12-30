@@ -484,9 +484,7 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
     if !matches!(status, BatteryStatus::Charging | BatteryStatus::Discharging) {
         return None;
     }
-    if status == BatteryStatus::Charging
-        && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging)
-    {
+    if status == BatteryStatus::Charging && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging) {
         return None;
     }
 
@@ -517,11 +515,7 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
             energy_rates_complete = false;
         }
     }
-    if energy_complete
-        && energy_rates_complete
-        && total_energy_uwh > 0
-        && total_power_uw >= 10_000
-    {
+    if energy_complete && energy_rates_complete && total_energy_uwh > 0 && total_power_uw >= 10_000 {
         let hours = total_energy_uwh as f64 / total_power_uw as f64;
         if hours > 0.0 && hours < 100.0 {
             return Some((hours * 60.0).round().clamp(1.0, 6_000.0) as u32);
@@ -549,11 +543,7 @@ fn estimate_time_remaining(batteries: &[RawBattery], status: BatteryStatus) -> O
             charge_rates_complete = false;
         }
     }
-    if charge_complete
-        && charge_rates_complete
-        && total_charge_uah > 0
-        && total_current_ua >= 1_000
-    {
+    if charge_complete && charge_rates_complete && total_charge_uah > 0 && total_current_ua >= 1_000 {
         let hours = total_charge_uah as f64 / total_current_ua as f64;
         if hours > 0.0 && hours < 100.0 {
             return Some((hours * 60.0).round().clamp(1.0, 6_000.0) as u32);
@@ -572,9 +562,7 @@ fn aggregate_power_mw(batteries: &[RawBattery], status: BatteryStatus) -> Option
     if !matches!(status, BatteryStatus::Charging | BatteryStatus::Discharging) {
         return None;
     }
-    if status == BatteryStatus::Charging
-        && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging)
-    {
+    if status == BatteryStatus::Charging && batteries.iter().any(|b| b.raw_status == RawStatus::Discharging) {
         return None;
     }
     let active_raw = match status {
@@ -805,7 +793,11 @@ mod tests {
     #[test]
     fn usb_pd_supply_counts_as_ac_online() {
         let tmp = TempDir::new().unwrap();
-        write_supply(tmp.path(), "ucsi-source-psy-1", &[("type", "USB_PD"), ("online", "1")]);
+        write_supply(
+            tmp.path(),
+            "ucsi-source-psy-1",
+            &[("type", "USB_PD"), ("online", "1")],
+        );
         write_supply(
             tmp.path(),
             "BAT0",
@@ -934,7 +926,12 @@ mod tests {
         write_supply(
             tmp.path(),
             "BAT0",
-            &[("type", "Battery"), ("present", "1"), ("status", "Discharging"), ("capacity", "70")],
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("capacity", "70"),
+            ],
         );
         let mut reader = Battery::with_root(tmp.path().to_path_buf());
         let t0 = Instant::now();
@@ -944,7 +941,12 @@ mod tests {
         write_supply(
             tmp.path(),
             "BAT0",
-            &[("type", "Battery"), ("present", "0"), ("status", "Unknown"), ("capacity", "0")],
+            &[
+                ("type", "Battery"),
+                ("present", "0"),
+                ("status", "Unknown"),
+                ("capacity", "0"),
+            ],
         );
         assert_eq!(reader.poll(t0 + POLL_INTERVAL), Some(None));
         assert_eq!(reader.deadline(t0 + POLL_INTERVAL), Some(t0 + POLL_INTERVAL * 2));
@@ -953,7 +955,12 @@ mod tests {
         write_supply(
             tmp.path(),
             "BAT0",
-            &[("type", "Battery"), ("present", "1"), ("status", "Discharging"), ("capacity", "68")],
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("capacity", "68"),
+            ],
         );
         let recovered = reader.poll(t0 + POLL_INTERVAL * 2).flatten().unwrap();
         assert_eq!(recovered.percent, 68);

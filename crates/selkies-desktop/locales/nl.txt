@@ -327,3 +327,6 @@ Full = Vol
 Power: {w} W = Vermogen: {w} W
 Cycles: {n} = Cycli: {n}
 {n} batteries = {n} accu's
+Display = Weergave
+Percentage = Percentage
+Both = Beide

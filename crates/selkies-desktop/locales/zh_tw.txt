@@ -327,3 +327,6 @@ Full = 已充滿
 Power: {w} W = 功率: {w} W
 Cycles: {n} = 循環次數: {n}
 {n} batteries = {n} 顆電池
+Display = 顯示方式
+Percentage = 百分比
+Both = 兩者
