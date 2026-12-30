@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { defineConfig, minify as minifyScript, transformWithOxc, type Plugin } from 'vite';
 import { codecovRollupPlugin } from '@codecov/rollup-plugin';
-import { minify } from 'html-minifier-next';
+import { minify } from 'html-minifier';
 import { pageReload } from './lib/page-reload.ts';
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the

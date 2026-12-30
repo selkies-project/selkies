@@ -39,7 +39,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.15.0",
-    "html-minifier-next": "^9.1.4",
+    "html-minifier": "^5.7.0",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.3",
     "tw-animate-css": "^1.5.0",
