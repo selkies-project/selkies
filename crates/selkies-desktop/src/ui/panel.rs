@@ -29,6 +29,8 @@ const TASK_MAX_WIDTH: i32 = 200;
 const TASK_MIN_WIDTH: i32 = 40;
 /// Width of the volume button.
 const VOLUME_WIDTH: i32 = 32;
+/// Width of the battery button.
+const BATTERY_WIDTH: i32 = 36;
 /// Width of the notifications bell.
 const BELL_WIDTH: i32 = 32;
 /// Space between pager squares.
@@ -81,6 +83,8 @@ pub struct Layout {
     pub status: Vec<(usize, Rect)>,
     /// The volume button, when shown.
     pub volume: Option<Rect>,
+    /// The battery status button, when shown.
+    pub battery: Option<Rect>,
     /// The notifications bell, when the shell serves notifications.
     pub notifications: Option<Rect>,
     /// The clock, when shown.
@@ -102,6 +106,7 @@ impl Layout {
             Hover::Task(i) => self.tasks.iter().find(|(t, _)| *t == i).map(|(_, r)| *r),
             Hover::StatusItem(i) => self.status.iter().find(|(s, _)| *s == i).map(|(_, r)| *r),
             Hover::Volume => self.volume,
+            Hover::Battery => self.battery,
             Hover::Bell => self.notifications,
             Hover::Clock => self.clock,
             Hover::ShowDesktop => self.show_desktop,
@@ -207,6 +212,14 @@ pub fn layout(d: &mut Desktop) -> Layout {
     } else {
         None
     };
+    let battery = if d.config.show_battery && d.battery.is_some() {
+        right -= BATTERY_WIDTH;
+        let r = Rect::new(right, bar.y + 3, BATTERY_WIDTH, bar.h - 6);
+        right -= GAP;
+        Some(r)
+    } else {
+        None
+    };
     let volume = if d.config.show_volume && d.volume.is_some() {
         right -= VOLUME_WIDTH;
         let r = Rect::new(right, bar.y + 3, VOLUME_WIDTH, bar.h - 6);
@@ -224,7 +237,7 @@ pub fn layout(d: &mut Desktop) -> Layout {
         None
     };
     // The pager sits between the tray and the bell, a separator at its left, so the status
-    // items read tray, desktops, notifications, volume, and clock.
+    // items read tray, desktops, notifications, volume, battery, and clock.
     let pager = if pager_count > 0 {
         right -= pager_width - GAP;
         let pills = pager_pills(right, bar, pager_count);
@@ -299,6 +312,7 @@ pub fn layout(d: &mut Desktop) -> Layout {
         tasks,
         status,
         volume,
+        battery,
         notifications,
         clock,
         show_desktop,
@@ -339,6 +353,9 @@ pub fn hit(d: &mut Desktop, x: f64, y: f64) -> Hover {
     }
     if layout.volume.is_some_and(|r| r.contains(x, y)) {
         return Hover::Volume;
+    }
+    if layout.battery.is_some_and(|r| r.contains(x, y)) {
+        return Hover::Battery;
     }
     if layout.notifications.is_some_and(|r| r.contains(x, y)) {
         return Hover::Bell;
@@ -406,6 +423,11 @@ pub fn describe(d: &mut Desktop) -> Element {
         });
         children.push(volume);
     }
+    if let Some(rect) = layout.battery {
+        let mut battery = describe::node("button", tr("Battery"), rect);
+        battery.text = d.battery.map(crate::battery::BatteryInfo::summary);
+        children.push(battery);
+    }
     if let Some(rect) = layout.notifications {
         children.push(describe::node("button", tr("Notifications"), rect));
     }
@@ -459,6 +481,11 @@ pub fn click(d: &mut Desktop, x: f64, y: f64, button: Button, _time: u32) {
             Button::Left => d.open_popup(Popup::Volume),
             Button::Middle => d.toggle_mute(),
             Button::Right => d.open_popup(Popup::PanelMenu(x as i32, PanelTarget::Volume)),
+        },
+        Hover::Battery => match button {
+            Button::Left => d.open_popup(Popup::Battery),
+            Button::Right => d.open_popup(Popup::PanelMenu(x as i32, PanelTarget::Battery)),
+            Button::Middle => {}
         },
         Hover::Bell => match button {
             Button::Left => d.open_popup(Popup::Notifications),
@@ -774,6 +801,23 @@ pub fn draw(d: &mut Desktop, canvas: &mut Canvas<'_>) {
         }
     }
 
+    if let Some(rect) = layout.battery {
+        if d.hover == Hover::Battery || d.popup == Popup::Battery {
+            canvas.fill_rounded(
+                rect,
+                5.0,
+                if d.popup == Popup::Battery {
+                    ui::active_bg()
+                } else {
+                    ui::hover_bg()
+                },
+            );
+        }
+        if let Some(battery) = d.battery {
+            ui::draw_battery(canvas, rect, battery);
+        }
+    }
+
     if let Some(rect) = layout.notifications {
         ui::notifications::draw_bell_button(d, canvas, rect);
     }
@@ -1024,5 +1068,58 @@ mod tests {
             d.take_requests().as_slice(),
             [Request::SwitchDesktop(0)]
         ));
+    }
+
+    #[test]
+    fn battery_widget_hides_without_battery_and_opens_popup_and_menu() {
+        let mut d = desktop();
+        d.config.show_volume = true;
+        d.volume = Some(crate::desktop::Volume {
+            percent: 50,
+            muted: false,
+        });
+        assert!(layout(&mut d).battery.is_none());
+
+        let reading = crate::battery::BatteryInfo {
+            percent: 60,
+            status: crate::battery::BatteryStatus::PluggedIn,
+            charge_inhibited: true,
+            time_remaining_mins: None,
+            power_mw: None,
+            cycle_count: Some(42),
+            count: 1,
+        };
+        d.set_battery(Some(reading));
+        let l = layout(&mut d);
+        let bat = l.battery.expect("battery rect shown");
+        let vol = l.volume.expect("volume rect shown");
+        assert_eq!(vol.right() + GAP, bat.x);
+
+        let desc = describe(&mut d);
+        assert!(
+            desc.children.iter().any(|c| c.name == tr("Battery")
+                && c.text.as_deref() == Some("60% · Plugged in (charge inhibited)"))
+        );
+
+        let center = (
+            f64::from(bat.x) + f64::from(bat.w) / 2.0,
+            f64::from(bat.y) + f64::from(bat.h) / 2.0,
+        );
+        assert_eq!(hit(&mut d, center.0, center.1), Hover::Battery);
+        click(&mut d, center.0, center.1, Button::Left, 0);
+        assert_eq!(d.popup, Popup::Battery);
+        assert!(
+            crate::describe::describe(&mut d, |_| Some((0, 0)))
+                .surfaces
+                .iter()
+                .any(|s| s.name == tr("Battery"))
+        );
+        assert!(d.render_panel().is_some());
+
+        click(&mut d, center.0, center.1, Button::Right, 0);
+        assert_eq!(d.popup, Popup::PanelMenu(center.0 as i32, PanelTarget::Battery));
+
+        d.config.show_battery = false;
+        assert!(layout(&mut d).battery.is_none());
     }
 }

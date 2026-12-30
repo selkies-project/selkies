@@ -486,6 +486,81 @@ pub fn speaker_path(rect: Rect, level: u8, muted: bool) -> (Path, Option<Path>) 
     (body, waves.finish())
 }
 
+/// Draws a compact battery glyph inside `rect`: outline, positive terminal nub,
+/// charge-level fill, and a charging bolt or AC plug badge when connected to AC.
+///
+/// # Arguments
+/// * `canvas` - The target canvas.
+/// * `rect` - The logical box the glyph is centered in.
+/// * `battery` - The battery reading to represent.
+pub fn draw_battery(canvas: &mut Canvas<'_>, rect: Rect, battery: crate::battery::BatteryInfo) {
+    use crate::battery::BatteryStatus;
+
+    let low = battery.is_low();
+    let warn = rgb(0xda, 0x44, 0x53);
+    let outline_color = if low { warn } else { text() };
+    let fill_color = if low {
+        warn
+    } else if battery.status == BatteryStatus::Charging {
+        accent()
+    } else if battery.status == BatteryStatus::PluggedIn {
+        text_alpha(0xc0)
+    } else {
+        text()
+    };
+
+    let has_badge = matches!(battery.status, BatteryStatus::Charging | BatteryStatus::PluggedIn);
+    let body_x = if has_badge {
+        rect.x + (rect.w - 28).max(0) / 2 + 9
+    } else {
+        rect.x + (rect.w - 20).max(0) / 2
+    };
+    let body_y = rect.y + (rect.h - 12) / 2;
+    let body = Rect::new(body_x, body_y, 18, 12);
+    let nub = Rect::new(body.right(), body.y + 3, 2, 6);
+
+    canvas.stroke_rounded(body, 2.0, 1.4, outline_color);
+    canvas.fill_rounded(nub, 1.0, outline_color);
+
+    let max_w = body.w - 4;
+    let fill_w = if battery.percent == 0 {
+        0
+    } else {
+        ((max_w as f32 * f32::from(battery.percent.min(100)) / 100.0).round() as i32).clamp(2, max_w)
+    };
+    if fill_w > 0 {
+        let fill = Rect::new(body.x + 2, body.y + 2, fill_w, body.h - 4);
+        canvas.fill_rounded(fill, 1.0, fill_color);
+    }
+
+    match battery.status {
+        BatteryStatus::Charging => {
+            let gx = (body.x - 6) as f32;
+            let gy = body.y as f32 + 6.0;
+            let mut pb = PathBuilder::new();
+            pb.move_to(gx + 1.5, gy - 5.5);
+            pb.line_to(gx - 2.5, gy + 0.5);
+            pb.line_to(gx + 0.5, gy + 0.5);
+            pb.line_to(gx - 1.5, gy + 5.5);
+            pb.line_to(gx + 2.5, gy - 0.5);
+            pb.line_to(gx - 0.5, gy - 0.5);
+            pb.close();
+            if let Some(bolt) = pb.finish() {
+                canvas.fill_path(&bolt, accent());
+            }
+        }
+        BatteryStatus::PluggedIn => {
+            let gx = body.x - 9;
+            let gy = body.y + 2;
+            canvas.fill_rect(Rect::new(gx + 1, gy, 1, 3), text());
+            canvas.fill_rect(Rect::new(gx + 4, gy, 1, 3), text());
+            canvas.fill_rounded(Rect::new(gx, gy + 3, 6, 4), 1.5, text());
+            canvas.fill_rect(Rect::new(gx + 2, gy + 7, 2, 2), text());
+        }
+        BatteryStatus::Discharging | BatteryStatus::Full => {}
+    }
+}
+
 /// A cross centered in a box, for close buttons.
 ///
 /// # Arguments

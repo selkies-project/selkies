@@ -185,6 +185,8 @@ pub struct Config {
     pub show_clock: bool,
     /// Whether the volume control is shown when PulseAudio answers.
     pub show_volume: bool,
+    /// Whether the battery indicator is shown when a system battery is present.
+    pub show_battery: bool,
     /// Whether the show-desktop button is shown.
     pub show_desktop_button: bool,
     /// Desktop file IDs pinned at the top of the start menu.
@@ -254,6 +256,7 @@ impl Default for Config {
             clock_format: "%H:%M".to_string(),
             show_clock: true,
             show_volume: true,
+            show_battery: true,
             show_desktop_button: true,
             favorites: Vec::new(),
             desktop_launchers: Vec::new(),
@@ -467,6 +470,7 @@ impl Config {
         }
         config.show_clock = truthy("show_clock", config.show_clock);
         config.show_volume = truthy("show_volume", config.show_volume);
+        config.show_battery = truthy("show_battery", config.show_battery);
         config.show_desktop_button = truthy("show_desktop_button", config.show_desktop_button);
         config.show_tray = truthy("show_tray", config.show_tray);
         config.panel_autohide = truthy("panel_autohide", config.panel_autohide);
@@ -546,7 +550,7 @@ impl Config {
 pub const WALLPAPER_KEYS: [&str; 4] = ["background_style", "background", "wallpaper", "wallpaper_mode"];
 
 /// The keys of the bar's and the start menu's settings, which share a page.
-pub const PANEL_KEYS: [&str; 25] = [
+pub const PANEL_KEYS: [&str; 26] = [
     "panel_position",
     "panel_height",
     "panel_width",
@@ -563,6 +567,7 @@ pub const PANEL_KEYS: [&str; 25] = [
     "menu_layout",
     "show_clock",
     "show_volume",
+    "show_battery",
     "show_desktop_button",
     "show_tray",
     "clock_format",
@@ -761,6 +766,7 @@ mod tests {
     fn builds_config() {
         let mut values = HashMap::new();
         values.insert("show_clock".to_string(), "no".to_string());
+        values.insert("show_battery".to_string(), "off".to_string());
         values.insert("favorites".to_string(), "foot, firefox.desktop".to_string());
         values.insert("background".to_string(), "#102030".to_string());
         values.insert("wallpaper_mode".to_string(), "Center".to_string());
@@ -769,6 +775,8 @@ mod tests {
         let config = Config::from_values(&values);
         assert!(!config.show_clock);
         assert!(config.show_volume);
+        assert!(Config::default().show_battery);
+        assert!(!config.show_battery);
         assert_eq!(
             config.favorites,
             vec!["foot.desktop".to_string(), "firefox.desktop".to_string()]

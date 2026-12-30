@@ -331,6 +331,8 @@ pub enum PanelTarget {
     Clock,
     /// The volume control.
     Volume,
+    /// The battery status indicator.
+    Battery,
     /// The system tray strip.
     Tray,
     /// The show desktop button.
@@ -350,6 +352,8 @@ pub enum Popup {
     Launcher,
     /// The volume slider.
     Volume,
+    /// The battery details popup.
+    Battery,
     /// The month calendar.
     Calendar,
     /// The notification center.
@@ -376,6 +380,8 @@ pub enum Hover {
     Task(usize),
     /// The volume control.
     Volume,
+    /// The battery status indicator.
+    Battery,
     /// The clock.
     Clock,
     /// The show desktop button.
@@ -535,6 +541,8 @@ pub struct Desktop {
     pub volume: Option<Volume>,
     /// Whether the volume slider is being dragged.
     pub volume_drag: bool,
+    /// Battery reading, or `None` when no system battery is present.
+    pub battery: Option<crate::battery::BatteryInfo>,
     /// The clock text.
     pub clock: String,
     /// The month the calendar shows, offset in months from the current one.
@@ -749,6 +757,7 @@ impl Desktop {
             shown_desktop: Vec::new(),
             volume: None,
             volume_drag: false,
+            battery: None,
             clock: String::new(),
             calendar_offset: 0,
             requests: Vec::new(),
@@ -1221,6 +1230,9 @@ impl Desktop {
         if !self.config.panel_autohide {
             self.panel_hidden = false;
             self.hide_at = None;
+        }
+        if !self.config.show_battery && self.popup == Popup::Battery {
+            self.close_popup();
         }
         crate::i18n::select(self.config.language.as_deref());
         ui::set_theme(self.config.theme);
@@ -2882,6 +2894,7 @@ impl Desktop {
                     trf("Volume {n}%", &[("n", &v.percent.to_string())])
                 }
             }),
+            Hover::Battery => self.battery.map(crate::battery::BatteryInfo::summary),
             Hover::Clock => Some(crate::clock::format_now("%A, %B %-d, %Y")),
             Hover::ShowDesktop => Some(tr("Show desktop").to_string()),
             Hover::Bell => Some(notifications::bell_tooltip(self)),
@@ -2962,6 +2975,20 @@ impl Desktop {
                 self.close_popup();
             }
             self.panel_dirty = true;
+        }
+    }
+
+    /// Sets the system battery reading reported by sysfs.
+    ///
+    /// # Arguments
+    /// * `battery` - The new battery reading, or `None` when no system battery exists.
+    pub fn set_battery(&mut self, battery: Option<crate::battery::BatteryInfo>) {
+        if self.battery != battery {
+            self.battery = battery;
+            if battery.is_none() && self.popup == Popup::Battery {
+                self.close_popup();
+            }
+            self.mark_bars_dirty();
         }
     }
 
@@ -3314,6 +3341,7 @@ impl Desktop {
                         Popup::Menu => menu::click(self, x, y, button),
                         Popup::Launcher => launcher::click(self, x, y, button),
                         Popup::Volume => popups::volume_click(self, x, y, button),
+                        Popup::Battery => popups::battery_click(self, x, y, button),
                         Popup::Calendar => popups::calendar_click(self, x, y, button),
                         Popup::TaskMenu(_) => popups::task_menu_click(self, x, y, button),
                         Popup::PanelMenu(..) => settings::panel_menu_click(self, x, y, button),
@@ -3338,6 +3366,12 @@ impl Desktop {
                     }
                     if let Hover::Volume = panel::hit(self, x, y)
                         && was == Popup::Volume
+                        && button == Button::Left
+                    {
+                        return;
+                    }
+                    if let Hover::Battery = panel::hit(self, x, y)
+                        && was == Popup::Battery
                         && button == Button::Left
                     {
                         return;

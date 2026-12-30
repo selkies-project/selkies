@@ -169,5 +169,6 @@ fn describe_popup(d: &mut Desktop) -> Option<(u32, &'static str, Element)> {
         Popup::PanelMenu(x, _) => (8, tr("Menu"), ui::settings::describe_panel_menu(d, x)),
         Popup::DesktopMenu(x, y) => (9, tr("Menu"), ui::desktop_menu::describe(d, (x, y))),
         Popup::TrayMenu => (10, tr("Menu"), ui::tray_menu::describe(d)?),
+        Popup::Battery => (11, tr("Battery"), ui::popups::describe_battery(d)?),
     })
 }
