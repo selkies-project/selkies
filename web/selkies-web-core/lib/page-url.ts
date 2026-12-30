@@ -121,8 +121,8 @@ export function sessionPageURL(keyword: string): string {
 
 /**
  * The page URL a sharing link starts from: this page without its fragment and
- * without a `token` query parameter, so a link handed to someone else never
- * carries the sharer's own credential.
+ * without `token`, `display`, or `view` query parameters, so a link handed to
+ * someone else carries neither the sharer's credential nor a page selection.
  */
 export function shareablePageURL(): string {
   if (typeof window === 'undefined' || !window.location) return '';
@@ -153,8 +153,8 @@ export function cleanSessionPageURL(): string {
 
 /**
  * `shareablePageURL` as a page-relative link: the path and the query without
- * `token`, every segment and value encoded again, for the `href` of a link the
- * page renders.
+ * `token`, `display`, or `view`, every segment and value encoded again, for
+ * the `href` of a link the page renders.
  */
 export function shareablePagePath(): string {
   if (typeof window === 'undefined' || !window.location) return '';
@@ -162,7 +162,7 @@ export function shareablePagePath(): string {
     try { return decodeURIComponent(part); } catch (_) { return part; }
   };
   const url = new URL(window.location.href);
-  url.searchParams.delete('token');
+  for (const key of ['token', 'display', 'view']) url.searchParams.delete(key);
   const segments: string[] = [];
   for (const segment of url.pathname.split('/')) segments.push(encodeURIComponent(decoded(segment)));
   const pairs: string[] = [];

@@ -39,7 +39,7 @@ const {
     SESSION_TOKEN_PROTOCOL, SESSION_TOKEN_PROTOCOL_PREFIX, getSessionToken, installSessionCookie,
     sessionAuthHeaders, sessionTokenInFragment, sessionTokenProtocols, withSessionToken,
 } = await import('../../web/selkies-web-core/lib/session-token.ts');
-const { fragmentWithSessionToken, sessionPageURL, shareablePageURL, urlFragmentKeyword } =
+const { fragmentWithSessionToken, sessionPageURL, shareablePagePath, shareablePageURL, urlFragmentKeyword } =
     await import('../../web/selkies-web-core/lib/page-url.ts');
 
 at('http://host.test/app/#token=f1');
@@ -111,5 +111,12 @@ at('http://host.test/app/?token=q1&keep=1#player2');
 check('a sharing link drops a query token', shareablePageURL() === 'http://host.test/app/?keep=1', shareablePageURL());
 at('http://host.test/app/#display2-left&token=f1');
 check('a sharing link drops a fragment token', shareablePageURL() === 'http://host.test/app/', shareablePageURL());
+
+at('http://host.test/app/?display=2&view=1&token=q1&keep=1#player2');
+check('a clicked sharing link drops the token and display selection while keeping other parameters',
+      new URL(`${shareablePagePath()}#shared`, window.location.href).href === 'http://host.test/app/?keep=1#shared',
+      shareablePagePath());
+check('the copied sharing link opens the same page',
+      `${shareablePageURL()}#shared` === 'http://host.test/app/?keep=1#shared', shareablePageURL());
 
 process.exit(failed ? 1 : 0);
