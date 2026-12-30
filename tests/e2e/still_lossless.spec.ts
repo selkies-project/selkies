@@ -185,6 +185,36 @@ async function colorAt(page: Page, place: Placement, dpr: number, x: number, y: 
     return rgbAt(shot, 0, 0);
 }
 
+// Lose just the still subscription before the server speaks, with no error
+// event. Then refuse the first subscription after the server speaks.
+// Neither fault touches video or the other sends.
+const LOST_STILL_INIT = `
+window.__lostStill = [];
+window.__refusedStill = false;
+window.RTCPeerConnection = class extends RTCPeerConnection {
+    constructor(...args) {
+        super(...args);
+        this.addEventListener('datachannel', ({ channel }) => {
+            if (channel.label !== 'input') return;
+            let heard = false;
+            channel.addEventListener('message', () => { heard = true; }, { once: true });
+            const send = channel.send;
+            channel.send = function (data) {
+                if (!heard && (data === '_stillparts,1' || data === '_still,1')) {
+                    window.__lostStill.push(data);
+                    return;
+                }
+                if (heard && data === '_still,1' && !window.__refusedStill) {
+                    window.__refusedStill = true;
+                    throw new DOMException('Refused still subscription', 'OperationError');
+                }
+                return send.call(this, data);
+            };
+        });
+    }
+};
+`;
+
 /** Turns the setting on or off from the page, as the dashboard's switch does. */
 async function setLossless(page: Page, on: boolean): Promise<void> {
     await within(page.evaluate((video_lossless_still: boolean) =>
@@ -257,6 +287,8 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         res.check(`[${tag}] the tiles' canvas lies at the box of the element showing the video`, laid?.overlay != null && same(laid.overlay, laid), laid);
 
         // A page loaded onto the still screen is sent its exact pixels too.
+        const loseStill = tag === 'x11-wr-chromium-cpu';
+        if (loseStill) await page.addInitScript({ content: LOST_STILL_INIT });
         await page.reload({ waitUntil: 'load' });
         const back = await plays();
         place = await fitted(page, dpr);
@@ -265,6 +297,14 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
             return;
         }
         const [reloaded, seenAgain] = await waitExact(page, place, dpr, first, background, EXACT_S + SLACK_S + 5);
+        if (loseStill) {
+            const lost = await within(page.evaluate('window.__lostStill'));
+            // Blink can report open twice for a single incoming channel.
+            res.check(`[${tag}] the opening still subscription was lost`,
+                Array.isArray(lost) && lost.includes('_stillparts,1') && lost.includes('_still,1'), lost);
+            res.check(`[${tag}] the next still subscription was refused`,
+                await within(page.evaluate('window.__refusedStill')) === true);
+        }
         res.check(`[${tag}] a page loaded onto the still screen shows its exact colors within ${EXACT_S + SLACK_S} s`,
             reloaded !== null && reloaded <= EXACT_S + SLACK_S, { reloaded, ...seenAgain });
 

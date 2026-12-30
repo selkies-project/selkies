@@ -419,7 +419,7 @@ function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: st
  * `microphone` or `webcam`, when one that is on has no m-line in a new
  * connection's offer, the server having locked it off, and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
- * asks for with `_still,1` as the channel opens where it is set, and
+ * asks for with `_still,1` as the channel opens and on its first message, and
  * `onsentecho` the number of each `_sent,<n>` the server echoed
  * (lib/page-ping.ts).
  */
@@ -1039,20 +1039,13 @@ export class WebRTCClient {
 	}
 
 	/**
-	 * Adopts the data channel the server created; once it opens, gzip is
-	 * offered with `_gz,1` when the engine has `CompressionStream`, and
-	 * `ondatachannelopen` runs.
-	 *
-	 * Blink tells the page a channel the server opened is open as it hands it
-	 * over, whatever the state of the browser's own end of it. Where the SCTP
-	 * transport was not ready to send when the channel's OPEN arrived, that
-	 * end opens only once the transport is, and each send until then is
-	 * dropped with an `error` event as all that says so. What the open sends
-	 * (the gzip offer, the pad announce, the settings) is then lost, and the
-	 * session runs without it. The server speaks on the channel only once the
-	 * browser's end has acknowledged it, so a send that failed before the
-	 * server was first heard is taken for one of those, and the open runs
-	 * again at that first message, ahead of it.
+	 * Blink can report an incoming channel open before it can send,
+	 * even twice, with no error in time to retry lost sends. The server
+	 * greets the page once it has the browser's acknowledgement, without
+	 * waiting for the page to speak. Restore the session once, on that
+	 * first message, before processing the server's settings.
+	 * Ask for stills early too for servers that offer the first screen
+	 * only at join. Repeating that request starts no second writer.
 	 * @param event
 	 */
 	_onPeerdDataChannel(event: RTCDataChannelEvent): void {
@@ -1066,38 +1059,47 @@ export class WebRTCClient {
 		this._send_channel = channel;
 		channel.binaryType = 'arraybuffer';
 		let heard = false;
-		let lostAtOpen = false;
-		const opened = (): void => {
-			if (typeof CompressionStream !== 'undefined') {
-				channel.send('_gz,1');
+		const active = (): boolean => channel === this._send_channel && channel.readyState === 'open';
+		// A refused offer must not skip the next one or the session settings.
+		const offer = (message: string): boolean => {
+			try {
+				channel.send(message);
+				return true;
+			} catch (error) {
+				this._setError(`Could not send ${message} on the input channel: ${String(error)}`);
+				return false;
 			}
-			if (this.onstill !== null) {
-				channel.send('_stillparts,1');
-				channel.send('_still,1');
-			}
-			if (this.ondatachannelopen !== null)
-				this.ondatachannelopen();
 		};
+		const requestStill = (): boolean => {
+			if (this.onstill === null) return true;
+			offer('_stillparts,1');
+			return offer('_still,1');
+		};
+		channel.addEventListener('open', () => {
+			if (!heard && active()) requestStill();
+		}, { once: true });
+		channel.addEventListener('message', () => {
+			heard = true;
+			if (!active()) return;
+			if (typeof CompressionStream !== 'undefined') offer('_gz,1');
+			if (!requestStill()) {
+				// The channel refused the subscription itself. Give it one
+				// more chance on the next message, without replaying input.
+				channel.addEventListener('message', () => {
+					if (active()) requestStill();
+				}, { once: true });
+			}
+			if (active()) this.ondatachannelopen?.();
+		}, { once: true });
 		channel.onmessage = (message: MessageEvent<string | ArrayBuffer>): void => {
-			if (!heard) {
-				heard = true;
-				if (lostAtOpen && channel === this._send_channel && channel.readyState === 'open') {
-					this._setStatus("Data channel sends before it opened were lost; opening it again");
-					opened();
-				}
-			}
-			this._onPeerDataChannelMessage(message);
+			if (channel === this._send_channel) this._onPeerDataChannelMessage(message);
 		};
-		channel.onopen = opened;
 		channel.onclose = (): void => {
-			if (this.ondatachannelclose !== null)
-				this.ondatachannelclose();
+			if (channel === this._send_channel) this.ondatachannelclose?.();
 		};
 		channel.onerror = (event: RTCErrorEvent): void => {
-			if (!heard && channel.readyState === 'open') {
-				lostAtOpen = true;
-				return;
-			}
+			if (channel !== this._send_channel) return;
+			if (!heard && channel.readyState === 'open') return;
 			this._setError(`Unexpected error, data channel closed, ${event.error || 'unknown error'}`);
 		}
 	}

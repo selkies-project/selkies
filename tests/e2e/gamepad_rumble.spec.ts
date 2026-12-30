@@ -22,8 +22,8 @@
 //   stop.
 // - lost open: Blink can tell the page a channel the server opened is open
 //   before its own end of the channel is, and what the page sends until then
-//   is lost with only an error event to say so; the pad it announced there
-//   still drives its slot.
+//   is lost with only an error event to say so. The pad is announced after
+//   the server is first heard and drives its slot.
 // - touch: the on-screen touch gamepad's pad vibrates the device through
 //   `navigator.vibrate`, stubbed, since a desktop engine has no motor.
 // - dashboards: each layout's Rumble toggle turns playing off in the core,
@@ -393,14 +393,12 @@ async function pads(url: string, mode: string, preload: string, runtime: string,
     }
 }
 
-// The input channel as Blink hands it over before its own end is open: the
-// page reads it open, and each send until the server is first heard on it is
-// dropped and reported by an error event, as the native layer's failed send
-// is. The browser's end opens before the server's first message, so the
-// window here holds the real one, and its errors lead that message as the
-// real ones do: they are raised before any other task runs.
+// Drop early sends and signal their errors before the first server message.
+// Refuse the gzip offer synchronously too. Neither failure should cost the
+// page its gamepad announcement.
 const LOST_OPEN_INIT = `
-window.__lostAtOpen = [];
+window.__padAnnouncements = [];
+window.__gzipRefused = false;
 (() => {
   const Native = window.RTCPeerConnection;
   window.RTCPeerConnection = function (...args) {
@@ -412,8 +410,12 @@ window.__lostAtOpen = [];
       ch.addEventListener('message', () => { heard = true; });
       const send = ch.send;
       ch.send = function (data) {
+        if (typeof data === 'string' && data.startsWith('js,c,')) window.__padAnnouncements.push(heard);
+        if (heard && data === '_gz,1') {
+          window.__gzipRefused = true;
+          throw new DOMException('Refused gzip offer', 'OperationError');
+        }
         if (heard) return send.call(this, data);
-        window.__lostAtOpen.push(typeof data === 'string' ? data.slice(0, 12) : 'binary');
         queueMicrotask(() => ch.dispatchEvent(new RTCErrorEvent('error', {
           error: new RTCError({ errorDetail: 'data-channel-failure' }, 'Failed to send data') })));
       };
@@ -431,13 +433,14 @@ async function lostOpen(url: string, mode: string, preload: string, runtime: str
     try {
         await waitVideo(page, mode);
         await press(page);
-        const lost = await evalJs(page, 'window.__lostAtOpen');
-        const announceLost = Array.isArray(lost) && lost.some((m) => typeof m === 'string' && m.startsWith('js,c'));
-        res.check(`${tag}: the pad's announce went into the channel before it opened`, announceLost, lost);
+        res.check(`${tag}: the gzip offer was refused`, await evalJs(page, 'window.__gzipRefused') === true);
+        const announcements = await evalJs(page, 'window.__padAnnouncements');
+        res.check(`${tag}: the first pad announcement follows the server's first message`,
+            Array.isArray(announcements) && announcements[0] === true, announcements);
         const played = runApp(preload, runtime);
         await sleep(300);
         const [plays] = playsAndStops(await calls(page));
-        res.check(`${tag}: and the pad drives its slot all the same`, played !== null && plays.length > 0, plays.slice(0, 1));
+        res.check(`${tag}: and the pad drives its slot`, played !== null && plays.length > 0, plays.slice(0, 1));
     } finally {
         await opened.close();
     }
