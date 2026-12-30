@@ -3399,6 +3399,8 @@ fn amd_dcc(modifier: u64) -> bool {
 /// also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain `TILING_Y` without setting
 /// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle. Lunar Lake / Panther Lake's
 /// single-plane `I915_FORMAT_MOD_4_TILED_LNL_CCS` imports as well, and VPP converts it into noise.
+/// Battlemage's `I915_FORMAT_MOD_4_TILED_BMG_CCS` takes the same path in iHD and is untested; it
+/// stays allowed.
 ///
 /// Mesa's radeonsi imports AMD's DCC modifiers, then reads the compressed bytes as plain pixels
 /// where it converts the frame off the shader cores: on VCN's own converter (EFC, VCN 2 and
