@@ -275,15 +275,17 @@ in the file. Docker starts both again with TrueNAS.
   -chardev dbus,id=selkies_cam,name=org.qemu.usbredir.webcam -device usb-redir,chardev=selkies_cam,bus=selkies_usb.0
   ```
 
-- **Microphone:** add `--microphone` to the `selkies qemu` command, in
-  `selkies-vm@.service` or `compose.yaml`, and start Selkies anew. The page's side
-  menu then turns it on.
+- **Microphone:** add `--microphone` to the `selkies qemu` command. On Proxmox it is
+  in `selkies-vm@.service`; then run `systemctl daemon-reload` and
+  `systemctl restart selkies-vm@100`. On TrueNAS it is in `compose.yaml`; then run
+  `docker compose up -d`. The microphone is turned on in the page's side menu.
 - **A microphone that crackles:** this depends on the host, and not every one has it.
   QEMU's sound timer is due every 10 ms and takes at most 11 ms of sound each
   time, so where it comes late, as it can on a host that is a virtual machine
   itself, some of the sound is lost after the first seconds. There, have it run
-  twice as often: in the machine's arguments, write
-  `-audiodev dbus,id=selkies_snd,timer-period=5000`, and stop and start the machine.
+  twice as often: in the machine's arguments, change `-audiodev dbus,id=selkies_snd`
+  to `-audiodev dbus,id=selkies_snd,timer-period=5000`, and stop and start the
+  machine.
 - **First start:** `--reconnect` alone does not cover a machine that is still off
   when Selkies starts; `--wait` does.
 - **No clipboard in Windows:** its SPICE agent ends while nobody answers it on
