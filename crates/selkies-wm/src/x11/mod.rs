@@ -2559,7 +2559,13 @@ impl Manager {
                 }
             }
             self.replayed = None;
-        } else if pressed {
+        } else if pressed
+            || (on_client
+                && self
+                    .replayed
+                    .as_ref()
+                    .is_some_and(|replayed| replayed.button == detail))
+        {
             self.replayed = None;
         }
         let kind = match detail {
