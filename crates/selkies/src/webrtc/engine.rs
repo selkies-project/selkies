@@ -455,6 +455,9 @@ pub struct RtcEngine {
     /// Peers between their start and their entry in `peers`, by the display each streams: their
     /// senders already ride the display's graph, so the display stays consumed.
     starting: Mutex<HashMap<String, String>>,
+    /// Held while a display's media starts: a controller's answer starts it and its connection asks
+    /// for it again, which has to find it running and not half open.
+    media_start: tokio::sync::Mutex<()>,
     pub(crate) displays: Mutex<HashMap<String, Arc<DisplayGraph>>>,
     pub(crate) last_cursor: Mutex<Option<Json>>,
     common: Mutex<HashMap<(String, bool), CommonFrames<u64>>>,
@@ -478,6 +481,7 @@ impl RtcEngine {
             certificate,
             peers: Mutex::new(PeerTable::default()),
             starting: Mutex::new(HashMap::new()),
+            media_start: tokio::sync::Mutex::new(()),
             displays: Mutex::new(HashMap::new()),
             last_cursor: Mutex::new(None),
             common: Mutex::new(HashMap::new()),
@@ -1245,7 +1249,10 @@ impl RtcEngine {
                 if healed && let Some(channel) = &channel {
                     self.host().data_healed(peer_id, channel);
                 }
-                self.host().start_display_media(&display).await;
+                {
+                    let _one = self.media_start.lock().await;
+                    self.host().start_display_media(&display).await;
+                }
                 info!(target: "webrtc", "Peer connection established for {peer_id} ({}).", client_type.as_str());
             }
             PeerState::Closed => {
@@ -1293,7 +1300,35 @@ impl RtcEngine {
             .map_err(|e| e.to_string())?;
         self.settle_video_codec(peer_id, &settled).await;
         self.settle_audio_codec(peer_id, &settled).await;
+        let (engine, peer) = (self.clone(), peer_id.to_string());
+        tokio::spawn(async move { engine.start_media_early(&peer).await });
         Ok(())
+    }
+
+    /// Start the media of a controller's display once its answer has settled the codecs: opening a
+    /// capture and an encoder takes as long as ICE and DTLS do over a relay, and what is coded
+    /// before the peer connects is dropped, a key frame following as it does. A controller gone
+    /// meanwhile leaves nothing running behind it.
+    pub(crate) async fn start_media_early(self: &Arc<Self>, peer_id: &str) {
+        let _one = self.media_start.lock().await;
+        let display = {
+            let peers = self.peers.lock();
+            match peers.get(peer_id) {
+                Some(p) if p.client_type == ClientType::Controller => p.display_id.clone(),
+                _ => return,
+            }
+        };
+        let host = self.host();
+        host.start_display_media(&display).await;
+        let consumed = self
+            .peers
+            .lock()
+            .iter()
+            .any(|(_, p)| p.display_id == display)
+            || self.starting.lock().values().any(|d| *d == display);
+        if !consumed {
+            host.stop_display_media(&display).await;
+        }
     }
 
     /// Add a candidate a peer trickled.

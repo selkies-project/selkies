@@ -1320,12 +1320,18 @@ struct RecordingHost {
     policy_off: Mutex<HashSet<String>>,
     key_frames: Mutex<Vec<String>>,
     healed: Mutex<Vec<String>>,
+    /// Makes the start of a display's media wait until told.
+    held: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 #[async_trait]
 impl EngineHost for RecordingHost {
     async fn start_display_media(&self, display: &str) {
         self.started.lock().push(display.to_string());
+        let held = self.held.lock().clone();
+        if let Some(held) = held {
+            held.notified().await;
+        }
     }
     async fn stop_display_media(&self, display: &str) {
         self.stopped.lock().push(display.to_string());
@@ -1384,6 +1390,40 @@ fn has_peer(engine: &RtcEngine, id: &str) -> bool {
 
 fn has_graph(engine: &RtcEngine, display: &str) -> bool {
     engine.displays.lock().contains_key(display)
+}
+
+#[tokio::test]
+async fn lifecycle_a_controllers_answer_starts_the_media_and_a_viewers_does_not() {
+    let (engine, host) = engine_rig();
+    start(&engine, "v1", ClientType::Viewer, "primary").await;
+    start(&engine, "c1", ClientType::Controller, "primary").await;
+    engine.start_media_early("v1").await;
+    engine.start_media_early("gone").await;
+    assert!(host.started.lock().is_empty());
+    engine.start_media_early("c1").await;
+    assert_eq!(*host.started.lock(), ["primary"]);
+    assert!(host.stopped.lock().is_empty());
+    engine.stop_all_rtc_connections().await;
+}
+
+#[tokio::test]
+async fn lifecycle_a_controller_gone_while_its_media_starts_leaves_none_running() {
+    let (engine, host) = engine_rig();
+    start(&engine, "c1", ClientType::Controller, "primary").await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *host.held.lock() = Some(hold.clone());
+    let early = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.start_media_early("c1").await }
+    });
+    while host.started.lock().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    engine.stop_rtc_connection("c1", "controller").await;
+    host.stopped.lock().clear();
+    hold.notify_one();
+    early.await.unwrap();
+    assert_eq!(*host.stopped.lock(), ["primary"]);
 }
 
 #[tokio::test]
