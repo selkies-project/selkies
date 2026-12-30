@@ -654,6 +654,24 @@ impl AudioControl {
         None
     }
 
+    /// Whether a configured bare name refers to an existing source.
+    ///
+    /// An absent name retains the legacy sink-name behavior. A failed listing is unknown,
+    /// so callers must not create a sink or change the default based on it.
+    async fn is_direct_capture_source(&mut self, device: Option<&str>) -> Option<bool> {
+        let Some(name) = device.filter(|name| !name.is_empty() && !name.ends_with(".monitor"))
+        else {
+            return Some(false);
+        };
+        self.op(
+            "source list",
+            |b| Box::pin(async move { b.source_list().await.map(Some) }),
+            None,
+        )
+        .await
+        .map(|sources| sources.iter().any(|source| source.name == name))
+    }
+
     /// Make sure the sink whose monitor the server captures exists.
     ///
     /// A container's PipeWire or PulseAudio comes up with no sink at all when the host exposes
@@ -669,9 +687,17 @@ impl AudioControl {
     /// control plane set the default. A sink that was already there is left as it is, its place
     /// among the defaults included.
     ///
-    /// Best effort: false only means the capture will fail for the usual reasons, so callers
+    /// An existing source named directly needs no sink; when its lookup fails, leave the output
+    /// untouched. A missing bare name still names a sink for compatibility.
+    ///
+    /// Best effort: false only means the capture may fail for the usual reasons, so callers
     /// proceed and let pcmflux report.
     pub async fn ensure_capture_sink(&mut self, audio_device_name: Option<&str>) -> bool {
+        match self.is_direct_capture_source(audio_device_name).await {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => {}
+        }
         let sink = capture_sink_name(audio_device_name);
         let Some(created) = self.provide_null_sink(&sink, capture_channels()).await else {
             return false;
@@ -838,9 +864,10 @@ impl AudioControl {
 
     /// Provision the `SelkiesVirtualMic` control plane shared by both transports.
     ///
-    /// Creates the `input` and capture null sinks, loads `module-virtual-source` bridging
-    /// `input.monitor` to a recordable source, and makes them the system default sink and source
-    /// so an app recording the default source hears the client's forwarded mic. The PCM data
+    /// Creates the `input` and, unless capturing a direct source, capture null sinks, loads `module-virtual-source` bridging
+    /// `input.monitor` to a recordable source, and makes it the default source so an app
+    /// recording it hears the client's forwarded mic. The capture sink becomes the default
+    /// output unless the capture names a direct source or the source lookup fails. The PCM data
     /// plane (pcmflux `AudioPlayback` into the `input` sink) belongs to the caller.
     ///
     /// Idempotent: an existing `SelkiesVirtualMic` is reused, so the websockets mic path and the
@@ -857,12 +884,15 @@ impl AudioControl {
         audio_device_name: Option<&str>,
         is_pcmflux_capturing: bool,
     ) -> (Option<u32>, bool) {
+        let direct_source = self.is_direct_capture_source(audio_device_name).await;
         let output_sink = capture_sink_name(audio_device_name);
         self.ensure_null_sink(VIRTUAL_MIC_SINK, 2).await;
-        self.ensure_null_sink(&output_sink, capture_channels())
-            .await;
-        if self.set_default_sink(&output_sink).await {
-            debug!(target: "audio", "Set system default sink to '{output_sink}'.");
+        if direct_source == Some(false) {
+            self.ensure_null_sink(&output_sink, capture_channels())
+                .await;
+            if self.set_default_sink(&output_sink).await {
+                debug!(target: "audio", "Set system default sink to '{output_sink}'.");
+            }
         }
         let existing = self
             .sources()
@@ -944,6 +974,7 @@ pub(super) mod tests {
         pub modules: HashMap<u32, String>,
         pub next_index: u32,
         pub refuse_connect: bool,
+        pub fail_source_list: bool,
         pub log: Vec<String>,
         pub virtual_source_appears: bool,
     }
@@ -1079,7 +1110,11 @@ pub(super) mod tests {
 
         async fn source_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
             self.op("source_list").await?;
-            Ok(self.scenario.server.lock().sources.clone())
+            let server = self.scenario.server.lock();
+            if server.fail_source_list {
+                return Err(AudioControlError::Failed("source listing failed".into()));
+            }
+            Ok(server.sources.clone())
         }
 
         async fn source_output_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
@@ -1216,6 +1251,87 @@ pub(super) mod tests {
             1,
             "close closes the client"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_source_keeps_the_output_and_microphone_provisioning_keeps_it_too() {
+        install_test_settings();
+        let scenario = Scenario::new();
+        {
+            let mut server = scenario.server.lock();
+            server.add_sink("speakers", None);
+            server.default_sink = Some("speakers".into());
+            server.add_source("direct-source", None, HashMap::new());
+        }
+        let mut ctl = control(&scenario, "t-direct");
+        assert!(ctl.ensure_capture_sink(Some("direct-source")).await);
+        assert_eq!(
+            ctl.resolve_capture_source(Some("direct-source"))
+                .await
+                .as_deref(),
+            Some("direct-source")
+        );
+        assert!(
+            ctl.ensure_virtual_microphone(Some("direct-source"), false)
+                .await
+                .0
+                .is_some()
+        );
+        let server = scenario.server.lock();
+        assert_eq!(server.default_sink.as_deref(), Some("speakers"));
+        assert!(!server.sinks.iter().any(|sink| sink.name == "direct-source"));
+        assert!(server.sinks.iter().any(|sink| sink.name == "input"));
+        assert_eq!(
+            server.default_source.as_deref(),
+            Some("output.SelkiesVirtualMic")
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_bare_source_keeps_legacy_sink_behavior() {
+        install_test_settings();
+        let scenario = Scenario::new();
+        let mut ctl = control(&scenario, "t-bare");
+        assert!(ctl.ensure_capture_sink(Some("legacy")).await);
+        assert_eq!(
+            scenario.server.lock().default_sink.as_deref(),
+            Some("legacy")
+        );
+        assert!(
+            scenario
+                .server
+                .lock()
+                .sinks
+                .iter()
+                .any(|sink| sink.name == "legacy")
+        );
+        let second = Scenario::new();
+        let mut mic = control(&second, "t-bare-mic");
+        assert!(
+            mic.ensure_virtual_microphone(Some("legacy"), false)
+                .await
+                .0
+                .is_some()
+        );
+        assert_eq!(second.server.lock().default_sink.as_deref(), Some("legacy"));
+    }
+
+    #[tokio::test]
+    async fn failed_source_lookup_does_not_change_output() {
+        install_test_settings();
+        let scenario = Scenario::new();
+        {
+            let mut server = scenario.server.lock();
+            server.add_sink("speakers", None);
+            server.default_sink = Some("speakers".into());
+            server.fail_source_list = true;
+        }
+        let mut ctl = control(&scenario, "t-source-error");
+        assert!(!ctl.ensure_capture_sink(Some("unknown")).await);
+        ctl.ensure_virtual_microphone(Some("unknown"), false).await;
+        let server = scenario.server.lock();
+        assert_eq!(server.default_sink.as_deref(), Some("speakers"));
+        assert!(!server.sinks.iter().any(|sink| sink.name == "unknown"));
     }
 
     #[tokio::test]
