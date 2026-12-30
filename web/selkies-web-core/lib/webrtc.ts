@@ -1073,6 +1073,7 @@ export class WebRTCClient {
 			}
 			if (this.onstill !== null) {
 				channel.send('_stillparts,1');
+				channel.send('_stillresume,1');
 				channel.send('_still,1');
 			}
 			if (this.ondatachannelopen !== null)

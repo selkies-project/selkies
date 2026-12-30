@@ -244,6 +244,11 @@ impl ChannelTx {
         self.still.1.set_parts();
     }
 
+    /// The page can resume a still refresh after a newer change.
+    pub fn resume_still(&self) {
+        self.still.1.set_resume();
+    }
+
     /// Mark the page as laying still tiles over its video (`_still,1`) and start their writer,
     /// until the channel closes; once, which it returns. To a page that joins parts it sends them within a
     /// `StillWindow`; to another it sends a tile once the peer acknowledged everything the
@@ -272,11 +277,15 @@ impl ChannelTx {
                     }
                     continue;
                 }
-                let Some(tile) = tiles.tile() else {
-                    continue;
-                };
                 channel.settle(STILL_DRAIN_TIMEOUT).await;
-                channel.send_binary(tile);
+                if !channel.is_open() {
+                    return;
+                }
+                if !tiles.parts()
+                    && let Some(tile) = tiles.tile()
+                {
+                    channel.send_binary(tile);
+                }
             }
         });
         true
@@ -329,6 +338,14 @@ impl ChannelTx {
         {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// The queue of a page that asked for still tiles.
+    pub fn still_queue(&self) -> Option<&StillTiles> {
+        self.still
+            .0
+            .load(Ordering::Relaxed)
+            .then_some(&self.still.1)
     }
 
     /// One still update toward a page laying them over its video, as `message`: a tile to the

@@ -14,6 +14,11 @@
 //! only the first tile to cover it since its last clear. When all the blocks a tile adds change
 //! again, the rest of that tile can be dropped, even if its edges are still on screen. A page
 //! that joins no parts takes whole tiles, each once it took the one before.
+//!
+//! A page that also says `_stillresume,1` can clear a late tile where it changed and
+//! replace a cached image even if the stamp and coverage repeat. Only such a page
+//! joining parts, caught up before a change, gets the optional group of unchanged
+//! PNGs that can follow it ([`distribute`]). The change keeps its own end.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
@@ -80,6 +85,10 @@ struct Queue {
     tiles: VecDeque<Queued>,
     /// The page joins parts.
     parts: bool,
+    /// The client also understands recovered tiles.
+    resume_capable: bool,
+    /// An invalidation while the change is being distributed cancels its saved tiles.
+    revision: u64,
     /// The refresh a tile of which went whole, until its end did.
     open: Option<u32>,
     /// The blocks the page holds, or will once what is queued went.
@@ -106,10 +115,144 @@ pub struct StillTiles {
     wake: tokio::sync::Notify,
 }
 
+/// PixelFlux can append a second group after the end of a change. Only a
+/// complete group of tiles with its own stamp can wait. Controls always go on.
+fn recovery(updates: &[StillUpdate]) -> Option<(usize, u32)> {
+    let first = updates
+        .iter()
+        .position(|u| matches!(u, StillUpdate::Tile { more: false, .. }))?;
+    let StillUpdate::Tile { stamp: change, .. } = updates[first] else {
+        return None;
+    };
+    let StillUpdate::Tile {
+        stamp, more: false, ..
+    } = *updates.last()?
+    else {
+        return None;
+    };
+    let tail = &updates[first + 1..];
+    (stamp != change && tail.iter().enumerate().all(|(i, u)| {
+        matches!(u, StillUpdate::Tile {stamp: s, more, ..} if *s == stamp && *more == (i + 1 < tail.len()))
+    })).then_some((first + 1, stamp))
+}
+
+/// Distribute ordinary updates first. Only offer the extra PNGs to a
+/// compatible page that was caught up before this change. Check again
+/// under one lock in case of a clear, a reset or a display switch.
+pub(crate) fn distribute<T>(
+    pages: &[T],
+    updates: &[StillUpdate],
+    queue: impl Fn(&T) -> Option<&StillTiles>,
+    mut send: impl FnMut(&T, &StillUpdate, &Bytes),
+) {
+    let (split, stamp) = recovery(updates).unwrap_or((updates.len(), 0));
+    let (change, saved) = updates.split_at(split);
+    let mut recipients = Vec::new();
+    if !saved.is_empty() {
+        for page in pages.iter().filter_map(queue) {
+            let q = page.queue.lock();
+            // Joining parts alone says nothing about invalidation or texture reuse.
+            if q.parts
+                && q.resume_capable
+                && q.follows
+                && q.tiles.is_empty()
+                && q.open.is_none()
+                && q.begun.is_none()
+            {
+                recipients.push((page, q.revision));
+            }
+        }
+    }
+    for update in change {
+        let message = crate::ws::protocol::still_message(update);
+        for page in pages {
+            send(page, update, &message);
+        }
+    }
+    if recipients.is_empty() {
+        return;
+    }
+    let mut tiles = Vec::with_capacity(saved.len());
+    let mut extra = 0;
+    for update in saved {
+        let StillUpdate::Tile { rect, more, .. } = update else {
+            return;
+        };
+        let message = crate::ws::protocol::still_message(update);
+        extra += message.len();
+        tiles.push((*rect, *more, message));
+    }
+    for (page, revision) in recipients {
+        let mut q = page.queue.lock();
+        if q.revision != revision || !q.follows || q.queued() + extra > QUEUED_MAX {
+            continue;
+        }
+        for (rect, more, message) in &tiles {
+            q.push(message.clone(), stamp, *rect, *more);
+        }
+        drop(q);
+        page.wake.notify_one();
+    }
+}
+
+impl Queue {
+    fn queued(&self) -> usize {
+        self.tiles.iter().map(|t| t.message.len()).sum()
+    }
+
+    /// Queue a tile if it adds coverage or closes a refresh the page needs.
+    ///
+    /// An earlier tile in this FIFO, or one already sent, supplies each block in `held`.
+    /// Counting the same blocks again would keep a whole series of strips for their
+    /// unchanged margins. A clear invalidates the changed blocks for both tiles.
+    ///
+    /// [`StillTiles::miss`] clears `held` but leaves the queue in place. The next restart resets
+    /// the page and drops any tiles still queued.
+    ///
+    /// A page that has not taken `QUEUED_MAX` of them is left the video in their place.
+    fn push(&mut self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) -> bool {
+        let [x, y, w, h] = rect.map(usize::from);
+        let (x0, y0) = (x / BLOCK, y / BLOCK);
+        let (x1, y1) = ((x + w).div_ceil(BLOCK), (y + h).div_ceil(BLOCK));
+        let mut fresh = vec![false; (x1 - x0) * (y1 - y0)];
+        for (slot, b) in fresh.iter_mut().zip(blocks(rect)) {
+            *slot = self.held.insert(b);
+        }
+        let ends = !more && self.begun == Some(stamp);
+        if !ends && !fresh.contains(&true) {
+            return false;
+        }
+        if self.queued() + message.len() > QUEUED_MAX {
+            self.tiles.clear();
+            self.open = None;
+            self.begun = None;
+            self.held.clear();
+            self.follows = false;
+            return false;
+        }
+        self.begun = more.then_some(stamp);
+        self.tiles.push_back(Queued {
+            message,
+            stamp,
+            ends: !more,
+            at: [x0, y0, x1, y1],
+            fresh,
+            sent: 0,
+        });
+        true
+    }
+}
+
 impl StillTiles {
     /// The page joins parts of a tile's message (`_stillparts,1`).
     pub fn set_parts(&self) {
         self.queue.lock().parts = true;
+    }
+
+    /// The page can invalidate a delayed tile and replace a cached picture
+    /// even when the frame number and coverage repeat (`_stillresume,1`).
+    pub fn set_resume(&self) {
+        self.queue.lock().resume_capable = true;
     }
 
     pub fn parts(&self) -> bool {
@@ -145,6 +288,7 @@ impl StillTiles {
     /// The page missed an update: the next restart resets it.
     pub fn miss(&self) {
         let mut queue = self.queue.lock();
+        queue.revision = queue.revision.wrapping_add(1);
         queue.follows = false;
         queue.held.clear();
     }
@@ -157,54 +301,16 @@ impl StillTiles {
         }
     }
 
-    /// Queue a tile if it adds coverage or closes a refresh the page needs.
-    ///
-    /// An earlier tile in this FIFO, or one already sent, supplies each block in `held`.
-    /// Counting the same blocks again would keep a whole series of strips for their
-    /// unchanged margins. A clear invalidates the changed blocks for both tiles.
-    ///
-    /// [`Self::miss`] clears `held` but leaves the queue in place. The next restart resets
-    /// the page and drops any tiles still queued.
-    ///
-    /// A page that has not taken `QUEUED_MAX` of them is left the video in their place.
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
-        let [x, y, w, h] = rect.map(usize::from);
-        let (x0, y0) = (x / BLOCK, y / BLOCK);
-        let (x1, y1) = ((x + w).div_ceil(BLOCK), (y + h).div_ceil(BLOCK));
-        let mut queue = self.queue.lock();
-        let mut fresh = vec![false; (x1 - x0) * (y1 - y0)];
-        for (slot, b) in fresh.iter_mut().zip(blocks(rect)) {
-            *slot = queue.held.insert(b);
+        if self.queue.lock().push(message, stamp, rect, more) {
+            self.wake.notify_one();
         }
-        let ends = !more && queue.begun == Some(stamp);
-        if !ends && !fresh.contains(&true) {
-            return;
-        }
-        let queued: usize = queue.tiles.iter().map(|t| t.message.len()).sum();
-        if queued + message.len() > QUEUED_MAX {
-            queue.tiles.clear();
-            queue.open = None;
-            queue.begun = None;
-            queue.held.clear();
-            queue.follows = false;
-            return;
-        }
-        queue.begun = more.then_some(stamp);
-        queue.tiles.push_back(Queued {
-            message,
-            stamp,
-            ends: !more,
-            at: [x0, y0, x1, y1],
-            fresh,
-            sent: 0,
-        });
-        drop(queue);
-        self.wake.notify_one();
     }
 
     /// Drop every tile queued: a reset made them stale.
     fn reset(&self) {
         let mut queue = self.queue.lock();
+        queue.revision = queue.revision.wrapping_add(1);
         queue.tiles.clear();
         queue.open = None;
         queue.begun = None;
@@ -216,6 +322,7 @@ impl StillTiles {
     /// longer supply any block. End a refresh that loses its last tile behind what remains.
     fn clear(&self, stamp: u32, rects: &[[u16; 4]]) {
         let mut queue = self.queue.lock();
+        queue.revision = queue.revision.wrapping_add(1);
         for b in rects.iter().copied().flat_map(blocks) {
             queue.held.remove(&b);
         }
@@ -545,6 +652,154 @@ mod tests {
             [crate::ws::protocol::still_message(&update)]
         );
         assert_eq!(taken(&page, &[tile(1 << 30, 0, false)]), (vec![], 0));
+    }
+
+    fn offer(page: &StillTiles, updates: &[StillUpdate]) {
+        distribute(
+            std::slice::from_ref(page),
+            updates,
+            |page| Some(page),
+            |page, u, msg| {
+                page.take(u, msg);
+            },
+        );
+    }
+
+    fn capable() -> StillTiles {
+        let page = StillTiles::default();
+        page.set_parts();
+        page.set_resume();
+        page.reset();
+        page
+    }
+
+    fn wire(stamp: u32, y: u16, more: bool) -> Bytes {
+        crate::ws::protocol::still_message(&tile(stamp, y, more))
+    }
+
+    #[test]
+    fn only_a_page_that_can_resume_and_join_parts_gets_the_background() {
+        let pages = [
+            StillTiles::default(),
+            StillTiles::default(),
+            StillTiles::default(),
+            capable(),
+        ];
+        pages[1].set_parts();
+        pages[2].set_resume();
+        for page in &pages {
+            page.reset();
+        }
+        distribute(
+            &pages,
+            &[tile(1, 0, false), tile(2, 16, true), tile(2, 32, false)],
+            |page| Some(page),
+            |page, u, msg| {
+                assert!(!page.take(u, msg));
+            },
+        );
+        for page in &pages[..3] {
+            assert!(!page.queue.lock().held.contains(&[0, 1]));
+            if page.parts() {
+                assert_eq!(joined(&rest(page, 50)), (vec![wire(1, 0, false)], vec![]));
+            } else {
+                assert_eq!(page.tile(), Some(wire(1, 0, false)));
+                assert!(page.tile().is_none());
+            }
+            // A later ordinary tile in the skipped area must still get through.
+            offer(page, &[tile(3, 16, false)]);
+            assert_eq!(page.queue.lock().tiles.len(), 1);
+        }
+        assert_eq!(
+            joined(&rest(&pages[3], 50)),
+            (
+                vec![wire(1, 0, false), wire(2, 16, true), wire(2, 32, false)],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn a_recovery_cannot_follow_a_reset_or_a_clear_during_distribution() {
+        for reset in [false, true] {
+            let page = capable();
+            distribute(
+                std::slice::from_ref(&page),
+                &[tile(1, 0, false), tile(2, 16, false)],
+                |page| Some(page),
+                |page, u, msg| {
+                    page.take(u, msg);
+                    if reset {
+                        page.reset();
+                    } else {
+                        page.clear(3, &[[0, 16, 16, 16]]);
+                    }
+                },
+            );
+            assert!(!page.queue.lock().held.contains(&[0, 1]));
+        }
+    }
+
+    #[test]
+    fn an_empty_clear_before_a_change_keeps_the_saved_group() {
+        let page = capable();
+        let marker = StillUpdate::Clear {
+            stamp: 0,
+            width: 64,
+            height: 48,
+            rects: Vec::new(),
+        };
+        let mut controls = 0;
+        distribute(
+            std::slice::from_ref(&page),
+            &[marker, tile(u32::MAX, 0, false), tile(0, 16, false)],
+            |page| Some(page),
+            |page, u, msg| {
+                if page.take(u, msg) {
+                    assert_eq!(msg.len(), 10);
+                    controls += 1;
+                }
+            },
+        );
+        assert_eq!(controls, 1);
+        assert_eq!(
+            joined(&rest(&page, 50)).0,
+            [wire(u32::MAX, 0, false), wire(0, 16, false)]
+        );
+    }
+
+    #[test]
+    fn a_change_reaches_both_pages_but_its_saved_tiles_only_the_idle_one() {
+        let pages = [capable(), capable()];
+        let busy = &pages[0];
+        busy.push(
+            Bytes::from(vec![0; QUEUED_MAX - 120]),
+            1,
+            [0, 0, 64, 16],
+            false,
+        );
+        let change = tile(2, 16, false);
+        let saved = tile(3, 32, false);
+        distribute(
+            &pages,
+            &[change, saved],
+            |page| Some(page),
+            |page, u, msg| {
+                assert!(!page.take(u, msg));
+            },
+        );
+        for (page, stamps) in pages.iter().zip([[1, 2], [2, 3]]) {
+            let queue = page.queue.lock();
+            assert_eq!(
+                queue.tiles.iter().map(|t| t.stamp).collect::<Vec<_>>(),
+                stamps
+            );
+            assert!(queue.follows);
+            assert!(queue.begun.is_none());
+            assert!(queue.held.contains(&[0, 1]));
+        }
+        assert!(!busy.queue.lock().held.contains(&[0, 2]));
+        assert!(pages[1].queue.lock().held.contains(&[0, 2]));
     }
 
     #[test]

@@ -630,12 +630,12 @@ impl RtcEngine {
         if channels.is_empty() {
             return;
         }
-        for update in updates {
-            let message = crate::ws::protocol::still_message(update);
-            for channel in &channels {
-                channel.send_still(update, message.clone());
-            }
-        }
+        crate::capture::still::distribute(
+            &channels,
+            updates,
+            ChannelTx::still_queue,
+            |channel, update, message| channel.send_still(update, message.clone()),
+        );
     }
 
     /// Updates of a display's still screen were lost ahead of every page: what they hold is not
@@ -1634,6 +1634,12 @@ impl RtcEngine {
         if msg == "_stillparts,1" {
             if let Some(channel) = channel {
                 channel.join_still_parts();
+            }
+            return;
+        }
+        if msg == "_stillresume,1" {
+            if let Some(channel) = channel {
+                channel.resume_still();
             }
             return;
         }
