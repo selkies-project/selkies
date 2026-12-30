@@ -3482,6 +3482,8 @@ impl Engine {
         self.set_hover(context, window);
     }
 
+    /// Return the primary hit `context` and its fallback (`Frame`, or `Root` for non-icon
+    /// `Desktop` hits) in mousebind dispatch order.
     fn mousebind_contexts(&mut self, context: Context) -> [Option<Context>; 2] {
         match context {
             Context::Client
@@ -3510,6 +3512,11 @@ impl Engine {
         }
     }
 
+    /// Return whether any configured mousebind at any `MouseEvent` stage matches the resolved
+    /// `mousebind_contexts(context)`, `button`, and normalized `bind_modifiers(modifiers)`.
+    ///
+    /// Broader than the stage-specific `run_mousebinds`: used to decide whether a modified
+    /// `Client` or `Desktop` press is consumed rather than replayed.
     fn has_mousebind(&mut self, context: Context, button: u32, modifiers: Modifiers) -> bool {
         let modifiers = bind_modifiers(modifiers);
         let contexts = self.mousebind_contexts(context);

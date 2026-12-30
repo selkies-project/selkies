@@ -145,9 +145,11 @@ impl Client {
         self.button_presses.borrow_mut().clear();
     }
 
-    /// Drains queued events and returns all recorded `ButtonPress` event windows.
-    fn take_button_presses(&self) -> Vec<Window> {
-        self.drain_events();
+    /// Syncs with the X server and observes events for `window`, returning any `ButtonPress`
+    /// event windows that arrive during that negative-observation window.
+    fn observe_button_presses(&self, window: Duration) -> Vec<Window> {
+        let _ = self.conn.get_input_focus().expect("sync").reply();
+        let _ = self.until(window, |c| !c.button_presses.borrow().is_empty());
         std::mem::take(&mut *self.button_presses.borrow_mut())
     }
 
@@ -443,7 +445,9 @@ fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
         "Alt_L release did not clear Mod1"
     );
     assert!(
-        client.take_button_presses().is_empty(),
+        client
+            .observe_button_presses(Duration::from_millis(150))
+            .is_empty(),
         "CSD client must not receive ButtonPress consumed by A-Left"
     );
 
@@ -477,7 +481,9 @@ fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
     );
     client.fake_button(1, false, start2.0 + 35, start2.1 + 25);
     assert!(
-        client.take_button_presses().is_empty(),
+        client
+            .observe_button_presses(Duration::from_millis(150))
+            .is_empty(),
         "CSD client must not receive ButtonPress on momentary A-Left Drag"
     );
 
@@ -514,7 +520,9 @@ fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
         !c.pointer_mask().contains(KeyButMask::MOD1)
     }));
     assert!(
-        client.take_button_presses().is_empty(),
+        client
+            .observe_button_presses(Duration::from_millis(150))
+            .is_empty(),
         "CSD client must not receive ButtonPress consumed by A-Right"
     );
 
@@ -543,7 +551,9 @@ fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
         "A-Middle did not lower the CSD window below the other window"
     );
     assert!(
-        client.take_button_presses().is_empty(),
+        client
+            .observe_button_presses(Duration::from_millis(150))
+            .is_empty(),
         "CSD client must not receive ButtonPress consumed by A-Middle"
     );
 
