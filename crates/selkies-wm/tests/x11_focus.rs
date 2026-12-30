@@ -1056,8 +1056,10 @@ fn fake_press(client: &Client, x: i32, y: i32) {
                 0,
             )
             .expect("fake press");
+        // The press of a hand comes later than the last move, and not every one is the manager's.
+        client.conn.flush().expect("flush");
+        thread::sleep(Duration::from_millis(10));
     }
-    client.conn.flush().expect("flush");
 }
 
 /// Send `_NET_WM_MOVERESIZE` (move with button 1) for `window` at root coordinates `(x, y)`.

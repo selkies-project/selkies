@@ -2610,7 +2610,7 @@ impl Manager {
         ));
         if self.moveresize_grab && !self.engine.grabbing() {
             self.moveresize_grab = false;
-            let _ = self.conn.ungrab_pointer(time);
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
         }
         if self.grabbed && self.overlays.is_empty() && !self.engine.grabbing() {
             self.set_grabbed(false);
@@ -2911,6 +2911,9 @@ impl Manager {
                 _ => return,
             };
             self.replayed = None;
+            // The press may have been on a window of the client's that the manager hears nothing
+            // of, such as a popup. The server refuses a grab stamped before it, and the drag would
+            // not see its release.
             let _ = self.conn.grab_pointer(
                 true,
                 self.root,
@@ -2919,13 +2922,13 @@ impl Manager {
                 GrabMode::ASYNC,
                 0u32,
                 0u32,
-                self.last_time,
+                x11rb::CURRENT_TIME,
             );
             self.moveresize_grab = true;
             self.dispatch(Event::Request { id, request });
             if !self.engine.grabbing() {
                 self.moveresize_grab = false;
-                let _ = self.conn.ungrab_pointer(self.last_time);
+                let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
             }
         } else if e.type_ == a._NET_MOVERESIZE_WINDOW {
             let flags = data[0];
