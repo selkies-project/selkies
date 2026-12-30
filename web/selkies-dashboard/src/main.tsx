@@ -102,7 +102,7 @@ async function coreStarted(): Promise<void> {
 
 const currentHash = urlFragmentKeyword();
 const noDashboardModes = ['#shared', '#player2', '#player3', '#player4'];
-const sharedDisplayHash = /^#display[2-9]\d*-shared$/.test(currentHash);
+const sharedDisplayHash = /^#display(?:[1-9]\d+|[2-9])-shared$/.test(currentHash);
 const viewOnlyQuery = queryViewOnly();
 const playerClientModes = ['#player2', '#player3', '#player4'];
 /** A display cell in the grid overview embeds this page without its own chrome. */

@@ -686,7 +686,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	});
 
 	const hash = urlFragmentKeyword();
-	const hashSharedDisplay = /^#display[2-9]\d*-shared$/.test(hash);
+	const hashSharedDisplay = /^#display(?:[1-9]\d+|[2-9])-shared$/.test(hash);
 	const viewOnlyQuery = queryViewOnly();
 	if (hash === '#shared' || hashSharedDisplay || viewOnlyQuery) {
         clientRole = CLIENT_VIEWER;
@@ -724,7 +724,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * two displays' picks never share a key; must match the dashboards'
 	 * `getPrefixedKey` and the WebSocket core.
 	 */
-	const hashDisplay = /^#display([2-9]\d*)/.exec(hash);
+	const hashDisplay = /^#display((?:[1-9]\d+|[2-9]))/.exec(hash);
 	const queryDisplay = queryDisplayId();
 	const storedDisplay = hash === '' ? selectedDisplayId() : null;
 	const storageDisplayId = hashDisplay ? `display${hashDisplay[1]}`
@@ -1721,7 +1721,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			if (Object.hasOwnProperty.call(localStorage, key) && key.startsWith(settingsPrefix)) {
 				const unprefixedKey = key.substring(settingsPrefix.length);
 				let baseKey = unprefixedKey;
-				const displaySuffix = /^(.*)_(display[2-9]\d*)$/.exec(unprefixedKey);
+				const displaySuffix = /^(.*)_(display(?:[1-9]\d+|[2-9]))$/.exec(unprefixedKey);
 				if (displaySuffix) {
 					if (storageDisplayId !== displaySuffix[2]) continue;
 					baseKey = displaySuffix[1];

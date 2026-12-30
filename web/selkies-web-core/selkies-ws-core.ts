@@ -1384,7 +1384,7 @@ const authToken = getSessionToken();
  * roles. A session token riding the hash beside it is not part of the keyword.
  */
 const hash = urlFragmentKeyword();
-const hashDisplay = /^#display([2-9]\d*)(?:-(left|right|up|down|duplicate|shared))?/.exec(hash);
+const hashDisplay = /^#display((?:[1-9]\d+|[2-9]))(?:-(left|right|up|down|duplicate|shared))?/.exec(hash);
 const hashDisplayShared = hashDisplay?.[2] === 'shared';
 const queryDisplay = queryDisplayId();
 const viewOnlyQuery = queryViewOnly();
@@ -10535,7 +10535,7 @@ class WorkerWebSocket {
 
         if (!isTokenAuthMode) {
             const hash = urlFragmentKeyword();
-            if (hash === '#shared' || /^#display[2-9]\d*-shared$/.test(hash) || viewOnlyQuery) {
+            if (hash === '#shared' || /^#display(?:[1-9]\d+|[2-9])-shared$/.test(hash) || viewOnlyQuery) {
                 clientRole = 'viewer'; clientSlot = null;
             } else if (hash.startsWith('#player')) {
                 clientRole = 'viewer'; clientSlot = Number.parseInt(hash.substring(7), 10) || null;
