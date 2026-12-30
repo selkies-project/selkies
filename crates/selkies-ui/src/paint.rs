@@ -150,7 +150,7 @@ impl Painter<'_> {
                 Color::hex(if look.dark { 0x9085e9 } else { 0x5b4ba3 }),
             ]
         } else {
-            [look.gradient[0], look.legible(look.figure, self.under())]
+            [look.gradient[0], look.on_panel(look.figure)]
         };
         let (head, plot) = if classic {
             let below = look.px(21.0);
@@ -201,8 +201,8 @@ impl Painter<'_> {
         for (line, ink) in lines.iter().zip(inks).rev() {
             let ink = match (lines.len(), classic) {
                 (1, true) => p.text_primary,
-                (1, false) => look.legible(look.figure, self.under()),
-                _ => look.legible(ink, self.under()),
+                (1, false) => look.on_panel(look.figure),
+                _ => look.on_panel(ink),
             };
             let place = self.cut(head, 0.0, room);
             self.write(
@@ -700,12 +700,8 @@ impl Painter<'_> {
             What::Group | What::Bar => {}
             What::Prompt(glyph) => {
                 let at = self.cut(rect, 0.0, look.px(22.0));
-                self.canvas.prompt_glyph(
-                    at,
-                    look.px(17.0),
-                    glyph,
-                    look.legible(p.focus_halo, self.under()),
-                );
+                self.canvas
+                    .prompt_glyph(at, look.px(17.0), glyph, look.on_panel(p.focus_halo));
                 let words = self.cut(rect, look.px(26.0), rect[2] - look.px(26.0));
                 self.write(
                     words,
@@ -930,7 +926,7 @@ impl Painter<'_> {
                 let ink = match prose {
                     Prose::Heading => p.text_primary,
                     Prose::Body | Prose::Console => p.text_secondary,
-                    Prose::Alarm => look.legible(p.danger, self.under()),
+                    Prose::Alarm => look.on_panel(p.danger),
                 };
                 // Beside a cover there may be room for fewer.
                 let room = (rect[3] / (size * 1.4)).round().max(1.0) as usize;
@@ -1293,7 +1289,7 @@ impl Painter<'_> {
                     top,
                     small,
                     Face::MonoBold,
-                    look.legible(look.figure, self.under()),
+                    look.on_panel(look.figure),
                     TextAlign::Right,
                     value,
                 );
@@ -1370,7 +1366,7 @@ impl Painter<'_> {
                         words,
                         look.px(18.0),
                         Face::Bold,
-                        look.legible(ink, self.under()),
+                        look.on_panel(ink),
                         TextAlign::Left,
                         &node.name,
                     );
@@ -1410,7 +1406,7 @@ impl Painter<'_> {
                 let ink = if *good {
                     p.text_secondary
                 } else {
-                    look.legible(p.warning, self.under())
+                    look.on_panel(p.warning)
                 };
                 self.write(
                     [words[0], middle + look.px(1.0), words[2], look.px(17.0)],
@@ -1618,7 +1614,7 @@ impl Painter<'_> {
             words,
             look.small(),
             Face::MonoBold,
-            look.legible(look.figure, self.under()),
+            look.on_panel(look.figure),
             TextAlign::Right,
             figure,
         );
@@ -1661,7 +1657,7 @@ impl Painter<'_> {
         let (size, ink) = if framed {
             (look.body(), p.text_primary)
         } else {
-            (look.small(), look.legible(p.accent, self.under()))
+            (look.small(), look.on_panel(p.accent))
         };
         if !item.node.name.is_empty() {
             self.write(
@@ -1737,7 +1733,7 @@ impl Painter<'_> {
             } else {
                 Color::hex(0x6d28d9)
             };
-            let ink = look.legible(if warm > 0.1 { p.accent } else { link_color }, self.under());
+            let ink = look.on_panel(if warm > 0.1 { p.accent } else { link_color });
             self.write(
                 rect,
                 look.px(12.0),
@@ -2037,7 +2033,7 @@ impl Painter<'_> {
             line,
             look.body(),
             Face::MonoBold,
-            look.legible(look.figure, self.under()),
+            look.on_panel(look.figure),
             TextAlign::Right,
             value,
         );

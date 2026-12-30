@@ -163,14 +163,14 @@ pub enum ThemeMode {
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum Translucency {
-    /// Solid opaque panels (`255` alpha).
+    /// Solid opaque panels.
     Opaque = 0,
-    /// Subtle translucency with strong backdrop separation (`240` alpha).
+    /// Subtle translucency with strong backdrop separation.
     Subtle = 1,
-    /// Default balanced glass opacity (`218` alpha).
+    /// Default balanced glass opacity.
     #[default]
     Balanced = 2,
-    /// Airy frosted glass allowing maximum remote desktop visibility (`192` alpha).
+    /// Airy frosted glass allowing maximum remote desktop visibility.
     Airy = 3,
 }
 
@@ -188,19 +188,18 @@ impl Translucency {
         self as u8
     }
 
-    /// Returns the surface alpha byte (`0..=255`) corresponding to this tier.
-    pub const fn glass_alpha(self) -> u8 {
-        match self {
-            Translucency::Opaque => 255,
-            Translucency::Subtle => 240,
-            Translucency::Balanced => 218,
-            Translucency::Airy => 192,
+    /// The alpha byte (`0..=255`) of a panel at this tier. A light panel is more solid than a dark
+    /// one: a dark desktop behind it takes more of the contrast its dark ink has.
+    pub const fn glass_alpha(self, mode: ThemeMode) -> u8 {
+        match (self, mode) {
+            (Translucency::Opaque, _) => 255,
+            (Translucency::Subtle, ThemeMode::Dark) => 240,
+            (Translucency::Subtle, ThemeMode::Light) => 246,
+            (Translucency::Balanced, ThemeMode::Dark) => 218,
+            (Translucency::Balanced, ThemeMode::Light) => 236,
+            (Translucency::Airy, ThemeMode::Dark) => 192,
+            (Translucency::Airy, ThemeMode::Light) => 204,
         }
-    }
-
-    /// Returns the normalized surface opacity in `0.0..=1.0`.
-    pub fn glass_alpha_f32(self) -> f32 {
-        f32::from(self.glass_alpha()) / 255.0
     }
 }
 
@@ -223,7 +222,7 @@ pub struct ShellPalette {
     pub text_primary: Color,
     /// Secondary label and metadata ink.
     pub text_secondary: Color,
-    /// Muted caption and hint ink (still WCAG AA compliant against every surface).
+    /// Muted caption and hint ink, as strong as the secondary one on the airiest panels.
     pub text_muted: Color,
     /// Primary shell brand accent color.
     pub accent: Color,
@@ -244,10 +243,23 @@ pub struct ShellPalette {
 impl ShellPalette {
     /// Builds the authentic semantic palette for `shell`, `mode`, and `translucency`.
     ///
-    /// Every returned palette satisfies WCAG 2.1 AA contrast (`>= 4.5` for normal text on all
-    /// surfaces and `>= 3.0` for UI status and accent ink).
+    /// Text has the 4.5 of WCAG 2.1 AA on every surface, whatever the desktop behind the panel
+    /// shows. In the light mode the accent and the status inks have it too, but on the airiest
+    /// panels; elsewhere they have 3.0 over the look's own canvas, and [`crate::look::Look::on_panel`]
+    /// looks after the words written in them.
     pub const fn for_shell(shell: UiShellId, mode: ThemeMode, translucency: Translucency) -> Self {
-        let ga = translucency.glass_alpha();
+        let palette = Self::of(shell, mode, translucency.glass_alpha(mode));
+        match translucency {
+            Translucency::Airy => Self {
+                text_muted: palette.text_secondary,
+                ..palette
+            },
+            _ => palette,
+        }
+    }
+
+    /// The colors of `shell` in `mode`, its panels of the alpha `ga`.
+    const fn of(shell: UiShellId, mode: ThemeMode, ga: u8) -> Self {
         let s2_alpha = if ga >= 245 { 255 } else { ga + 10 };
         let s3_alpha = if ga >= 237 { 255 } else { ga + 18 };
 
@@ -272,21 +284,21 @@ impl ShellPalette {
                 glass_alpha: ga,
             },
             (UiShellId::Tactile, ThemeMode::Light) => Self {
-                bg_canvas: Color::hex(0xede6df),
-                surface_1: Color::hex(0xf8f4f0).with_alpha(ga),
-                surface_2: Color::hex(0xefe9e2).with_alpha(s2_alpha),
-                surface_3: Color::hex(0xe5ddd4).with_alpha(s3_alpha),
+                bg_canvas: Color::hex(0xe4ddd6),
+                surface_1: Color::hex(0xeeeae6).with_alpha(ga),
+                surface_2: Color::hex(0xe5e0d9).with_alpha(s2_alpha),
+                surface_3: Color::hex(0xdcd4cc).with_alpha(s3_alpha),
                 border_subtle: Color::rgba(42, 33, 37, 38),
                 border_strong: Color::rgba(42, 33, 37, 84),
                 text_primary: Color::hex(0x1c1619),
                 text_secondary: Color::hex(0x453a3f),
                 text_muted: Color::hex(0x5a4c52),
-                accent: Color::hex(0xc21d56),
-                accent_soft: Color::rgba(194, 29, 86, 38),
-                success: Color::hex(0x0d7452),
-                warning: Color::hex(0x945005),
-                danger: Color::hex(0xb52228),
-                focus_halo: Color::hex(0xc21d56),
+                accent: Color::hex(0xb21b4f),
+                accent_soft: Color::rgba(178, 27, 79, 38),
+                success: Color::hex(0x0c6a4b),
+                warning: Color::hex(0x8d4c05),
+                danger: Color::hex(0xb32228),
+                focus_halo: Color::hex(0xb21b4f),
                 glass_alpha: ga,
             },
 
@@ -310,10 +322,10 @@ impl ShellPalette {
                 glass_alpha: ga,
             },
             (UiShellId::Aura, ThemeMode::Light) => Self {
-                bg_canvas: Color::hex(0xe8eef8),
-                surface_1: Color::hex(0xf4f7fc).with_alpha(ga),
-                surface_2: Color::hex(0xeaeff9).with_alpha(s2_alpha),
-                surface_3: Color::hex(0xdfe6f4).with_alpha(s3_alpha),
+                bg_canvas: Color::hex(0xdfe4ee),
+                surface_1: Color::hex(0xeaedf2).with_alpha(ga),
+                surface_2: Color::hex(0xe1e5ef).with_alpha(s2_alpha),
+                surface_3: Color::hex(0xd6ddea).with_alpha(s3_alpha),
                 border_subtle: Color::rgba(28, 40, 68, 36),
                 border_strong: Color::rgba(28, 40, 68, 82),
                 text_primary: Color::hex(0x10182b),
@@ -321,8 +333,8 @@ impl ShellPalette {
                 text_muted: Color::hex(0x495878),
                 accent: Color::hex(0xa62670),
                 accent_soft: Color::rgba(109, 74, 214, 36),
-                success: Color::hex(0x0c707e),
-                warning: Color::hex(0x905406),
+                success: Color::hex(0x0b6a78),
+                warning: Color::hex(0x8d5206),
                 danger: Color::hex(0xb52240),
                 focus_halo: Color::hex(0x633fd1),
                 glass_alpha: ga,
@@ -348,10 +360,10 @@ impl ShellPalette {
                 glass_alpha: ga,
             },
             (UiShellId::Vector01, ThemeMode::Light) => Self {
-                bg_canvas: Color::hex(0xe2e8f0),
-                surface_1: Color::hex(0xf1f5f9).with_alpha(ga),
-                surface_2: Color::hex(0xe7edf5).with_alpha(s2_alpha),
-                surface_3: Color::hex(0xdbe3ee).with_alpha(s3_alpha),
+                bg_canvas: Color::hex(0xd9dfe6),
+                surface_1: Color::hex(0xe7ebef).with_alpha(ga),
+                surface_2: Color::hex(0xdee4eb).with_alpha(s2_alpha),
+                surface_3: Color::hex(0xd2dae4).with_alpha(s3_alpha),
                 border_subtle: Color::rgba(15, 23, 42, 40),
                 border_strong: Color::rgba(15, 23, 42, 88),
                 text_primary: Color::hex(0x0f172a),
@@ -359,7 +371,7 @@ impl ShellPalette {
                 text_muted: Color::hex(0x45556c),
                 accent: Color::hex(0x036682),
                 accent_soft: Color::rgba(3, 102, 130, 36),
-                success: Color::hex(0x0a7044),
+                success: Color::hex(0x0a6d42),
                 warning: Color::hex(0x924d04),
                 danger: Color::hex(0xb41b66),
                 focus_halo: Color::hex(0x036682),
@@ -386,21 +398,21 @@ impl ShellPalette {
                 glass_alpha: ga,
             },
             (UiShellId::Pulse, ThemeMode::Light) => Self {
-                bg_canvas: Color::hex(0xeaeef7),
-                surface_1: Color::hex(0xf6f8fd).with_alpha(ga),
-                surface_2: Color::hex(0xecf0fa).with_alpha(s2_alpha),
-                surface_3: Color::hex(0xe1e7f5).with_alpha(s3_alpha),
+                bg_canvas: Color::hex(0xe1e4ed),
+                surface_1: Color::hex(0xeceef3).with_alpha(ga),
+                surface_2: Color::hex(0xe3e6f0).with_alpha(s2_alpha),
+                surface_3: Color::hex(0xd8deeb).with_alpha(s3_alpha),
                 border_subtle: Color::rgba(24, 30, 52, 38),
                 border_strong: Color::rgba(109, 40, 217, 82),
                 text_primary: Color::hex(0x0d1224),
                 text_secondary: Color::hex(0x343e5e),
                 text_muted: Color::hex(0x475276),
-                accent: Color::hex(0xba1668),
+                accent: Color::hex(0xb81667),
                 accent_soft: Color::rgba(109, 40, 217, 36),
                 success: Color::hex(0x046e4b),
-                warning: Color::hex(0x925205),
+                warning: Color::hex(0x915105),
                 danger: Color::hex(0xba1c3b),
-                focus_halo: Color::hex(0x0d708c),
+                focus_halo: Color::hex(0x0c6984),
                 glass_alpha: ga,
             },
 
@@ -435,8 +447,8 @@ impl ShellPalette {
                 text_muted: Color::hex(0x525b6e),
                 accent: Color::hex(0xa82a69),
                 accent_soft: Color::rgba(168, 42, 105, 28),
-                success: Color::hex(0x0a7d0a),
-                warning: Color::hex(0x9a6400),
+                success: Color::hex(0x0a7c0a),
+                warning: Color::hex(0x946000),
                 danger: Color::hex(0xb91c1c),
                 focus_halo: Color::hex(0xa82a69),
                 glass_alpha: ga,
@@ -476,45 +488,39 @@ mod tests {
         );
     }
 
+    /// The desktop behind a panel is the session's, black or white as well as the look's own
+    /// canvas: over none of them may text be hard to read.
     #[test]
-    fn all_shell_palettes_pass_wcag_aa_across_modes_and_translucency() {
+    fn every_palette_reads_over_any_desktop() {
         for shell in UiShellId::ALL {
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 for tier in Translucency::ALL {
                     let p = ShellPalette::for_shell(shell, mode, tier);
-                    let surfaces = [
-                        ("bg_canvas", p.bg_canvas),
-                        ("surface_1", p.surface_1.blend_over(p.bg_canvas)),
-                        ("surface_2", p.surface_2.blend_over(p.bg_canvas)),
-                        ("surface_3", p.surface_3.blend_over(p.bg_canvas)),
-                    ];
-
-                    for (surface_name, bg) in surfaces {
-                        for (text_name, fg) in [
-                            ("text_primary", p.text_primary),
-                            ("text_secondary", p.text_secondary),
-                            ("text_muted", p.text_muted),
-                        ] {
-                            let ratio = fg.contrast_ratio(bg);
-                            assert!(
-                                ratio >= 4.5,
-                                "{shell:?}/{mode:?}/{tier:?}: {text_name} on {surface_name} contrast {ratio:.2} < 4.5"
-                            );
-                        }
-
-                        for (ui_name, fg) in [
-                            ("accent", p.accent),
-                            ("success", p.success),
-                            ("warning", p.warning),
-                            ("danger", p.danger),
-                            ("focus_halo", p.focus_halo),
-                        ] {
-                            let ratio = fg.contrast_ratio(bg);
-                            assert!(
-                                ratio >= 3.0,
-                                "{shell:?}/{mode:?}/{tier:?}: {ui_name} on {surface_name} contrast {ratio:.2} < 3.0"
-                            );
-                        }
+                    let tints = [p.accent, p.success, p.warning, p.danger, p.focus_halo];
+                    for behind in [p.bg_canvas, Color::BLACK, Color::WHITE] {
+                        let panel = p.surface_1.blend_over(behind);
+                        let grounds = [
+                            panel,
+                            p.surface_2.blend_over(panel),
+                            p.surface_3.blend_over(panel),
+                        ];
+                        let least = |inks: &[Color]| {
+                            inks.iter()
+                                .flat_map(|ink| grounds.map(|ground| ink.contrast_ratio(ground)))
+                                .fold(f32::MAX, f32::min)
+                        };
+                        let place = format!("{shell:?}/{mode:?}/{tier:?} over {behind:?}");
+                        let text = least(&[p.text_primary, p.text_secondary, p.text_muted]);
+                        assert!(text >= 4.5, "{place}: text {text:.2}");
+                        let tint = least(&tints);
+                        let wanted = match (mode, tier) {
+                            (ThemeMode::Light, Translucency::Airy) => 3.0,
+                            (ThemeMode::Light, _) => 4.5,
+                            // `Look::on_panel` looks after these.
+                            (ThemeMode::Dark, Translucency::Airy) if behind == Color::WHITE => 0.0,
+                            (ThemeMode::Dark, _) => 3.0,
+                        };
+                        assert!(tint >= wanted, "{place}: tints {tint:.2}");
                     }
                 }
             }

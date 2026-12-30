@@ -151,7 +151,7 @@ impl Look {
         };
         match shell {
             UiShellId::Tactile => Self {
-                gradient: pair([0xe93a78, 0xc2255c], [0xc21d56, 0xa01445]),
+                gradient: pair([0xe93a78, 0xc2255c], [0xb21b4f, 0xa01445]),
                 figure: palette.warning,
                 corners: [20.0, 14.0, 12.0],
                 faces: [Face::Bold, Face::Bold],
@@ -167,7 +167,7 @@ impl Look {
                 ..base
             },
             UiShellId::Vector01 => Self {
-                gradient: pair([0x00e5ff, 0x16b981], [0x036682, 0x0a7044]),
+                gradient: pair([0x00e5ff, 0x16b981], [0x036682, 0x0a6d42]),
                 corners: [8.0, 5.0, 4.0],
                 cut: true,
                 capitals: true,
@@ -176,7 +176,7 @@ impl Look {
                 ..base
             },
             UiShellId::Pulse => Self {
-                gradient: pair([0xec4899, 0x8b5cf6], [0xba1668, 0x6d28d9]),
+                gradient: pair([0xec4899, 0x8b5cf6], [0xb81667, 0x6d28d9]),
                 figure: palette.focus_halo,
                 corners: [14.0, 12.0, 9.0],
                 faces: [Face::Regular, Face::Bold],
@@ -257,12 +257,59 @@ impl Look {
         )
     }
 
+    /// `ink` for words that stand on a panel itself, where they read there whatever the desktop
+    /// behind it shows, else what does.
+    pub fn on_panel(&self, ink: Color) -> Color {
+        let panel = self.palette.surface_1;
+        let ground = panel.blend_over(self.palette.bg_canvas);
+        let lost = |behind| ink.contrast_ratio(panel.blend_over(behind)) < 3.0;
+        if lost(Color::BLACK) || lost(Color::WHITE) {
+            self.ink_on(ground)
+        } else {
+            self.legible(ink, ground)
+        }
+    }
+
     /// `ink` where it reads on `ground`, else what does.
     pub fn legible(&self, ink: Color, ground: Color) -> Color {
         if ink.contrast_ratio(ground) >= 4.5 {
             ink
         } else {
             self.ink_on(ground)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::ViewportPreset;
+
+    #[test]
+    fn words_on_a_panel_keep_their_color_only_where_it_reads_over_any_desktop() {
+        for shell in UiShellId::ALL {
+            for dark in [true, false] {
+                for level in 0..4 {
+                    let state = UiState {
+                        active_shell: shell,
+                        theme_dark: dark,
+                        translucency: clear_percent(level),
+                        ..UiState::default()
+                    };
+                    let look = Look::new(&state, &ViewportPreset::Desktop1080p.metrics());
+                    let p = look.palette;
+                    for ink in [p.accent, look.figure, p.warning, p.danger] {
+                        let ink = look.on_panel(ink);
+                        for behind in [Color::BLACK, Color::WHITE] {
+                            let reads = ink.contrast_ratio(p.surface_1.blend_over(behind));
+                            assert!(
+                                reads >= 3.0,
+                                "{shell:?} dark={dark} {level}: {ink:?} {reads:.2}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
