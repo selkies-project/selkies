@@ -2821,7 +2821,7 @@ mod tests {
     fn xvfb() -> (Xvfb, String) {
         // SAFETY: kill with signal 0 only checks that the process exists.
         let held = |number| lock_holder(number).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
-        for number in (160..250).filter(|n| !held(*n)).take(8) {
+        for number in (160..250).filter(|n| !held(*n)) {
             let display = format!(":{number}");
             let child = Command::new("Xvfb")
                 .args([
