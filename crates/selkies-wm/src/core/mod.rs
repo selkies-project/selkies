@@ -430,6 +430,23 @@ struct Cycle {
 }
 
 /// The engine; see the module documentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PointerSeat {
+    #[default]
+    User,
+    Agent,
+}
+
+#[derive(Default)]
+struct SeatPointerState {
+    pointer: (f64, f64),
+    press: Option<Press>,
+    last_click: Option<(u32, Context, Option<WindowId>, u32)>,
+    grab: Option<Grab>,
+    resized_at: Option<Instant>,
+    paced_resize: Option<(f64, f64)>,
+}
+
 pub struct Engine {
     config: Config,
     menus: Menus,
@@ -476,6 +493,8 @@ pub struct Engine {
     resized_at: Option<Instant>,
     /// The pointer of a resize motion held for the next stream frame.
     paced_resize: Option<(f64, f64)>,
+    /// Isolated pointer/press/grab state for `Seat 1` (`_SELKIES_AGENT_SCREEN`).
+    agent_seat: SeatPointerState,
     menu: Option<MenuState>,
     cycle: Option<Cycle>,
     effects: Effects,
@@ -582,6 +601,7 @@ impl Engine {
             grab: None,
             resized_at: None,
             paced_resize: None,
+            agent_seat: SeatPointerState::default(),
             menu: None,
             cycle: None,
             effects: Effects::default(),
@@ -737,6 +757,157 @@ impl Engine {
     /// Whether a move or resize grab is in progress.
     pub fn grabbing(&self) -> bool {
         self.grab.is_some()
+    }
+
+    pub(crate) fn agent_grabbing(&self) -> bool {
+        self.agent_seat.grab.is_some()
+    }
+
+    pub(crate) fn agent_grab_window(&self) -> Option<WindowId> {
+        self.agent_seat.grab.as_ref().map(|g| g.window)
+    }
+
+    pub(crate) fn agent_pointer(
+        &mut self,
+        event: PointerEvent,
+        under: Under,
+        out: &mut Vec<Command>,
+    ) -> Verdict {
+        let verdict = self.pointer_on_seat(PointerSeat::Agent, event, under);
+        out.append(&mut self.out);
+        verdict
+    }
+
+    fn seat_pointer(&self, seat: PointerSeat) -> (f64, f64) {
+        match seat {
+            PointerSeat::User => self.pointer,
+            PointerSeat::Agent => self.agent_seat.pointer,
+        }
+    }
+
+    fn set_seat_pointer(&mut self, seat: PointerSeat, pos: (f64, f64)) {
+        match seat {
+            PointerSeat::User => self.pointer = pos,
+            PointerSeat::Agent => self.agent_seat.pointer = pos,
+        }
+    }
+
+    fn seat_press(&self, seat: PointerSeat) -> Option<Press> {
+        match seat {
+            PointerSeat::User => self.press,
+            PointerSeat::Agent => self.agent_seat.press,
+        }
+    }
+
+    fn set_seat_press(&mut self, seat: PointerSeat, press: Option<Press>) {
+        match seat {
+            PointerSeat::User => self.press = press,
+            PointerSeat::Agent => self.agent_seat.press = press,
+        }
+    }
+
+    fn take_seat_press(&mut self, seat: PointerSeat) -> Option<Press> {
+        match seat {
+            PointerSeat::User => self.press.take(),
+            PointerSeat::Agent => self.agent_seat.press.take(),
+        }
+    }
+
+    fn set_seat_press_dragged(&mut self, seat: PointerSeat) {
+        let press = match seat {
+            PointerSeat::User => self.press.as_mut(),
+            PointerSeat::Agent => self.agent_seat.press.as_mut(),
+        };
+        if let Some(p) = press {
+            p.dragged = true;
+        }
+    }
+
+    fn seat_grab(&self, seat: PointerSeat) -> Option<&Grab> {
+        match seat {
+            PointerSeat::User => self.grab.as_ref(),
+            PointerSeat::Agent => self.agent_seat.grab.as_ref(),
+        }
+    }
+
+    fn take_seat_grab(&mut self, seat: PointerSeat) -> Option<Grab> {
+        match seat {
+            PointerSeat::User => self.grab.take(),
+            PointerSeat::Agent => self.agent_seat.grab.take(),
+        }
+    }
+
+    fn set_seat_grab(&mut self, seat: PointerSeat, grab: Option<Grab>) {
+        match seat {
+            PointerSeat::User => self.grab = grab,
+            PointerSeat::Agent => self.agent_seat.grab = grab,
+        }
+    }
+
+    fn seat_last_click(&self, seat: PointerSeat) -> Option<(u32, Context, Option<WindowId>, u32)> {
+        match seat {
+            PointerSeat::User => self.last_click,
+            PointerSeat::Agent => self.agent_seat.last_click,
+        }
+    }
+
+    fn set_seat_last_click(
+        &mut self,
+        seat: PointerSeat,
+        click: Option<(u32, Context, Option<WindowId>, u32)>,
+    ) {
+        match seat {
+            PointerSeat::User => self.last_click = click,
+            PointerSeat::Agent => self.agent_seat.last_click = click,
+        }
+    }
+
+    fn seat_resized_at(&self, seat: PointerSeat) -> Option<Instant> {
+        match seat {
+            PointerSeat::User => self.resized_at,
+            PointerSeat::Agent => self.agent_seat.resized_at,
+        }
+    }
+
+    fn set_seat_resized_at(&mut self, seat: PointerSeat, at: Option<Instant>) {
+        match seat {
+            PointerSeat::User => self.resized_at = at,
+            PointerSeat::Agent => self.agent_seat.resized_at = at,
+        }
+    }
+
+    fn take_seat_paced_resize(&mut self, seat: PointerSeat) -> Option<(f64, f64)> {
+        match seat {
+            PointerSeat::User => self.paced_resize.take(),
+            PointerSeat::Agent => self.agent_seat.paced_resize.take(),
+        }
+    }
+
+    fn set_seat_paced_resize(&mut self, seat: PointerSeat, pos: Option<(f64, f64)>) {
+        match seat {
+            PointerSeat::User => self.paced_resize = pos,
+            PointerSeat::Agent => self.agent_seat.paced_resize = pos,
+        }
+    }
+
+    fn grab_for_window(&self, id: WindowId) -> Option<&Grab> {
+        self.grab
+            .as_ref()
+            .filter(|g| g.window == id)
+            .or_else(|| self.agent_seat.grab.as_ref().filter(|g| g.window == id))
+    }
+
+    fn cancel_grab_for_window(&mut self, id: WindowId) {
+        if self.grab.as_ref().is_some_and(|g| g.window == id) {
+            self.grab = None;
+            self.tile_dwell = None;
+            self.tile_preview = None;
+            self.clear_tile_ghost();
+            self.set_cursor("default");
+        }
+        if self.agent_seat.grab.as_ref().is_some_and(|g| g.window == id) {
+            self.agent_seat.grab = None;
+        }
     }
 
     /// The pointer cursor name the engine last asked for.
@@ -1624,7 +1795,7 @@ impl Engine {
     /// edge and the frame follows it with no configure back; any other size is kept in the
     /// work area.
     fn resized(&mut self, id: WindowId, size: Size, answered: bool) {
-        let grab = self.grab.as_ref().filter(|g| g.window == id).map(|g| g.kind);
+        let grab = self.grab_for_window(id).map(|g| g.kind);
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
@@ -1718,6 +1889,9 @@ impl Engine {
         if self.grab.as_ref().is_some_and(|g| g.window == id) {
             self.end_grab();
         }
+        if self.agent_seat.grab.as_ref().is_some_and(|g| g.window == id) {
+            self.end_grab_on_seat(PointerSeat::Agent);
+        }
         self.emit_stack();
     }
 
@@ -1801,8 +1975,8 @@ impl Engine {
     /// resize marks it resizing and, until its answer, holds the edge opposite the dragged one.
     fn configure_to(&mut self, id: WindowId, rect: Rect) {
         let focused = self.is_focused_on_its_seat(id);
-        let (resizing, held) = match self.grab.as_ref() {
-            Some(grab) if grab.window == id => match grab.kind {
+        let (resizing, held) = match self.grab_for_window(id) {
+            Some(grab) => match grab.kind {
                 GrabKind::Resize(edge) => (true, Some(edge)),
                 GrabKind::Move => (false, None),
             },
@@ -2673,6 +2847,9 @@ impl Engine {
             if self.grab.as_ref().is_some_and(|g| g.window == id) {
                 self.end_grab();
             }
+            if self.agent_seat.grab.as_ref().is_some_and(|g| g.window == id) {
+                self.end_grab_on_seat(PointerSeat::Agent);
+            }
             if let Some(cycle) = self.cycle.as_mut() {
                 cycle.windows.retain(|w| *w != id);
                 if cycle.windows.is_empty() {
@@ -3381,9 +3558,7 @@ impl Engine {
             self.set_agent_focus(Some(id));
             return true;
         }
-        if self.grab.as_ref().is_some_and(|g| g.window == id) {
-            self.end_grab();
-        }
+        self.cancel_grab_for_window(id);
         if self.menu.as_ref().is_some_and(|m| m.window == Some(id)) {
             self.close_menu();
         }
@@ -3798,6 +3973,10 @@ impl Engine {
     // ---- grabs -------------------------------------------------------------------------------
 
     fn begin_grab(&mut self, id: WindowId, kind: GrabKind, button: Option<u32>) {
+        self.begin_grab_on_seat(PointerSeat::User, id, kind, button);
+    }
+
+    fn begin_grab_on_seat(&mut self, seat: PointerSeat, id: WindowId, kind: GrabKind, button: Option<u32>) {
         if self.kept_maximized(id) {
             return;
         }
@@ -3818,7 +3997,7 @@ impl Engine {
                 win.saved = None;
             }
         } else if maximized || tiled {
-            let pointer_x = self.pointer.0;
+            let pointer_x = self.seat_pointer(seat).0;
             let rect = win.rect;
             let ratio = ((pointer_x - f64::from(rect.x)) / f64::from(rect.w.max(1))).clamp(0.0, 1.0);
             if maximized {
@@ -3838,45 +4017,54 @@ impl Engine {
             grid.start = grid.pixels;
         }
         let rect = self.windows[&id].rect;
-        let client_held = self
-            .press
-            .is_some_and(|p| !p.consumed && p.context == Context::Client);
-        self.grab = Some(Grab {
-            window: id,
-            kind,
-            origin: self.press.map(|p| p.at).unwrap_or(self.pointer),
-            start: rect,
-            button,
-            client_held,
-        });
-        self.set_cursor(match kind {
-            GrabKind::Move => "grabbing",
-            GrabKind::Resize(edge) => edge.cursor(),
-        });
+        let press = self.seat_press(seat);
+        let client_held = press.is_some_and(|p| !p.consumed && p.context == Context::Client);
+        let origin = press.map(|p| p.at).unwrap_or_else(|| self.seat_pointer(seat));
+        self.set_seat_grab(
+            seat,
+            Some(Grab {
+                window: id,
+                kind,
+                origin,
+                start: rect,
+                button,
+                client_held,
+            }),
+        );
+        if seat == PointerSeat::User {
+            self.set_cursor(match kind {
+                GrabKind::Move => "grabbing",
+                GrabKind::Resize(edge) => edge.cursor(),
+            });
+        }
     }
 
     /// Follow a drag's pointer; a resize the engine drives itself goes out at most once a
     /// stream frame, a motion inside the frame held for the next tick.
     fn grab_motion(&mut self, x: f64, y: f64) {
-        let Some(grab) = self.grab.clone() else {
+        self.grab_motion_on_seat(PointerSeat::User, x, y);
+    }
+
+    fn grab_motion_on_seat(&mut self, seat: PointerSeat, x: f64, y: f64) {
+        let Some(grab) = self.seat_grab(seat).cloned() else {
             return;
         };
         let id = grab.window;
         if self.win(id).is_none() {
-            self.grab = None;
+            self.set_seat_grab(seat, None);
             return;
         }
         if matches!(grab.kind, GrabKind::Resize(_)) && !self.follows_commits(id) {
             let period = Duration::from_secs_f64(1.0 / f64::from(self.config.policy.frame_rate.max(1)));
-            if let Some(due) = self.resized_at.map(|at| at + period)
+            if let Some(due) = self.seat_resized_at(seat).map(|at| at + period)
                 && self.now < due
             {
-                self.paced_resize = Some((x, y));
+                self.set_seat_paced_resize(seat, Some((x, y)));
                 self.out.push(Command::WakeAt(due));
                 return;
             }
-            self.resized_at = Some(self.now);
-            self.paced_resize = None;
+            self.set_seat_resized_at(seat, Some(self.now));
+            self.set_seat_paced_resize(seat, None);
         }
         let Some(win) = self.win(id) else {
             return;
@@ -3887,7 +4075,13 @@ impl Engine {
         let wanted = grab::dragged(&grab, x, y);
         let rect = match grab.kind {
             GrabKind::Move => {
-                let area = self.workarea(output);
+                let pointer_output = self
+                    .outputs
+                    .iter()
+                    .find(|o| o.rect.contains_f64(x, y))
+                    .map(|o| o.id)
+                    .unwrap_or(output);
+                let area = self.workarea(pointer_output);
                 let others: Vec<Rect> = self
                     .stack
                     .iter()
@@ -3907,11 +4101,13 @@ impl Engine {
                 } else {
                     frame
                 };
-                let zone = self
-                    .output_at(x, y)
-                    .filter(|o| !Self::is_agent_output(o))
-                    .and_then(|o| grab::zone_at(o.rect, x, y).map(|zone| (zone, o.id)));
-                self.dwell_on_zone(zone, (x, y));
+                if seat == PointerSeat::User {
+                    let zone = self
+                        .output_at(x, y)
+                        .filter(|o| !Self::is_agent_output(o))
+                        .and_then(|o| grab::zone_at(o.rect, x, y).map(|zone| (zone, o.id)));
+                    self.dwell_on_zone(zone, (x, y));
+                }
                 grab::client_of(frame, extents)
             }
             GrabKind::Resize(edge) => {
@@ -3968,14 +4164,23 @@ impl Engine {
     /// End the drag; a window that follows its commits is sent the last size without the
     /// resizing state, its edge held until the answer.
     fn end_grab(&mut self) {
-        self.tile_dwell = None;
-        let preview = self.tile_preview.take();
-        self.clear_tile_ghost();
-        if let Some((x, y)) = self.paced_resize.take() {
-            self.resized_at = None;
-            self.grab_motion(x, y);
+        self.end_grab_on_seat(PointerSeat::User);
+    }
+
+    fn end_grab_on_seat(&mut self, seat: PointerSeat) {
+        let preview = if seat == PointerSeat::User {
+            self.tile_dwell = None;
+            let preview = self.tile_preview.take();
+            self.clear_tile_ghost();
+            preview
+        } else {
+            None
+        };
+        if let Some((x, y)) = self.take_seat_paced_resize(seat) {
+            self.set_seat_resized_at(seat, None);
+            self.grab_motion_on_seat(seat, x, y);
         }
-        if let Some(grab) = self.grab.take() {
+        if let Some(grab) = self.take_seat_grab(seat) {
             let id = grab.window;
             if let GrabKind::Resize(edge) = grab.kind
                 && self.follows_commits(id)
@@ -3998,10 +4203,15 @@ impl Engine {
                     Zone::Maximize => self.set_maximized(id, true),
                     zone => self.set_tile(id, Some(zone)),
                 }
-                self.update_hover();
+                self.update_hover_on_seat(seat);
                 return;
             }
             if let Some(rect) = self.win(id).map(|w| w.rect) {
+                if self.win(id).is_some_and(|w| !w.on_agent_screen) && self.rect_is_on_agent_screen(rect) {
+                    self.send_to_agent_screen(id);
+                    self.update_hover_on_seat(seat);
+                    return;
+                }
                 let output = self.output_of_rect(rect).map(|o| o.id);
                 if let Some(output) = output {
                     let pulled_off_agent = self.win(id).is_some_and(|w| w.on_agent_screen)
@@ -4016,7 +4226,7 @@ impl Engine {
             }
             self.render_frame(id);
         }
-        self.update_hover();
+        self.update_hover_on_seat(seat);
     }
 
     // ---- pointer -----------------------------------------------------------------------------
@@ -4083,31 +4293,35 @@ impl Engine {
     }
 
     fn pointer(&mut self, event: PointerEvent, under: Under) -> Verdict {
-        self.pointer = (event.x, event.y);
+        self.pointer_on_seat(PointerSeat::User, event, under)
+    }
+
+    fn pointer_on_seat(&mut self, seat: PointerSeat, event: PointerEvent, under: Under) -> Verdict {
+        self.set_seat_pointer(seat, (event.x, event.y));
         let button_number = |button: u32| match button {
             BTN_LEFT => 1,
             BTN_MIDDLE => 2,
             BTN_RIGHT => 3,
             other => other.saturating_sub(0x110) + 1,
         };
-        if self.menu.is_some() {
+        if seat == PointerSeat::User && self.menu.is_some() {
             return self.menu_pointer(event, button_number);
         }
-        if let Some(grab) = self.grab.clone() {
+        if let Some(grab) = self.seat_grab(seat).cloned() {
             match event.kind {
-                PointerKind::Motion => self.grab_motion(event.x, event.y),
+                PointerKind::Motion => self.grab_motion_on_seat(seat, event.x, event.y),
                 PointerKind::Button {
                     button,
                     pressed: false,
                 } if grab.button.is_none_or(|b| b == button_number(button)) => {
-                    self.end_grab();
-                    self.press = None;
+                    self.end_grab_on_seat(seat);
+                    self.set_seat_press(seat, None);
                     if grab.client_held {
                         return Verdict::Pass;
                     }
                 }
                 PointerKind::Button { pressed: true, .. } if grab.button.is_none() => {
-                    self.end_grab();
+                    self.end_grab_on_seat(seat);
                 }
                 _ => {}
             }
@@ -4115,23 +4329,22 @@ impl Engine {
         }
         match event.kind {
             PointerKind::Motion => {
-                if let Some(press) = self.press {
+                if let Some(press) = self.seat_press(seat) {
                     let dx = event.x - press.at.0;
                     let dy = event.y - press.at.1;
                     let threshold = f64::from(self.config.drag_threshold.max(1));
                     if !press.dragged && (dx.abs() >= threshold || dy.abs() >= threshold) {
-                        if let Some(p) = self.press.as_mut() {
-                            p.dragged = true;
-                        }
-                        let ran = self.run_mousebinds(
+                        self.set_seat_press_dragged(seat);
+                        let ran = self.run_mousebinds_on_seat(
+                            seat,
                             press.context,
                             press.button,
                             press.modifiers,
                             MouseEvent::Drag,
                             press.window,
                         );
-                        if ran && self.grab.is_some() {
-                            self.grab_motion(event.x, event.y);
+                        if ran && self.seat_grab(seat).is_some() {
+                            self.grab_motion_on_seat(seat, event.x, event.y);
                         }
                         return if press.consumed || ran {
                             Verdict::Consumed
@@ -4146,12 +4359,14 @@ impl Engine {
                     };
                 }
                 if under.top_layer {
-                    self.clear_hover();
-                    self.set_cursor("default");
+                    self.clear_hover_on_seat(seat);
+                    if seat == PointerSeat::User {
+                        self.set_cursor("default");
+                    }
                     return Verdict::Pass;
                 }
                 let (context, window) = self.hit(event.x, event.y, &under);
-                self.set_hover(context, window);
+                self.set_hover_on_seat(seat, context, window);
                 if matches!(context, Context::Client | Context::Root | Context::Desktop) {
                     Verdict::Pass
                 } else {
@@ -4174,26 +4389,30 @@ impl Engine {
                     win.pressed = Some(context);
                 }
                 let modifiers = bind_modifiers(event.modifiers);
-                let ran = self.run_mousebinds(context, number, modifiers, MouseEvent::Press, window);
+                let ran =
+                    self.run_mousebinds_on_seat(seat, context, number, modifiers, MouseEvent::Press, window);
                 // A press that opened a menu is the menu's: the client under it would otherwise
                 // hold an implicit grab whose release the menu takes, and keep every later click.
                 let consumed = match context {
                     Context::Client | Context::Desktop => {
                         (modifiers != Modifiers::default() && self.has_mousebind(context, number, modifiers))
-                            || self.menu.is_some()
+                            || (seat == PointerSeat::User && self.menu.is_some())
                     }
                     Context::Root => ran,
                     _ => true,
                 };
-                self.press = Some(Press {
-                    button: number,
-                    modifiers,
-                    context,
-                    window,
-                    at: (event.x, event.y),
-                    dragged: false,
-                    consumed,
-                });
+                self.set_seat_press(
+                    seat,
+                    Some(Press {
+                        button: number,
+                        modifiers,
+                        context,
+                        window,
+                        at: (event.x, event.y),
+                        dragged: false,
+                        consumed,
+                    }),
+                );
                 if let Some(id) = window {
                     self.render_frame(id);
                 }
@@ -4208,7 +4427,7 @@ impl Engine {
                 pressed: false,
             } => {
                 let number = button_number(button);
-                let Some(press) = self.press.take().filter(|p| p.button == number) else {
+                let Some(press) = self.take_seat_press(seat).filter(|p| p.button == number) else {
                     return Verdict::Pass;
                 };
                 if let Some(id) = press.window
@@ -4224,7 +4443,8 @@ impl Engine {
                     Context::Iconify | Context::Maximize | Context::Close | Context::Shade
                 );
                 let same = button || (context == press.context && window == press.window);
-                self.run_mousebinds(
+                self.run_mousebinds_on_seat(
+                    seat,
                     press.context,
                     number,
                     press.modifiers,
@@ -4232,36 +4452,41 @@ impl Engine {
                     press.window,
                 );
                 if (!press.dragged || button) && same {
-                    self.run_mousebinds(
+                    self.run_mousebinds_on_seat(
+                        seat,
                         press.context,
                         number,
                         press.modifiers,
                         MouseEvent::Click,
                         press.window,
                     );
-                    let double = self.last_click.is_some_and(|(b, c, w, t)| {
+                    let double = self.seat_last_click(seat).is_some_and(|(b, c, w, t)| {
                         b == number
                             && c == press.context
                             && w == press.window
                             && event.time.wrapping_sub(t) <= self.config.double_click_ms
                     });
                     if double {
-                        self.run_mousebinds(
+                        self.run_mousebinds_on_seat(
+                            seat,
                             press.context,
                             number,
                             press.modifiers,
                             MouseEvent::DoubleClick,
                             press.window,
                         );
-                        self.last_click = None;
+                        self.set_seat_last_click(seat, None);
                     } else {
-                        self.last_click = Some((number, press.context, press.window, event.time));
+                        self.set_seat_last_click(
+                            seat,
+                            Some((number, press.context, press.window, event.time)),
+                        );
                     }
                 }
                 if let Some(id) = press.window {
                     self.render_frame(id);
                 }
-                self.update_hover();
+                self.update_hover_on_seat(seat);
                 if press.consumed {
                     Verdict::Consumed
                 } else {
@@ -4279,13 +4504,19 @@ impl Engine {
         }
     }
 
-    fn set_hover(&mut self, context: Context, window: Option<WindowId>) {
+    fn set_hover_on_seat(&mut self, seat: PointerSeat, context: Context, window: Option<WindowId>) {
+        let on_agent = seat == PointerSeat::Agent;
         let button = matches!(
             context,
             Context::Iconify | Context::Maximize | Context::Close | Context::Shade | Context::Icon
         );
         let hovered = if button { window } else { None };
-        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        let ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| w.on_agent_screen == on_agent)
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             let want = if hovered == Some(id) { Some(context) } else { None };
             if self.windows[&id].hover != want {
@@ -4295,25 +4526,28 @@ impl Engine {
                 self.render_frame(id);
             }
         }
-        let cursor = match context {
-            Context::Top => ResizeEdge::Top.cursor(),
-            Context::Bottom => ResizeEdge::Bottom.cursor(),
-            Context::Left => ResizeEdge::Left.cursor(),
-            Context::Right => ResizeEdge::Right.cursor(),
-            Context::TLCorner => ResizeEdge::TopLeft.cursor(),
-            Context::TRCorner => ResizeEdge::TopRight.cursor(),
-            Context::BLCorner => ResizeEdge::BottomLeft.cursor(),
-            Context::BRCorner => ResizeEdge::BottomRight.cursor(),
-            _ => "default",
-        };
-        self.set_cursor(cursor);
+        if seat == PointerSeat::User {
+            let cursor = match context {
+                Context::Top => ResizeEdge::Top.cursor(),
+                Context::Bottom => ResizeEdge::Bottom.cursor(),
+                Context::Left => ResizeEdge::Left.cursor(),
+                Context::Right => ResizeEdge::Right.cursor(),
+                Context::TLCorner => ResizeEdge::TopLeft.cursor(),
+                Context::TRCorner => ResizeEdge::TopRight.cursor(),
+                Context::BLCorner => ResizeEdge::BottomLeft.cursor(),
+                Context::BRCorner => ResizeEdge::BottomRight.cursor(),
+                _ => "default",
+            };
+            self.set_cursor(cursor);
+        }
     }
 
-    fn clear_hover(&mut self) {
+    fn clear_hover_on_seat(&mut self, seat: PointerSeat) {
+        let on_agent = seat == PointerSeat::Agent;
         let ids: Vec<WindowId> = self
             .windows
             .iter()
-            .filter(|(_, w)| w.hover.is_some())
+            .filter(|(_, w)| w.on_agent_screen == on_agent && w.hover.is_some())
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -4325,9 +4559,13 @@ impl Engine {
     }
 
     fn update_hover(&mut self) {
-        let (x, y) = self.pointer;
+        self.update_hover_on_seat(PointerSeat::User);
+    }
+
+    fn update_hover_on_seat(&mut self, seat: PointerSeat) {
+        let (x, y) = self.seat_pointer(seat);
         let (context, window) = self.hit(x, y, &Under::default());
-        self.set_hover(context, window);
+        self.set_hover_on_seat(seat, context, window);
     }
 
     /// Return the primary hit `context` and its fallback (`Frame`, or `Root` for non-icon
@@ -4374,8 +4612,9 @@ impl Engine {
     }
 
     /// Run the bindings of a context for a button event; whether any matched.
-    fn run_mousebinds(
+    fn run_mousebinds_on_seat(
         &mut self,
+        seat: PointerSeat,
         context: Context,
         button: u32,
         modifiers: Modifiers,
@@ -4402,9 +4641,9 @@ impl Engine {
         if matched.is_empty() {
             return false;
         }
-        let at = self.pointer;
+        let at = self.seat_pointer(seat);
         for (actions, target) in matched {
-            self.run_actions(&actions, target, at);
+            self.run_actions_on_seat(seat, &actions, target, at);
         }
         true
     }
@@ -4506,19 +4745,62 @@ impl Engine {
     /// Run actions on a window (the focused one for a key bind, the one under the pointer for a
     /// mouse bind), the pointer at `at`.
     fn run_actions(&mut self, actions: &[Action], window: Option<WindowId>, at: (f64, f64)) {
+        self.run_actions_on_seat(PointerSeat::User, actions, window, at);
+    }
+
+    fn run_actions_on_seat(
+        &mut self,
+        seat: PointerSeat,
+        actions: &[Action],
+        window: Option<WindowId>,
+        at: (f64, f64),
+    ) {
         for action in actions {
-            self.run_action(action, window, at);
+            self.run_action_on_seat(seat, action, window, at);
         }
     }
 
+    #[cfg(test)]
     fn run_action(&mut self, action: &Action, window: Option<WindowId>, at: (f64, f64)) {
+        self.run_action_on_seat(PointerSeat::User, action, window, at);
+    }
+
+    fn run_action_on_seat(
+        &mut self,
+        seat: PointerSeat,
+        action: &Action,
+        window: Option<WindowId>,
+        at: (f64, f64),
+    ) {
         let target = window.filter(|w| self.win(*w).is_some());
         match action {
-            Action::Execute(command) => self.launcher.spawn(command),
             Action::ShowMenu(id) => {
-                let id = id.clone();
-                self.open_menu(&id, (at.0 as i32, at.1 as i32), target);
+                if seat == PointerSeat::User {
+                    let id = id.clone();
+                    self.open_menu(&id, (at.0 as i32, at.1 as i32), target);
+                }
             }
+            Action::Move => {
+                if let Some(id) = target {
+                    let button = self.seat_press(seat).map(|p| p.button);
+                    self.begin_grab_on_seat(seat, id, GrabKind::Move, button);
+                }
+            }
+            Action::Resize(edge) => {
+                if let Some(id) = target {
+                    let button = self.seat_press(seat).map(|p| p.button);
+                    let edge = edge.unwrap_or_else(|| grab::edge_for(self.windows[&id].rect, at.0, at.1));
+                    self.begin_grab_on_seat(seat, id, GrabKind::Resize(edge), button);
+                }
+            }
+            _ => self.run_action_common(action, target),
+        }
+    }
+
+    fn run_action_common(&mut self, action: &Action, target: Option<WindowId>) {
+        match action {
+            Action::ShowMenu(_) | Action::Move | Action::Resize(_) => unreachable!(),
+            Action::Execute(command) => self.launcher.spawn(command),
             Action::Close | Action::Kill => {
                 if let Some(id) = target {
                     self.out.push(Command::Close(id));
@@ -4651,19 +4933,6 @@ impl Engine {
                 if let Some(id) = target {
                     let on = !self.windows[&id].below;
                     self.request(id, Request::Below(on));
-                }
-            }
-            Action::Move => {
-                if let Some(id) = target {
-                    let button = self.press.map(|p| p.button);
-                    self.begin_grab(id, GrabKind::Move, button);
-                }
-            }
-            Action::Resize(edge) => {
-                if let Some(id) = target {
-                    let button = self.press.map(|p| p.button);
-                    let edge = edge.unwrap_or_else(|| grab::edge_for(self.windows[&id].rect, at.0, at.1));
-                    self.begin_grab(id, GrabKind::Resize(edge), button);
                 }
             }
             Action::MoveResizeTo { x, y, width, height } => {
@@ -5736,6 +6005,9 @@ impl Engine {
         self.now = now;
         if let Some((x, y)) = self.paced_resize.take() {
             self.grab_motion(x, y);
+        }
+        if let Some((x, y)) = self.agent_seat.paced_resize.take() {
+            self.grab_motion_on_seat(PointerSeat::Agent, x, y);
         }
         self.arm_tile_dwell(now);
         let (frames, done) = self.effects.tick(now);
@@ -8947,5 +9219,225 @@ mod tests {
         assert_eq!(engine.agent_focus(), None);
         assert_eq!(engine.take_agent_focus_change(), Some(None));
         assert_eq!(engine.focus, Some(4));
+    }
+
+    #[test]
+    fn seat1_pointer_isolation_frame_close_and_bidirectional_drag_handover() {
+        let (mut engine, _) = engine();
+        let mut out = Vec::new();
+        let user_rect = Rect::new(0, 0, 1600, 900);
+        let agent_rect = Rect::new(1608, 908, 1920, 1080);
+        engine.handle(
+            Event::Outputs(vec![
+                OutputInfo {
+                    id: 0,
+                    rect: user_rect,
+                    workarea: Rect::new(0, 0, 1600, 868),
+                    scale: 1.0,
+                    primary: true,
+                    agent: false,
+                },
+                OutputInfo {
+                    id: AGENT_OUTPUT_ID,
+                    rect: agent_rect,
+                    workarea: agent_rect,
+                    scale: 1.0,
+                    primary: false,
+                    agent: true,
+                },
+            ]),
+            &mut out,
+        );
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        assert!(engine.send_to_agent_screen(2));
+        assert!(engine.is_agent_window(2));
+
+        // Seat 1 clicks the Close button on window 2's titlebar.
+        let frame2 = engine.frame_rect(2);
+        let layout2 = frame::layout(
+            &engine.theme.look.style,
+            Size {
+                w: engine.windows[&2].rect.w,
+                h: engine.windows[&2].rect.h,
+            },
+            false,
+            false,
+            engine.buttons_of(2),
+        );
+        let close_btn = layout2
+            .buttons
+            .iter()
+            .find(|(part, _)| *part == Context::Close)
+            .expect("close button")
+            .1;
+        let cx = f64::from(frame2.x + close_btn.x + close_btn.w / 2);
+        let cy = f64::from(frame2.y + close_btn.y + close_btn.h / 2);
+        out.clear();
+        assert_eq!(
+            engine.agent_pointer(
+                PointerEvent {
+                    x: cx,
+                    y: cy,
+                    kind: PointerKind::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                    },
+                    modifiers: Modifiers::default(),
+                    time: 10,
+                },
+                Under::default(),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        assert_eq!(
+            engine.agent_pointer(
+                PointerEvent {
+                    x: cx,
+                    y: cy,
+                    kind: PointerKind::Button {
+                        button: BTN_LEFT,
+                        pressed: false,
+                    },
+                    modifiers: Modifiers::default(),
+                    time: 11,
+                },
+                Under::default(),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        assert!(
+            out.iter().any(|c| matches!(c, Command::Close(2))),
+            "clicking Seat 1 close button must emit Command::Close(2): {out:?}"
+        );
+
+        // Start a Seat 0 move drag on window 1, and concurrently start a Seat 1 move drag on window 2.
+        let f1 = engine.frame_rect(1);
+        let t1 = (f64::from(f1.x + f1.w / 2), f64::from(f1.y + 8));
+        let before1 = engine.windows[&1].rect;
+        engine.handle(
+            Event::Pointer(
+                PointerEvent {
+                    x: t1.0,
+                    y: t1.1,
+                    kind: PointerKind::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                    },
+                    modifiers: Modifiers::default(),
+                    time: 20,
+                },
+                Under::default(),
+            ),
+            &mut out,
+        );
+        engine.handle(
+            Event::Pointer(
+                PointerEvent {
+                    x: t1.0 + 20.0,
+                    y: t1.1 + 10.0,
+                    kind: PointerKind::Motion,
+                    modifiers: Modifiers::default(),
+                    time: 21,
+                },
+                Under::default(),
+            ),
+            &mut out,
+        );
+        assert!(engine.grabbing());
+
+        let f2 = engine.frame_rect(2);
+        let t2 = (f64::from(f2.x + f2.w / 2), f64::from(f2.y + 8));
+        engine.agent_pointer(
+            PointerEvent {
+                x: t2.0,
+                y: t2.1,
+                kind: PointerKind::Button {
+                    button: BTN_LEFT,
+                    pressed: true,
+                },
+                modifiers: Modifiers::default(),
+                time: 22,
+            },
+            Under::default(),
+            &mut out,
+        );
+        // Drag window 2 off the agent screen onto Seat 0 while Seat 0's grab is still active.
+        let dx2 = 200.0 - t2.0;
+        let dy2 = 150.0 - t2.1;
+        engine.agent_pointer(
+            PointerEvent {
+                x: t2.0 + dx2,
+                y: t2.1 + dy2,
+                kind: PointerKind::Motion,
+                modifiers: Modifiers::default(),
+                time: 23,
+            },
+            Under::default(),
+            &mut out,
+        );
+        assert!(engine.grabbing());
+        assert!(engine.agent_grabbing());
+        // Seat 0's window 1 remained at its dragged position untouched by Seat 1.
+        assert_eq!(
+            engine.windows[&1].rect,
+            Rect::new(before1.x + 20, before1.y + 10, before1.w, before1.h)
+        );
+
+        // Release Seat 1: window 2 lands on output 0 and detaches from the agent screen.
+        engine.agent_pointer(
+            PointerEvent {
+                x: t2.0 + dx2,
+                y: t2.1 + dy2,
+                kind: PointerKind::Button {
+                    button: BTN_LEFT,
+                    pressed: false,
+                },
+                modifiers: Modifiers::default(),
+                time: 24,
+            },
+            Under::default(),
+            &mut out,
+        );
+        assert!(!engine.agent_grabbing());
+        assert!(engine.grabbing());
+        assert!(!engine.is_agent_window(2));
+
+        // Now drag Seat 0's window 1 onto the agent screen and release: window 1 hands over to Seat 1!
+        let to_agent_x = f64::from(agent_rect.x + 300);
+        let to_agent_y = f64::from(agent_rect.y + 200);
+        engine.handle(
+            Event::Pointer(
+                PointerEvent {
+                    x: to_agent_x,
+                    y: to_agent_y,
+                    kind: PointerKind::Motion,
+                    modifiers: Modifiers::default(),
+                    time: 25,
+                },
+                Under::default(),
+            ),
+            &mut out,
+        );
+        engine.handle(
+            Event::Pointer(
+                PointerEvent {
+                    x: to_agent_x,
+                    y: to_agent_y,
+                    kind: PointerKind::Button {
+                        button: BTN_LEFT,
+                        pressed: false,
+                    },
+                    modifiers: Modifiers::default(),
+                    time: 26,
+                },
+                Under::default(),
+            ),
+            &mut out,
+        );
+        assert!(!engine.grabbing());
+        assert!(engine.is_agent_window(1));
     }
 }

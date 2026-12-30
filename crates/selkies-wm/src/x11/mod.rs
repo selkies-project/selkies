@@ -513,6 +513,8 @@ pub struct Manager {
     core_master_kbd: u16,
     /// Last published `_SELKIES_AGENT_WINDOWS` list on root, to avoid redundant writes.
     published_agent_windows: Vec<Window>,
+    /// Press replayed to an agent-screen client, so its climbed frame press is skipped.
+    agent_replayed: Option<Replayed>,
     /// Last published `on_agent_screen` state per managed X11 window.
     client_agent_flags: HashMap<Window, bool>,
     /// Last applied `XISetClientPointer` master device per X11 connection (`resource_id_base`).
@@ -830,6 +832,7 @@ impl Manager {
             core_master_ptr: 2,
             core_master_kbd: 3,
             published_agent_windows: Vec::new(),
+            agent_replayed: None,
             client_agent_flags: HashMap::new(),
             client_ptr_by_conn: HashMap::new(),
         })
@@ -1588,19 +1591,54 @@ impl Manager {
         let _ = self.conn.xinput_xi_set_focus(target, time, kbd);
     }
 
-    fn is_agent_pointer_event(
+    fn pointer_seat_for_event(
         &self,
         event: Window,
         child: Window,
         root_x: i16,
         root_y: i16,
-    ) -> (bool, Option<WindowId>) {
+        is_press: bool,
+    ) -> (crate::core::PointerSeat, Option<WindowId>, Under) {
         let under = self.under_at(event, child);
         let agent_win = under.window.filter(|id| self.engine.is_agent_window(*id));
         let pos_in_agent = self
             .agent_screen_px
             .is_some_and(|r| r.contains(i32::from(root_x), i32::from(root_y)));
-        (agent_win.is_some() || pos_in_agent, agent_win)
+        let seat0_grab = if is_press {
+            self.grabbed || self.moveresize_grab
+        } else {
+            self.engine.grabbing() || self.grabbed || self.moveresize_grab
+        };
+        let is_agent = self
+            .engine
+            .agent_grab_window()
+            .is_some_and(|w| under.window == Some(w))
+            || (!seat0_grab && (agent_win.is_some() || pos_in_agent));
+        let seat = if is_agent {
+            crate::core::PointerSeat::Agent
+        } else {
+            crate::core::PointerSeat::User
+        };
+        (seat, agent_win, under)
+    }
+
+    fn dispatch_for_seat(
+        &mut self,
+        seat: crate::core::PointerSeat,
+        event: PointerEvent,
+        under: Under,
+    ) -> Verdict {
+        match seat {
+            crate::core::PointerSeat::User => self.dispatch(Event::Pointer(event, under)),
+            crate::core::PointerSeat::Agent => {
+                let mut cmds = Vec::new();
+                let verdict = self.engine.agent_pointer(event, under, &mut cmds);
+                for cmd in cmds {
+                    self.apply(cmd);
+                }
+                verdict
+            }
+        }
     }
 
     // ---- outputs -------------------------------------------------------------------------------
@@ -3094,33 +3132,20 @@ impl Manager {
                 }
             }
             XEvent::ButtonPress(e) => {
-                let seat0_grab = self.grabbed || self.moveresize_grab;
-                let (is_agent, agent_win) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
-                if !seat0_grab && is_agent {
-                    if let Some(id) = agent_win {
-                        let mut cmds = Vec::new();
-                        self.engine.focus_agent_from_x11(id, true, &mut cmds);
-                        for cmd in cmds {
-                            self.apply(cmd);
-                        }
-                        self.sync_agent_state();
+                let (seat, agent_win, _) =
+                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, true);
+                if seat == crate::core::PointerSeat::Agent
+                    && let Some(id) = agent_win
+                {
+                    let mut cmds = Vec::new();
+                    self.engine.focus_agent_from_x11(id, true, &mut cmds);
+                    for cmd in cmds {
+                        self.apply(cmd);
                     }
-                    if self.clients.contains_key(&e.event) {
-                        if let Some(ptr) = self.agent_master_ptr {
-                            let _ = self.conn.xinput_xi_allow_events(
-                                e.time,
-                                ptr,
-                                xinput::EventMode::REPLAY_DEVICE,
-                                0,
-                                x11rb::NONE,
-                            );
-                        }
-                        let _ = self.conn.allow_events(xproto::Allow::REPLAY_POINTER, e.time);
-                    }
-                    return;
                 }
                 self.last_time = e.time;
-                self.button(
+                self.button_on_seat(
+                    seat,
                     e.event,
                     e.child,
                     f64::from(e.root_x) / f64::from(self.scale),
@@ -3130,15 +3155,15 @@ impl Manager {
                     true,
                     e.time,
                 );
+                if seat == crate::core::PointerSeat::Agent {
+                    self.sync_agent_state();
+                }
             }
             XEvent::ButtonRelease(e) => {
-                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
-                let (is_agent, _) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
-                if !seat0_grab && is_agent {
-                    return;
-                }
+                let (seat, _, _) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
                 self.last_time = e.time;
-                self.button(
+                self.button_on_seat(
+                    seat,
                     e.event,
                     e.child,
                     f64::from(e.root_x) / f64::from(self.scale),
@@ -3148,16 +3173,16 @@ impl Manager {
                     false,
                     e.time,
                 );
+                if seat == crate::core::PointerSeat::Agent {
+                    self.sync_agent_state();
+                }
             }
             XEvent::MotionNotify(e) => {
-                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
-                let (is_agent, _) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
-                if !seat0_grab && is_agent {
-                    return;
-                }
+                let (seat, _, under) =
+                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
                 self.last_time = e.time;
-                let under = self.under_at(e.event, e.child);
-                self.dispatch(Event::Pointer(
+                self.dispatch_for_seat(
+                    seat,
                     PointerEvent {
                         x: f64::from(e.root_x) / f64::from(self.scale),
                         y: f64::from(e.root_y) / f64::from(self.scale),
@@ -3166,28 +3191,26 @@ impl Manager {
                         time: e.time,
                     },
                     under,
-                ));
+                );
             }
             XEvent::EnterNotify(e) => {
-                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
-                let (is_agent, agent_win) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
-                if !seat0_grab && is_agent {
-                    if self.engine.follow_mouse()
-                        && e.mode == xproto::NotifyMode::NORMAL
-                        && let Some(id) = agent_win
-                    {
-                        let mut cmds = Vec::new();
-                        self.engine.focus_agent_from_x11(id, false, &mut cmds);
-                        for cmd in cmds {
-                            self.apply(cmd);
-                        }
-                        self.sync_agent_state();
+                let (seat, agent_win, under) =
+                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
+                if seat == crate::core::PointerSeat::Agent
+                    && self.engine.follow_mouse()
+                    && e.mode == xproto::NotifyMode::NORMAL
+                    && let Some(id) = agent_win
+                {
+                    let mut cmds = Vec::new();
+                    self.engine.focus_agent_from_x11(id, false, &mut cmds);
+                    for cmd in cmds {
+                        self.apply(cmd);
                     }
-                    return;
+                    self.sync_agent_state();
                 }
                 self.last_time = e.time;
-                let under = self.under_at(e.event, e.child);
-                self.dispatch(Event::Pointer(
+                self.dispatch_for_seat(
+                    seat,
                     PointerEvent {
                         x: f64::from(e.root_x) / f64::from(self.scale),
                         y: f64::from(e.root_y) / f64::from(self.scale),
@@ -3196,17 +3219,14 @@ impl Manager {
                         time: e.time,
                     },
                     under,
-                ));
+                );
             }
             XEvent::LeaveNotify(e) => {
-                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
-                let (is_agent, _) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
-                if !seat0_grab && is_agent {
-                    return;
-                }
+                let (seat, _, under) =
+                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
                 self.last_time = e.time;
-                let under = self.under_at(e.event, e.child);
-                self.dispatch(Event::Pointer(
+                self.dispatch_for_seat(
+                    seat,
                     PointerEvent {
                         x: f64::from(e.root_x) / f64::from(self.scale),
                         y: f64::from(e.root_y) / f64::from(self.scale),
@@ -3215,7 +3235,7 @@ impl Manager {
                         time: e.time,
                     },
                     under,
-                ));
+                );
             }
             XEvent::KeyPress(e) => {
                 self.last_time = e.time;
@@ -3274,8 +3294,9 @@ impl Manager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn button(
+    fn button_on_seat(
         &mut self,
+        seat: crate::core::PointerSeat,
         event: Window,
         child: Window,
         x: f64,
@@ -3287,30 +3308,37 @@ impl Manager {
     ) {
         let under = self.under_at(event, child);
         let on_client = self.clients.contains_key(&event);
+        let seat_grabbed = match seat {
+            crate::core::PointerSeat::User => self.moveresize_grab || self.grabbed,
+            crate::core::PointerSeat::Agent => self.engine.agent_grabbing(),
+        };
+        let replayed_slot = match seat {
+            crate::core::PointerSeat::User => &mut self.replayed,
+            crate::core::PointerSeat::Agent => &mut self.agent_replayed,
+        };
         // A press replayed to a client that takes none climbs to its frame, with its release. It
         // was handled already, and what came between would be undone by it: the window a click had
         // activated would lose the focus to the one clicked. A client that takes presses consumes
         // the replay itself, so `climbed` stays false and active WM grabs never lose a release.
-        if !on_client && !self.moveresize_grab && !self.grabbed {
-            if let Some(replayed) = &mut self.replayed {
+        if !on_client && !seat_grabbed {
+            if let Some(replayed) = replayed_slot {
                 if pressed && replayed.button == detail && replayed.time == time {
                     replayed.climbed = true;
                     return;
                 }
                 if !pressed && replayed.button == detail && replayed.climbed {
-                    self.replayed = None;
+                    *replayed_slot = None;
                     return;
                 }
             }
-            self.replayed = None;
+            *replayed_slot = None;
         } else if pressed
             || (on_client
-                && self
-                    .replayed
+                && replayed_slot
                     .as_ref()
                     .is_some_and(|replayed| replayed.button == detail))
         {
-            self.replayed = None;
+            *replayed_slot = None;
         }
         let kind = match detail {
             1 => PointerKind::Button {
@@ -3328,6 +3356,17 @@ impl Manager {
             4 | 5 => {
                 if !pressed {
                     if on_client {
+                        if seat == crate::core::PointerSeat::Agent
+                            && let Some(ptr) = self.agent_master_ptr
+                        {
+                            let _ = self.conn.xinput_xi_allow_events(
+                                time,
+                                ptr,
+                                xinput::EventMode::REPLAY_DEVICE,
+                                0,
+                                x11rb::NONE,
+                            );
+                        }
                         let _ = self.conn.allow_events(xproto::Allow::REPLAY_POINTER, time);
                     }
                     return;
@@ -3342,7 +3381,8 @@ impl Manager {
                 pressed,
             },
         };
-        let verdict = self.dispatch(Event::Pointer(
+        let verdict = self.dispatch_for_seat(
+            seat,
             PointerEvent {
                 x,
                 y,
@@ -3351,22 +3391,35 @@ impl Manager {
                 time,
             },
             under,
-        ));
-        if self.moveresize_grab && !self.engine.grabbing() {
-            self.moveresize_grab = false;
-            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        }
-        if self.grabbed && self.overlays.is_empty() && !self.engine.grabbing() {
-            self.set_grabbed(false);
+        );
+        if seat == crate::core::PointerSeat::User {
+            if self.moveresize_grab && !self.engine.grabbing() {
+                self.moveresize_grab = false;
+                let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            }
+            if self.grabbed && self.overlays.is_empty() && !self.engine.grabbing() {
+                self.set_grabbed(false);
+            }
         }
         if on_client && pressed {
-            let mode = match verdict {
-                Verdict::Pass => xproto::Allow::REPLAY_POINTER,
-                Verdict::Consumed => xproto::Allow::ASYNC_POINTER,
+            let (mode, xi_mode) = match verdict {
+                Verdict::Pass => (xproto::Allow::REPLAY_POINTER, xinput::EventMode::REPLAY_DEVICE),
+                Verdict::Consumed => (xproto::Allow::ASYNC_POINTER, xinput::EventMode::ASYNC_DEVICE),
             };
+            if seat == crate::core::PointerSeat::Agent
+                && let Some(ptr) = self.agent_master_ptr
+            {
+                let _ = self
+                    .conn
+                    .xinput_xi_allow_events(time, ptr, xi_mode, 0, x11rb::NONE);
+            }
             let _ = self.conn.allow_events(mode, time);
             if verdict == Verdict::Pass {
-                self.replayed = Some(Replayed {
+                let replayed_slot = match seat {
+                    crate::core::PointerSeat::User => &mut self.replayed,
+                    crate::core::PointerSeat::Agent => &mut self.agent_replayed,
+                };
+                *replayed_slot = Some(Replayed {
                     button: detail,
                     time,
                     climbed: false,
@@ -3377,7 +3430,8 @@ impl Manager {
             {
                 // The replayed press ends the grab, so its release goes to the client alone:
                 // the engine's press ends here, else a later release would read as its click.
-                self.dispatch(Event::Pointer(
+                self.dispatch_for_seat(
+                    seat,
                     PointerEvent {
                         x,
                         y,
@@ -3389,7 +3443,7 @@ impl Manager {
                         time,
                     },
                     under,
-                ));
+                );
             }
         }
     }
