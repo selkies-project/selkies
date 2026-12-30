@@ -397,6 +397,7 @@ impl Win {
 #[derive(Clone, Copy, Debug)]
 struct Press {
     button: u32,
+    modifiers: Modifiers,
     context: Context,
     window: Option<WindowId>,
     at: (f64, f64),
@@ -3277,7 +3278,7 @@ impl Engine {
                         let ran = self.run_mousebinds(
                             press.context,
                             press.button,
-                            event.modifiers,
+                            press.modifiers,
                             MouseEvent::Drag,
                             press.window,
                         );
@@ -3324,12 +3325,13 @@ impl Engine {
                 {
                     win.pressed = Some(context);
                 }
-                let ran = self.run_mousebinds(context, number, event.modifiers, MouseEvent::Press, window);
+                let modifiers = bind_modifiers(event.modifiers);
+                let ran = self.run_mousebinds(context, number, modifiers, MouseEvent::Press, window);
                 // A press that opened a menu is the menu's: the client under it would otherwise
                 // hold an implicit grab whose release the menu takes, and keep every later click.
                 let consumed = match context {
                     Context::Client | Context::Desktop => {
-                        (bind_modifiers(event.modifiers) != Modifiers::default() && ran)
+                        (modifiers != Modifiers::default() && self.has_mousebind(context, number, modifiers))
                             || self.menu.is_some()
                     }
                     Context::Root => ran,
@@ -3337,6 +3339,7 @@ impl Engine {
                 };
                 self.press = Some(Press {
                     button: number,
+                    modifiers,
                     context,
                     window,
                     at: (event.x, event.y),
@@ -3376,7 +3379,7 @@ impl Engine {
                 self.run_mousebinds(
                     press.context,
                     number,
-                    event.modifiers,
+                    press.modifiers,
                     MouseEvent::Release,
                     press.window,
                 );
@@ -3384,7 +3387,7 @@ impl Engine {
                     self.run_mousebinds(
                         press.context,
                         number,
-                        event.modifiers,
+                        press.modifiers,
                         MouseEvent::Click,
                         press.window,
                     );
@@ -3398,7 +3401,7 @@ impl Engine {
                         self.run_mousebinds(
                             press.context,
                             number,
-                            event.modifiers,
+                            press.modifiers,
                             MouseEvent::DoubleClick,
                             press.window,
                         );
@@ -3479,17 +3482,10 @@ impl Engine {
         self.set_hover(context, window);
     }
 
-    /// Run the bindings of a context for a button event; whether any matched.
-    fn run_mousebinds(
-        &mut self,
-        context: Context,
-        button: u32,
-        modifiers: Modifiers,
-        event: MouseEvent,
-        window: Option<WindowId>,
-    ) -> bool {
-        let modifiers = bind_modifiers(modifiers);
-        let contexts: Vec<Context> = match context {
+    /// Return the primary hit `context` and its fallback (`Frame`, or `Root` for non-icon
+    /// `Desktop` hits) in mousebind dispatch order.
+    fn mousebind_contexts(&mut self, context: Context) -> [Option<Context>; 2] {
+        match context {
             Context::Client
             | Context::Titlebar
             | Context::Top
@@ -3505,19 +3501,42 @@ impl Engine {
             | Context::Maximize
             | Context::Close
             | Context::Shade
-            | Context::AllDesktops => {
-                vec![context, Context::Frame]
-            }
+            | Context::AllDesktops => [Some(context), Some(Context::Frame)],
             // The desktop stands in for the root it covers: a click on the shell's wallpaper
             // runs the root's bindings (the desktop menu) after any of its own, so the menu
             // opens wherever the desktop is clicked while the shell still sees the click; a
             // click on one of its icons is the shell's alone.
-            Context::Desktop if self.over_shell_icon() => vec![Context::Desktop],
-            Context::Desktop => vec![Context::Desktop, Context::Root],
-            other => vec![other],
-        };
+            Context::Desktop if self.over_shell_icon() => [Some(Context::Desktop), None],
+            Context::Desktop => [Some(Context::Desktop), Some(Context::Root)],
+            other => [Some(other), None],
+        }
+    }
+
+    /// Return whether any configured mousebind at any `MouseEvent` stage matches the resolved
+    /// `mousebind_contexts(context)`, `button`, and normalized `bind_modifiers(modifiers)`.
+    ///
+    /// Broader than the stage-specific `run_mousebinds`: used to decide whether a modified
+    /// `Client` or `Desktop` press is consumed rather than replayed.
+    fn has_mousebind(&mut self, context: Context, button: u32, modifiers: Modifiers) -> bool {
+        let modifiers = bind_modifiers(modifiers);
+        let contexts = self.mousebind_contexts(context);
+        self.config.mousebinds.iter().any(|bind| {
+            contexts.contains(&Some(bind.context)) && bind.button == button && bind.modifiers == modifiers
+        })
+    }
+
+    /// Run the bindings of a context for a button event; whether any matched.
+    fn run_mousebinds(
+        &mut self,
+        context: Context,
+        button: u32,
+        modifiers: Modifiers,
+        event: MouseEvent,
+        window: Option<WindowId>,
+    ) -> bool {
+        let modifiers = bind_modifiers(modifiers);
         let mut matched = Vec::new();
-        for ctx in contexts {
+        for ctx in self.mousebind_contexts(context).into_iter().flatten() {
             let target = if ctx == Context::Root { None } else { window };
             for bind in &self.config.mousebinds {
                 if bind.context == ctx
@@ -4698,6 +4717,7 @@ impl Engine {
                     Some((depth, Some(index))) => {
                         self.press = Some(Press {
                             button: button_number(button),
+                            modifiers: bind_modifiers(event.modifiers),
                             context: Context::Root,
                             window: None,
                             at: (event.x, event.y),
@@ -7585,6 +7605,193 @@ mod tests {
         assert!(
             out.iter()
                 .any(|c| matches!(c, Command::ClearOverlay(k) if *k == MENU_KEY))
+        );
+    }
+
+    #[test]
+    fn a_client_alt_drag_survives_releasing_alt_before_the_drag_threshold() {
+        let (mut engine, _) = engine();
+        open(&mut engine, 1, 400, 300);
+        let before = engine.windows[&1].rect;
+        let under = Under {
+            window: Some(1),
+            ..Under::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let start = (f64::from(before.x) + 40.0, f64::from(before.y) + 40.0);
+        let mut out = Vec::new();
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0,
+                        y: start.1,
+                        kind: PointerKind::Button {
+                            button: BTN_LEFT,
+                            pressed: true,
+                        },
+                        modifiers: alt,
+                        time: 10,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        // Release Alt before crossing the 8px drag threshold.
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0 + 16.0,
+                        y: start.1 + 12.0,
+                        kind: PointerKind::Motion,
+                        modifiers: Modifiers::default(),
+                        time: 11,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        assert!(
+            engine.grab.is_some(),
+            "A-Left Drag must start despite Alt release"
+        );
+        assert_eq!(
+            engine.windows[&1].rect,
+            Rect::new(before.x + 16, before.y + 12, before.w, before.h)
+        );
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0 + 16.0,
+                        y: start.1 + 12.0,
+                        kind: PointerKind::Button {
+                            button: BTN_LEFT,
+                            pressed: false,
+                        },
+                        modifiers: Modifiers::default(),
+                        time: 12,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        assert!(engine.grab.is_none());
+    }
+
+    #[test]
+    fn a_drag_only_modified_client_bind_consumes_its_press() {
+        let (mut engine, _) = engine();
+        engine
+            .config
+            .apply_rc(
+                r#"<openbox_config><mouse><context name="Frame"><mousebind button="A-Left" action="Drag"><action name="Move"/></mousebind></context></mouse></openbox_config>"#,
+            )
+            .unwrap();
+        open(&mut engine, 1, 400, 300);
+        let before = engine.windows[&1].rect;
+        let under = Under {
+            window: Some(1),
+            ..Under::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let start = (f64::from(before.x) + 40.0, f64::from(before.y) + 40.0);
+        let mut out = Vec::new();
+        // Plain and unbound modified clicks still pass through to the client.
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0,
+                        y: start.1,
+                        kind: PointerKind::Button {
+                            button: BTN_LEFT,
+                            pressed: true,
+                        },
+                        modifiers: ctrl,
+                        time: 1,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Pass
+        );
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0,
+                        y: start.1,
+                        kind: PointerKind::Button {
+                            button: BTN_LEFT,
+                            pressed: false,
+                        },
+                        modifiers: ctrl,
+                        time: 2,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Pass
+        );
+        // Drag-only A-Left must still consume the press so the drag is not lost to the client.
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0,
+                        y: start.1,
+                        kind: PointerKind::Button {
+                            button: BTN_LEFT,
+                            pressed: true,
+                        },
+                        modifiers: alt,
+                        time: 3,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        assert_eq!(
+            engine.handle(
+                Event::Pointer(
+                    PointerEvent {
+                        x: start.0 + 20.0,
+                        y: start.1 + 10.0,
+                        kind: PointerKind::Motion,
+                        modifiers: Modifiers::default(),
+                        time: 4,
+                    },
+                    under,
+                ),
+                &mut out,
+            ),
+            Verdict::Consumed
+        );
+        assert_eq!(
+            engine.windows[&1].rect,
+            Rect::new(before.x + 20, before.y + 10, before.w, before.h)
         );
     }
 }
