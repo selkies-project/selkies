@@ -1,0 +1,75 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/** The upload handler consumes a mixed drop and continues after a refusal. @module */
+import { join } from 'node:path';
+import { bind, readSource, WEB } from './core_source.ts';
+import { standIn } from './stand_in.ts';
+import { droppedFiles } from '../../web/selkies-web-core/lib/dropped-files.ts';
+import { distinctNames, randomId } from '../../web/selkies-web-core/lib/util.ts';
+import { elementByTag, isRecord, isTag, messageOf } from '../../web/selkies-web-core/lib/narrow.ts';
+import { sessionAuthHeaders, withSessionToken } from '../../web/selkies-web-core/lib/session-token.ts';
+import { seeThrough } from '../../web/selkies-web-core/lib/upload-answer.ts';
+
+const requests: string[] = [];
+const reports: Record<string, unknown>[] = [];
+class FakeRequest {
+    upload = {};
+    status = 200;
+    responseText = '';
+    onload: (() => void) | null = null;
+    path = '';
+    open(): void {}
+    setRequestHeader(name: string, value: string): void { if (name === 'X-Upload-Path') this.path = decodeURIComponent(value); }
+    getResponseHeader(): null { return null; }
+    send(): void {
+        requests.push(this.path);
+        this.status = this.path === 'bad.txt' ? 403 : 200;
+        this.onload?.();
+    }
+}
+Object.assign(globalThis, {
+    window: { location: { href: 'https://desk.example/', origin: 'https://desk.example' },
+        postMessage: (message: Record<string, unknown>): void => { if (isRecord(message.payload)) reports.push(message.payload); } },
+    XMLHttpRequest: FakeRequest,
+});
+
+const source = readSource(join(WEB, 'lib', 'file-upload.ts'));
+const moduleBody = source.replace(/^import .*$/gm, '').replace(/^export /gm, '');
+const create = bind(`(() => { ${moduleBody} return createFileUploader; })()`, {
+    droppedFiles, distinctNames, randomId, elementByTag, isTag, messageOf, sessionAuthHeaders, withSessionToken, seeThrough,
+    UPLOAD_ENDPOINT: 'api/upload', UPLOAD_CREDIT_BYTES: 4 * 1024 * 1024, UPLOAD_CHUNK_BYTES: 64 * 1024 * 1024,
+    ASK_TIMEOUT_MS: 60000, CREDIT_TIMEOUT_MS: 5000, WORKER_IDLE_MS: 5000,
+    isFileEntry: (entry: FileSystemEntry): boolean => entry.isFile,
+    isDirectoryEntry: (entry: FileSystemEntry): boolean => entry.isDirectory,
+});
+const made = create({});
+if (!isRecord(made) || typeof made.handleDrop !== 'function') throw new Error('uploader not created');
+const nested = new File(['nested'], 'nested.txt');
+let batch = 0;
+const child = standIn<FileSystemFileEntry>({ name: 'nested.txt', isFile: true, isDirectory: false,
+    file: (success) => { success(nested); } });
+const folder = standIn<FileSystemDirectoryEntry>({ name: 'folder', isFile: false, isDirectory: true,
+    createReader: () => standIn<FileSystemDirectoryReader>({ readEntries: (success) => { success(batch++ === 0 ? [child] : []); } }) });
+const bad = new File(['bad'], 'bad.txt');
+const good = new File(['good'], 'good.txt');
+let readable = true;
+const items = standIn<DataTransferItemList>([
+    standIn<DataTransferItem>({ kind: 'file', webkitGetAsEntry: () => folder }),
+    standIn<DataTransferItem>({ kind: 'file', webkitGetAsEntry: () => null, getAsFile: () => readable ? bad : null }),
+    standIn<DataTransferItem>({ kind: 'file', getAsFile: () => readable ? good : null }),
+]);
+const event = standIn<DragEvent>({ preventDefault() {}, stopPropagation() {}, dataTransfer: standIn<DataTransfer>({ items }) });
+const handling: unknown = Reflect.apply(made.handleDrop, made, [event]);
+readable = false;
+await handling;
+const expected = ['folder/nested.txt', 'bad.txt', 'good.txt'];
+const paths = JSON.stringify(requests) === JSON.stringify(expected);
+const continued = reports.some((r) => r.fileName === 'bad.txt' && r.status === 'error') &&
+    reports.some((r) => r.fileName === 'good.txt' && r.status === 'end');
+console.log(`${paths ? 'PASS' : 'FAIL'}  [file-drop] directory and fallback files uploaded in order: ${JSON.stringify(requests)}`);
+console.log(`${continued ? 'PASS' : 'FAIL'}  [file-drop] a refused fallback file reports error and the next finishes`);
+process.exit(paths && continued ? 0 : 1);
