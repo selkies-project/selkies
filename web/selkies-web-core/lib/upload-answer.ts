@@ -68,10 +68,12 @@ export async function seeThrough(answer: UploadAnswer, ask: (delivery: string) =
             delivery = next;
             unanswered = 0;
             onDelivering(message.waits === true);
-        } else if (delivery && (last.status === 0 || (last.status >= 500 && !stringOr(message.message)))) {
-            // The network or a proxy: the delivery goes on without the page.
+        } else if (delivery && (last.status === 0 || last.status === 202 || (last.status >= 500 && !stringOr(message.message)))) {
+            // The network, a proxy, or an incomplete answer: the delivery goes on without the page.
             if (++unanswered > ASKED_AGAIN) throw new Error('the server no longer says how the upload goes');
             await new Promise<void>((resolve) => { setTimeout(resolve, pause); });
+        } else if (last.status === 202) {
+            throw new Error('the server accepted the delivery without an id');
         } else if (last.status >= 200 && last.status < 300) {
             return;
         } else {
