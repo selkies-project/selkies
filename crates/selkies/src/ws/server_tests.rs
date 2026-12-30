@@ -21,7 +21,7 @@ use crate::session_screens::SessionScreens;
 #[cfg(target_os = "linux")]
 use crate::ws::app::PushAudioHost;
 use crate::ws::client::Frame;
-use crate::ws::client::testing::FakeSocket;
+use crate::ws::client::testing::{FakeSocket, Page};
 use crate::ws::clock_tests::{advance, reset_clock};
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
 use crate::ws::protocol::{gzip_frame, still_message};
@@ -35,6 +35,15 @@ use crate::ws::wiring::WsInputHost;
 
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+/// Wait for `page` to have `count` frames without sleeping: a pong noted after a timer comes back
+/// as late as the timer fires, 16 ms apart on Windows, where a train reads one by 10 ms.
+async fn page_has(page: &Page, count: usize) {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while page.sent.lock().len() < count && std::time::Instant::now() < end {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Whether `capture` is given `call` within a second: a call a timer makes.
@@ -705,7 +714,7 @@ async fn a_train_is_read_by_the_pongs_around_it() {
     let before = counted(&link.lock());
     let had = owner.page.sent.lock().len();
     relay.send_train(run.unwrap().bytes);
-    settle().await;
+    page_has(&owner.page, had + 3).await;
     let sent: Vec<_> = owner.page.sent.lock()[had..].to_vec();
     let [
         Frame::Ping(ahead),
@@ -723,7 +732,7 @@ async fn a_train_is_read_by_the_pongs_around_it() {
     );
     owner.client().note_pong(ahead);
     owner.client().note_pong(behind);
-    settle().await;
+    page_has(&owner.page, had + 6).await;
     let sent: Vec<_> = owner.page.sent.lock()[had + 3..].to_vec();
     let [
         Frame::Ping(ahead),
