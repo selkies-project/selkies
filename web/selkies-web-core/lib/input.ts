@@ -4166,8 +4166,9 @@ export class Input {
     }
 
     /**
-     * Whether every Alt-position key recorded in `_altKeysymByCode` resolved
-     * to a level shift rather than Alt.
+     * Whether at least one Alt-position key is recorded in `_altKeysymByCode`
+     * and none of them resolves to `Alt_L` or `Alt_R` (returns `false` when
+     * `_altKeysymByCode` is empty).
      */
     _altKeysymShiftsLevel(): boolean {
         for (const keysym of this._altKeysymByCode.values()) {
@@ -4356,9 +4357,16 @@ export class Input {
         }
     }
 
+    /** Whether synthetic PointerAlt is currently recorded in `_keyDownList`. */
+    _pointerAltHeld(): boolean {
+        return Boolean(this._keyDownList && POINTER_ALT_CODE in this._keyDownList);
+    }
+
     /** Releases the synthetic Alt held for an unfocused pointer press or drag. */
     _releasePointerAlt(): void {
-        this._sendKeyEvent(KeyTable.XK_Alt_L, POINTER_ALT_CODE, false);
+        if (this._pointerAltHeld()) {
+            this._sendKeyEvent(KeyTable.XK_Alt_L, POINTER_ALT_CODE, false);
+        }
     }
 
     /**
@@ -4541,7 +4549,7 @@ export class Input {
             (!(browser.isMac() || browser.isIOS()) || Input.macOptionAsAlt) &&
             !this._altKeysymShiftsLevel();
         if (event.type === 'mousemove' || event.type === 'pointermove' || raw) {
-            if (POINTER_ALT_CODE in this._keyDownList && (!alt || (this.buttonMask & 0x7) === 0)) {
+            if (this._pointerAltHeld() && (!alt || (this.buttonMask & 0x7) === 0)) {
                 this._flushCoalescedMouseMove();
                 this._releasePointerAlt();
             } else if ((this.buttonMask & 0x7) !== 0 && alt &&
@@ -4553,13 +4561,13 @@ export class Input {
         } else {
             this._flushCoalescedMouseMove();
             const buttonAlt = (mask & 0x7) !== 0 && alt;
-            if (!down && !alt && POINTER_ALT_CODE in this._keyDownList) {
+            if (!down && !alt && this._pointerAltHeld()) {
                 this._releasePointerAlt();
             }
             const missingMods = pen === null && event.isTrusted && (mask === 1 || buttonAlt)
                 ? this._missingChordModifiers({
                     ctrl: mask === 1 && event.ctrlKey && !altGraph,
-                    alt: !down && buttonAlt && !(POINTER_ALT_CODE in this._keyDownList),
+                    alt: !down && buttonAlt && !this._pointerAltHeld(),
                     meta: false,
                     shift: mask === 1 && event.shiftKey,
                 })
@@ -4577,7 +4585,7 @@ export class Input {
                 this._sendPointer([ "m", outX, outY, this.buttonMask, 0 ], false);
             }
             for (const m of missingMods.reverse()) this.send("ku," + m);
-            if (!down && POINTER_ALT_CODE in this._keyDownList && (this.buttonMask & 0x7) === 0) {
+            if (!down && this._pointerAltHeld() && (this.buttonMask & 0x7) === 0) {
                 this._releasePointerAlt();
             }
         }

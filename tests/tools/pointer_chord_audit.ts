@@ -5,16 +5,17 @@
  */
 
 /**
- * What a click under Control, Alt, or Shift puts on the wire when the
+ * What a click or drag under Control, Alt, or Shift puts on the wire when the
  * modifier's keydown has not gone out. On Windows a physical left Control waits
  * 100 ms for the right Alt that would make it AltGr, and a click inside that
- * wait sends the Control first, once. A trusted press or release reporting a
- * modifier that the session does not hold carries it around itself alone, so
- * nothing stays held: Control and Shift on the primary button, and Alt (when
- * not AltGr, a non-Alt level shift, or an unmapped Apple Option) on the
- * primary, middle, and secondary buttons. AltGr's Control, a pen, a back or
- * forward button, a secondary button with Control alone, and an untrusted
- * click carry nothing.
+ * wait sends the Control first, once. Control and Shift on a trusted primary
+ * press or release wrap around that transition alone, so nothing stays held.
+ * Alt (when not AltGr, a non-Alt level shift, or an unmapped Apple Option) on
+ * a trusted primary, middle, or secondary press or entered drag is held across
+ * motion until release, blur, physical Alt keyup, or motion with altKey false,
+ * and wraps around a standalone release when not already held. AltGr's Control,
+ * a pen, a back or forward button, a secondary button with Control alone, and
+ * an untrusted click carry nothing.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
