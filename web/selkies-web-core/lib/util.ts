@@ -520,7 +520,7 @@ export type SelectedDisplayId = string;
 
 /** Whether `value` names a display a page may stream (`primary` or `displayN`). */
 export function isDisplayId(value: string): boolean {
-  return value === 'primary' || /^display[2-9]\d*$/.test(value);
+  return value === 'primary' || /^display(?:[1-9]\d+|[2-9])$/.test(value);
 }
 
 /**
@@ -543,7 +543,7 @@ export function freeDisplayId(taken: readonly string[], limit: number): string |
  */
 export function displayNumber(displayId: string): number | null {
   if (displayId === 'primary') return 1;
-  const match = /^display([2-9]\d*)$/.exec(displayId);
+  const match = /^display((?:[1-9]\d+|[2-9]))$/.exec(displayId);
   return match ? Number.parseInt(match[1], 10) : null;
 }
 

@@ -76,8 +76,8 @@ export function queryDisplayId(): string | null {
   if (!raw) return null;
   const value = raw.trim().toLowerCase();
   if (value === 'primary' || value === '1') return 'primary';
-  if (/^[2-9]\d*$/.test(value)) return `display${value}`;
-  if (/^display[2-9]\d*$/.test(value)) return value;
+  if (/^(?:[1-9]\d+|[2-9])$/.test(value)) return `display${value}`;
+  if (/^display(?:[1-9]\d+|[2-9])$/.test(value)) return value;
   return null;
 }
 

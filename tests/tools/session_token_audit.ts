@@ -39,8 +39,19 @@ const {
     SESSION_TOKEN_PROTOCOL, SESSION_TOKEN_PROTOCOL_PREFIX, getSessionToken, installSessionCookie,
     sessionAuthHeaders, sessionTokenInFragment, sessionTokenProtocols, withSessionToken,
 } = await import('../../web/selkies-web-core/lib/session-token.ts');
-const { fragmentWithSessionToken, sessionPageURL, shareablePagePath, shareablePageURL, urlFragmentKeyword } =
+const { fragmentWithSessionToken, queryDisplayId, sessionPageURL, shareablePagePath, shareablePageURL, urlFragmentKeyword } =
     await import('../../web/selkies-web-core/lib/page-url.ts');
+
+for (const number of [2, 9, 10, 19, 20]) {
+    for (const value of [String(number), `display${number}`]) {
+        at(`http://host.test/app/?display=${value}`);
+        check(`query display ${value} names its monitor`, queryDisplayId() === `display${number}`, queryDisplayId());
+    }
+}
+for (const value of ['0', '01', 'display1', 'display01', 'display10x']) {
+    at(`http://host.test/app/?display=${value}`);
+    check(`query display ${value} is rejected`, queryDisplayId() === null, queryDisplayId());
+}
 
 at('http://host.test/app/#token=f1');
 check('a fragment token is read', getSessionToken() === 'f1' && sessionTokenInFragment(), getSessionToken());

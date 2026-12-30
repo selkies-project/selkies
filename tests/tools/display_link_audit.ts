@@ -17,9 +17,10 @@
  * @module
  */
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-import { freeDisplayId } from '../../web/selkies-web-core/lib/util.ts';
+import { displayNumber, freeDisplayId, isDisplayId } from '../../web/selkies-web-core/lib/util.ts';
 import * as held from '../../web/selkies-web-core/lib/held-settings.ts';
 import { CORE, WEB, declaration, literal, readSource } from './core_source.ts';
 
@@ -33,11 +34,41 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 
 const source = readSource(CORE);
 
+for (const number of [2, 9, 10, 19, 20]) {
+    const id = `display${number}`;
+    check(`${id} is recognized and its number read`, isDisplayId(id) && displayNumber(id) === number);
+}
+for (const id of ['display0', 'display1', 'display01', 'display10x']) {
+    check(`${id} is not a display`, !isDisplayId(id) && displayNumber(id) === null);
+}
+check('the tenth monitor is the next free display',
+    freeDisplayId(['primary', ...Array.from({ length: 8 }, (_, i) => `display${i + 2}`)], 10) === 'display10');
+
 /** What the function the core declares as `code` returns, over `scope` in place of the module's own variables. */
 function run(code: string, scope: Record<string, unknown>): unknown {
     const build: unknown = vm.runInThisContext(`(function (${Object.keys(scope).join(', ')}) { ${code} })`, { filename: CORE });
     if (typeof build !== 'function') throw new Error(`${code} does not build`);
     return Reflect.apply(build, undefined, Object.values(scope));
+}
+
+for (const [name, text, variable] of [
+    ['WebSockets', source, 'hash'],
+    ['WebRTC', readSource(join(WEB, 'selkies-wr-core.ts')), 'hash'],
+    ['dashboard', readFileSync(join(WEB, '..', 'selkies-dashboard', 'src', 'utils.ts'), 'utf8'), 'urlHash'],
+] as const) {
+    for (const number of [2, 9, 10, 19, 20]) {
+        const match: unknown = run(`return ${literal(text, 'hashDisplay')};`, { [variable]: `#display${number}-shared` });
+        check(`${name} reads display${number} from a shared link`, Array.isArray(match) && match[1] === String(number));
+    }
+}
+const rtc = readSource(join(WEB, 'selkies-wr-core.ts'));
+const dashboard = readFileSync(join(WEB, '..', 'selkies-dashboard', 'src', 'main.tsx'), 'utf8');
+for (const number of [2, 10, 19, 20]) {
+    const hash = `#display${number}-shared`;
+    check(`WebRTC recognizes ${hash} as shared`, run(`return ${literal(rtc, 'hashSharedDisplay')};`, { hash }) === true);
+    check(`dashboard recognizes ${hash} as shared`, run(`return ${literal(dashboard, 'sharedDisplayHash')};`, { currentHash: hash }) === true);
+    const suffix: unknown = run(`return ${literal(rtc, 'displaySuffix')};`, { unprefixedKey: `encoder_display${number}` });
+    check(`WebRTC scopes settings to display${number}`, Array.isArray(suffix) && suffix[2] === `display${number}`);
 }
 
 /** What a shared page of `displayId` sends as its socket opens. */

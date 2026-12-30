@@ -51,7 +51,7 @@ const PER_DISPLAY_SETTINGS = [
 ];
 
 const urlHash = typeof window !== 'undefined' ? urlFragmentKeyword() : '';
-const hashDisplay = /^#display([2-9]\d*)/.exec(urlHash);
+const hashDisplay = /^#display((?:[1-9]\d+|[2-9]))/.exec(urlHash);
 const queryDisplay = typeof window !== 'undefined' ? queryDisplayId() : null;
 const storedDisplay = urlHash === '' ? selectedDisplayId() : null;
 /** Which display this page streams; the core's `displayChanged` message updates it in place. */
