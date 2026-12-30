@@ -27,11 +27,6 @@ const MAX_PNG_DECODE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Side of the blocks PixelFlux counts damage and still tiles in, in pixels.
 const BLOCK: usize = 16;
 
-/// Frame stamps count up and wrap.
-fn later(stamp: u32, other: u32) -> bool {
-    stamp.wrapping_sub(other).cast_signed() > 0
-}
-
 /// A tile's pixels, and where in the frame they go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawnTile {
@@ -127,9 +122,11 @@ pub struct StillOverlayCompositor {
     last_stamp: u32,
     serial: u64,
     /// A reset starts a new sequence even at the same or a lower stamp after a server restart.
-    reset_at: Option<u32>,
+    reset_at: Option<i64>,
+    /// Latest observed frame, which can be ahead of the last tile drawn.
+    newest: Option<i64>,
     /// Last change to each block, including clears that arrived before its first tile.
-    updated_at: Vec<Option<u32>>,
+    updated_at: Vec<i64>,
 }
 
 impl StillOverlayCompositor {
@@ -204,9 +201,21 @@ impl StillOverlayCompositor {
         self.mask.resize(pixel_count, 0);
         let blocks = (width as usize).div_ceil(BLOCK) * (height as usize).div_ceil(BLOCK);
         self.updated_at.clear();
-        self.updated_at.resize(blocks, None);
+        self.updated_at.resize(blocks, i64::MIN);
         self.active_pixels = 0;
         Ok(())
+    }
+
+    /// Extend a wire stamp around the newest observation. An update in flight must be
+    /// less than half a turn old, but the last change of a block can be much older.
+    fn extend(&mut self, stamp: u32) -> Option<i64> {
+        let base = self.newest.unwrap_or(i64::from(stamp));
+        let frame = base + i64::from(stamp.wrapping_sub(base as u32).cast_signed());
+        if self.reset_at.is_some_and(|at| frame < at) {
+            return None;
+        }
+        self.newest = Some(base.max(frame));
+        Some(frame)
     }
 
     /// Applies one Selkies `0x08` [`StillTileUpdate`] (`Tile`, `Clear`, or `Reset`).
@@ -226,7 +235,8 @@ impl StillOverlayCompositor {
                 let width = u32::from(*frame_width);
                 let height = u32::from(*frame_height);
                 self.reset_canvas(width, height)?;
-                self.reset_at = Some(*stamp);
+                self.reset_at = Some(i64::from(*stamp));
+                self.newest = self.reset_at;
                 self.last_stamp = *stamp;
                 Ok(())
             }
@@ -238,9 +248,9 @@ impl StillOverlayCompositor {
             } => {
                 let width = u32::from(*frame_width);
                 let height = u32::from(*frame_height);
-                if self.reset_at.is_some_and(|at| later(at, *stamp)) {
+                let Some(frame) = self.extend(*stamp) else {
                     return Ok(());
-                }
+                };
                 if width > 0 && height > 0 {
                     validate_dimensions(width, height)?;
                     if self.width != width || self.height != height {
@@ -248,7 +258,7 @@ impl StillOverlayCompositor {
                     }
                 }
                 for rect in rects {
-                    self.update_rect(*stamp, rect.map(u32::from), None);
+                    self.update_rect(frame, rect.map(u32::from), None);
                 }
                 self.last_stamp = *stamp;
                 Ok(())
@@ -272,14 +282,14 @@ impl StillOverlayCompositor {
 
     /// Lays a tile over the picture.
     fn draw(&mut self, tile: &DrawnTile) -> Result<()> {
-        if self.reset_at.is_some_and(|at| later(at, tile.stamp)) {
+        let Some(frame) = self.extend(tile.stamp) else {
             return Ok(());
-        }
+        };
         if (self.width, self.height) != tile.frame {
             self.reset_canvas(tile.frame.0, tile.frame.1)?;
         }
         let ((x, y), (width, height)) = (tile.at, tile.size);
-        self.update_rect(tile.stamp, [x, y, width, height], Some(&tile.pixels));
+        self.update_rect(frame, [x, y, width, height], Some(&tile.pixels));
         self.last_stamp = tile.stamp;
         Ok(())
     }
@@ -289,7 +299,7 @@ impl StillOverlayCompositor {
     /// PixelFlux sends damage in whole blocks clipped at the frame edges. A clear can
     /// arrive between parts of a tile, before any pixels are active. Remember it even
     /// then so the rest of the tile can still be shown over the video.
-    fn update_rect(&mut self, stamp: u32, rect: [u32; 4], pixels: Option<&[u8]>) {
+    fn update_rect(&mut self, stamp: i64, rect: [u32; 4], pixels: Option<&[u8]>) {
         let [x, y, w, h] = rect.map(|v| v as usize);
         let stride = self.width as usize;
         let x_end = (x + w).min(stride);
@@ -304,10 +314,10 @@ impl StillOverlayCompositor {
         for by in y / BLOCK..y_end.div_ceil(BLOCK) {
             for bx in x / BLOCK..x_end.div_ceil(BLOCK) {
                 let at = &mut self.updated_at[by * cols + bx];
-                if at.is_some_and(|prev| later(prev, stamp)) {
+                if *at > stamp {
                     continue;
                 }
-                *at = Some(stamp);
+                *at = stamp;
                 if pixels.is_none() && self.active_pixels == 0 {
                     continue;
                 }
@@ -661,6 +671,47 @@ mod tests {
         assert_ne!(comp.serial(), Some(cleared));
         comp.clear();
         assert_eq!(comp.serial(), None);
+    }
+
+    #[test]
+    fn empty_clears_age_the_clock_without_touching_the_picture() {
+        let mut comp = StillOverlayCompositor::new();
+        let tile = |stamp| StillTileUpdate::Tile {
+            stamp,
+            frame_width: 32,
+            frame_height: 16,
+            rect: [0, 0, 32, 16],
+            more: false,
+            png: encode_test_png_rgba(32, 16, &[255; 32 * 16 * 4]),
+        };
+        let clear = |stamp, rects| StillTileUpdate::Clear {
+            stamp,
+            frame_width: 32,
+            frame_height: 16,
+            rects,
+        };
+        comp.apply(&StillTileUpdate::Reset {
+            stamp: 1,
+            frame_width: 32,
+            frame_height: 16,
+        })
+        .unwrap();
+        comp.apply(&tile(2)).unwrap();
+        let serial = comp.serial();
+        for stamp in [0x4000_0001, 0x8000_0001] {
+            comp.apply(&clear(stamp, Vec::new())).unwrap();
+            assert_eq!(comp.serial(), serial);
+            assert_eq!(comp.active_pixel_count(), 512);
+        }
+        comp.apply(&clear(0x8000_0004, vec![[0, 0, 16, 16]]))
+            .unwrap();
+        assert_eq!(comp.active_pixel_count(), 256);
+        comp.apply(&tile(0x8000_0003)).unwrap();
+        assert_eq!(comp.active_pixel_count(), 256);
+        comp.apply(&clear(0xc000_0001, Vec::new())).unwrap();
+        comp.apply(&clear(1, Vec::new())).unwrap();
+        comp.apply(&tile(2)).unwrap();
+        assert_eq!(comp.active_pixel_count(), 512);
     }
 
     #[test]

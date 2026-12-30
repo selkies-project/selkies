@@ -456,6 +456,23 @@ overlay.receive(tile(0x80000002, 0, 0, 32, 16, 'later'));
 await land();
 check('the reset and an untouched block can both be over half a turn old',
     at(0, 0) === 'later' && at(16, 0) === 'later');
+overlay.receive(message(2, 1, FRAME, []));
+overlay.receive(tile(2, 0, 0, 32, 16, 'held'));
+await land();
+const beforeTicks = decoded;
+for (const stamp of [0x40000001, 0x80000001, 0xc0000001, 1]) overlay.receive(clear(stamp));
+check('empty clears preserve the picture across a full turn without decoding',
+    decoded === beforeTicks && at(0, 0) === 'held' && at(16, 0) === 'held');
+overlay.receive(clear(3, [0, 0, 16, 16]));
+overlay.receive(tile(2, 0, 0, 16, 16, 'stale'));
+await land();
+check('a late tile cannot cover the real clear following the empty ones',
+    decoded === beforeTicks && at(0, 0) === null && at(16, 0) === 'held');
+overlay.receive(tile(4, 0, 0, 16, 16, 'fresh'));
+await land();
+check('the new tile replaces only the changed block after a full turn',
+    at(0, 0) === 'fresh' && at(16, 0) === 'held');
+
 overlay.reset();
 overlay.receive(tile(max, 0, 0, 16, 16, 'first'));
 await land();

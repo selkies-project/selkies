@@ -32,10 +32,11 @@
 //!
 //! Every update carries the frame it describes (`stamp`, counted across every capture of the
 //! process, wrapping at 32 bits). Consumers order nearby stamps by their signed difference.
-//! A reset starts a new sequence when the previous reset is half a turn old, or the capture
-//! itself paused for that long while others ran. A tile is dropped here where damage reached
-//! one of its blocks after the frame it was read from, and the consumer drops one that a
-//! clear stamped later than it reaches. A resize starts over with [`StillUpdate::Reset`], as a capture's first frame
+//! Even on a quiet screen a clear with no rectangles counts off each quarter turn for them.
+//! Unlike a reset it leaves the exact pixels in place, even where another refresh would be
+//! over budget. A tile is dropped here where damage reached one of its blocks after the frame
+//! it was read from, and the consumer drops one that a later clear reaches.
+//! A resize starts over with [`StillUpdate::Reset`], as a capture's first frame
 //! does. A requested key frame, or a request for the tiles alone, comes of a page joining or
 //! resynchronizing: every tile is sent again after a [`StillUpdate::Restart`], which leaves those
 //! on the pages that follow the screen standing. Every capture hands its
@@ -94,6 +95,7 @@ pub enum StillUpdate {
         more: bool,
     },
     /// Rectangles (`x, y, width, height`) frame `stamp` changed: what lies there is stale.
+    /// An empty list advances the frame count without clearing a pixel.
     Clear {
         stamp: u32,
         width: u16,
@@ -234,8 +236,8 @@ pub struct StillRefresh {
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
     stamp: u32,
-    /// The last reset every page saw. A restart can leave older blocks on screen.
-    reset_at: u32,
+    /// Last reset or quarter turn reported to every page, even one that skips restarts.
+    anchor: u32,
     last_change: Instant,
     last_refresh: Option<Instant>,
     /// The frame of the first canceled refresh whose tiles we are trying again.
@@ -264,7 +266,7 @@ impl StillRefresh {
             covered: Vec::new(),
             changed_at: Vec::new(),
             stamp: 0,
-            reset_at: 0,
+            anchor: 0,
             last_change: Instant::now(),
             last_refresh: None,
             retry_since: None,
@@ -290,26 +292,25 @@ impl StillRefresh {
         self.stamp = next_stamp();
         let mut out = Vec::new();
         let (w, h) = (wire(width), wire(height));
-        if width != self.width
-            || height != self.height
-            || self.stamp.wrapping_sub(self.reset_at).cast_signed() < 0
-            || self.stamp.wrapping_sub(previous).cast_signed() < 0
-        {
+        if width != self.width || height != self.height {
             self.restart(width, height);
             out.push(StillUpdate::Reset {
                 stamp: self.stamp,
                 width: w,
                 height: h,
             });
-        } else if restart {
-            // What is covered stays so, for the clear a change owes the consumers holding it.
-            self.dirty.fill(true);
-            self.abandon();
-            out.push(StillUpdate::Restart {
-                stamp: self.stamp,
-                width: w,
-                height: h,
-            });
+        } else {
+            self.advance(previous, w, h, &mut out);
+            if restart {
+                // A page that follows the screen still needs a clear where it changes.
+                self.dirty.fill(true);
+                self.abandon();
+                out.push(StillUpdate::Restart {
+                    stamp: self.stamp,
+                    width: w,
+                    height: h,
+                });
+            }
         }
         let whole = [Rectangle::new((0, 0).into(), (width, height).into())];
         let changed = changed.unwrap_or(&whole);
@@ -352,6 +353,35 @@ impl StillRefresh {
         out
     }
 
+    /// Keep consecutive observations less than half a turn apart. A paused capture can
+    /// miss several quarter turns while others run. Add its gap to the distance already
+    /// travelled in a wider type so their sum can cross zero without losing a turn.
+    fn advance(&mut self, previous: u32, width: u16, height: u16, out: &mut Vec<StillUpdate>) {
+        const STEP: u32 = 1 << 30;
+        let gap = u64::from(self.stamp.wrapping_sub(previous));
+        // A read left pending across a long pause would itself be ambiguous to the
+        // receiver. Read those tiles again, keeping what the page already shows.
+        if let Some(job) = self
+            .in_flight
+            .take_if(|job| u64::from(previous.wrapping_sub(job.stamp)) + gap >= 1 << 31)
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+            for tile in job.tiles {
+                self.blocks(tile).for_each(|i| self.dirty[i] = true);
+            }
+        }
+        let elapsed = u64::from(previous.wrapping_sub(self.anchor)) + gap;
+        for _ in 0..elapsed / u64::from(STEP) {
+            self.anchor = self.anchor.wrapping_add(STEP);
+            out.push(StillUpdate::Clear {
+                stamp: self.anchor,
+                width,
+                height,
+                rects: Vec::new(),
+            });
+        }
+    }
+
     /// Whether a refresh is due at `now` and waits for a frame's pixels.
     pub fn wants_pixels(&self, now: Instant) -> bool {
         self.in_flight.is_none()
@@ -365,7 +395,7 @@ impl StillRefresh {
     /// Start over at `width` x `height`: every block dirty, none covered, the refresh in flight
     /// abandoned.
     fn restart(&mut self, width: i32, height: i32) {
-        self.reset_at = self.stamp;
+        self.anchor = self.stamp;
         self.width = width.max(0);
         self.height = height.max(0);
         self.cols = in_blocks(self.width) as usize;
@@ -1155,36 +1185,42 @@ mod tests {
     }
 
     #[test]
-    fn an_old_reset_is_renewed_even_when_a_key_frame_was_requested() {
-        let t = Instant::now();
-        let mut still = StillRefresh::default();
-        still.frame(W, H, None, None, false, t);
-        let a = picture(1);
-        let t = t + STILL_AFTER;
-        still.frame(W, H, Some(&[]), pixels(&a), false, t);
-        still.settle();
-        still.reset_at = still.stamp.wrapping_sub(1 << 31);
-        let updates = still.frame(W, H, Some(&[]), None, true, t);
-        assert!(matches!(updates[..], [StillUpdate::Reset { .. }]));
-        let t = t + REFRESH_EVERY;
-        assert!(
-            still
-                .frame(W, H, Some(&[]), pixels(&a), false, t)
-                .is_empty()
-        );
-        still.settle();
-        let updates = still.frame(W, H, Some(&[]), None, false, t);
-        assert_eq!(area(&tiles(&updates, &a)), (W * H) as u32);
+    fn a_pause_can_cross_zero_and_several_quarter_turns() {
+        let mut still = StillRefresh {
+            anchor: u32::MAX,
+            stamp: 8,
+            ..StillRefresh::default()
+        };
+        let mut out = Vec::new();
+        let step = 1 << 30;
+        still.advance(9, 64, 16, &mut out);
+        assert_eq!(out.len(), 4);
+        for (i, update) in out.iter().enumerate() {
+            let at = u32::MAX.wrapping_add((i as u32 + 1).wrapping_mul(step));
+            assert!(matches!(update, StillUpdate::Clear { stamp, rects, .. }
+                if *stamp == at && rects.is_empty()));
+        }
+        assert_eq!(still.stamp.wrapping_sub(still.anchor), 9);
     }
 
     #[test]
-    fn a_capture_that_missed_half_a_turn_starts_over() {
+    fn a_read_left_pending_for_half_a_turn_is_retried() {
         let t = Instant::now();
         let mut still = StillRefresh::default();
+        let a = picture(1);
         still.frame(W, H, None, None, false, t);
-        still.stamp = still.reset_at.wrapping_add(i32::MAX.cast_unsigned());
-        let updates = still.frame(W, H, Some(&[]), None, false, t);
-        assert!(matches!(updates[..], [StillUpdate::Reset { .. }]));
+        still.frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER);
+        still.settle();
+        let previous = still.stamp;
+        still.stamp = previous.wrapping_add(1 << 31);
+        let mut updates = Vec::new();
+        still.advance(previous, W as u16, H as u16, &mut updates);
+        still.collect(W as u16, H as u16, &mut updates);
+        assert!(matches!(
+            &updates[..],
+            [StillUpdate::Clear { .. }, StillUpdate::Clear { .. }]
+        ));
+        assert!(still.wants_pixels(t + STILL_AFTER + REFRESH_EVERY));
     }
 
     #[test]
@@ -1252,7 +1288,7 @@ mod tests {
     }
 
     /// Each change lands after the worker finishes but before its result is collected.
-    fn retry_after_damage(changes: &[Rectangle<i32, Physical>]) -> Vec<[u16; 4]> {
+    fn retry_after_damage(changes: &[Rectangle<i32, Physical>]) -> (StillRefresh, Vec<[u16; 4]>) {
         let (w, h) = (768, 512);
         let mut frame = noise(w, h);
         let mut still = StillRefresh::with_max_mib(1);
@@ -1282,26 +1318,37 @@ mod tests {
                 matches!(update, StillUpdate::Tile { more, .. } if *more == (i + 1 < updates.len()))
             );
         }
-        tiles_of(&updates, &frame, w)
+        (still, tiles_of(&updates, &frame, w))
     }
 
     #[test]
     fn a_small_change_survives_a_retry_that_is_still_too_large() {
-        assert_eq!(
-            retry_after_damage(&[rect(51, 70, 1, 1)]),
-            [[48, 64, 16, 16]]
-        );
+        let change = rect(51, 70, 1, 1);
+        let (mut still, sent) = retry_after_damage(&[change]);
+        assert_eq!(sent, [[48, 64, 16, 16]]);
+
+        // A whole new refresh would exceed the budget and lose the only covered block.
+        let t = Instant::now() + Duration::from_secs(5);
+        still.anchor = still.stamp.wrapping_sub((1 << 30) - 1);
+        let updates = still.frame(768, 512, Some(&[]), None, false, t);
+        assert!(matches!(&updates[..], [StillUpdate::Clear { rects, .. }] if rects.is_empty()));
+        assert!(!still.wants_pixels(t));
+        let updates = still.frame(768, 512, Some(&[change]), None, false, t);
+        assert!(matches!(&updates[..], [StillUpdate::Clear { rects, .. }] if *rects == sent));
     }
 
     #[test]
     fn a_retry_that_now_fits_covers_the_whole_picture() {
-        assert_eq!(area(&retry_after_damage(&[rect(0, 0, 768, 80)])), 768 * 512);
+        assert_eq!(
+            area(&retry_after_damage(&[rect(0, 0, 768, 80)]).1),
+            768 * 512
+        );
     }
 
     #[test]
     fn damage_before_the_small_tile_is_collected_retries_the_whole_picture() {
         let changes = [rect(51, 70, 1, 1), rect(0, 96, 768, 80)];
-        assert_eq!(area(&retry_after_damage(&changes)), 768 * 512);
+        assert_eq!(area(&retry_after_damage(&changes).1), 768 * 512);
     }
 
     #[test]
