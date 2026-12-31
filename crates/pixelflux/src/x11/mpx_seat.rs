@@ -436,7 +436,10 @@ pub(crate) fn read_agent_screen_rect(
     validate_agent_screen_rect(raw, root_w, root_h)
 }
 
-fn read_raw_agent_seat_state(conn: &RustConnection, root: u32) -> Option<(u32, i32, i32)> {
+pub(crate) fn read_raw_agent_seat_state(
+    conn: &RustConnection,
+    root: u32,
+) -> Option<(u32, i32, i32)> {
     let atom = conn
         .intern_atom(true, AGENT_SEAT_STATE_ATOM)
         .ok()?
