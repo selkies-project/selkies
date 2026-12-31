@@ -542,6 +542,8 @@ pub enum UiCommand {
         /// The name to save under, where a file is saved.
         name: Option<String>,
     },
+    /// Asks the server for a key frame, which clears what a decoder got wrong.
+    RefreshVideo,
     /// Copies (`copy`) or saves (`download`) the stream's figures and settings as JSON. A page is told
     /// to `collect` them first, with what its server and its browser say, and copies the stream's
     /// `report` for a chat.

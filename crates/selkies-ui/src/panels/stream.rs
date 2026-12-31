@@ -50,6 +50,7 @@ pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
         ),
         make.switch("video_fullcolor", "sections.video.fullColorLabel", ""),
         make.switch("video_10bit", "sections.video.tenBitLabel", ""),
+        Some(refresh(make)),
     ];
     let performance = [
         make.slider("framerate", "sections.video.framerateLabel"),
@@ -111,6 +112,17 @@ pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
         still.into_iter().flatten().collect(),
     ));
     out
+}
+
+/// The button that brings a whole new picture, while there is one.
+pub(super) fn refresh(make: &Make<'_>) -> Node {
+    Node::button(
+        "video:refresh",
+        make.words("sections.video.refreshVideoButton"),
+        Act::Run(UiCommand::RefreshVideo),
+    )
+    .with_hint(make.t.t("sections.video.refreshVideoTitle"))
+    .disabled_if(!make.s.on("video_enabled"))
 }
 
 /// The transports the server offers, where there is a choice.

@@ -177,6 +177,9 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         const rate = Number(await stored(page, 'video_bitrate'));
         res.check('a slider\'s pick is stored', rate > 100, rate);
         res.check('and sent', await sent(page, 'SETTINGS', `"video_bitrate":${rate}`), rate);
+        await ev(page, 'window.__wireSent.length = 0');
+        await press(page, 'video:refresh');
+        res.check('a new picture can be asked for', await sent(page, 'REQUEST_KEYFRAME'));
         await press(page, 'tab:2');
         if (mode === 'websockets') {
             await press(page, 'set:audio_codec:pcm');

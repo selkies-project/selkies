@@ -1575,6 +1575,22 @@ fn a_text_written_in_the_clipboards_box_is_sent_whole() {
 }
 
 #[test]
+fn a_new_picture_can_be_asked_for_while_there_is_one() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), 0);
+        let refresh = UiInput::Use {
+            id: "video:refresh".to_owned(),
+        };
+        for (runs, wanted) in [(true, vec![UiCommand::RefreshVideo]), (false, Vec::new())] {
+            let kept = &mut ui.state.settings;
+            kept.set_client_override("video_enabled", json!(runs), true);
+            ui.rebuild();
+            assert_eq!(ui.handle_input(&refresh), wanted, "{look}: {runs}");
+        }
+    }
+}
+
+#[test]
 fn a_size_typed_by_hand_is_set_and_one_no_desktop_has_is_not() {
     let mut ui = open_at(
         UiShellId::Tactile,

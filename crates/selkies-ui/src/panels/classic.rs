@@ -431,6 +431,7 @@ fn video_rows(make: &Make<'_>) -> Vec<Node> {
         .map(|n| n.wide(Width::Full)),
         make.switch("video_fullcolor", "sections.video.fullColorLabel", ""),
         make.switch("video_10bit", "sections.video.tenBitLabel", ""),
+        Some(stream::refresh(make).wide(Width::Full)),
         make.slider("framerate", "sections.video.framerateLabel"),
         make.select(
             "rate_control_mode",

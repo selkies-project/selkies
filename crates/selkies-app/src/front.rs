@@ -2440,6 +2440,7 @@ impl FrontController {
             UiCommand::AlwaysUsePageNotice(id) => self.answer_print_notice(&id, "always"),
             UiCommand::ClosePageNotice(id) => self.answer_print_notice(&id, "later"),
             UiCommand::Machine(what) => self.send_control(format!("vm,{what}")),
+            UiCommand::RefreshVideo => self.send_control("REQUEST_KEYFRAME".to_owned()),
             UiCommand::CopyText(text) => self.pending_actions.push(WindowAction::CopyText(text)),
             UiCommand::Diagnostics(what) => self.hand_diagnostics(&what),
             UiCommand::AnswerFilePrompt { id, answer } => {

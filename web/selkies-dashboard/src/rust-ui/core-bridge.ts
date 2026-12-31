@@ -725,6 +725,7 @@ export class CoreBridge {
       case 'select_audio_device':
         session?.settings.selectAudioDevice(given.kind === 'input' ? 'input' : 'output', word('device_id'));
         break;
+      case 'refresh_video': postToCore({ type: 'requestKeyframe' }); break;
       case 'machine': postToCore({ type: 'machineButton', value: data }); break;
       case 'copy_clipboard_secret': postToCore({ type: 'clipboardCopySecret' }); break;
       case 'set_clipboard_text': postToCore({ type: 'clipboardUpdateFromUI', text: data }); break;

@@ -79,6 +79,7 @@ const NAMES: Readonly<Record<string, string>> = {
     '#videoPaintoverBurstSlider': 'set:video_paintover_burst_frames',
     '#videoFullColorToggle': 'set:video_fullcolor',
     '#video10BitToggle': 'set:video_10bit',
+    '#refreshVideoButton': 'video:refresh',
     '#paintOverJpegQualitySlider': 'set:paint_over_jpeg_quality',
     '#preeditOnPageToggle': 'set:ime_preedit',
     '#manualWidthInput': 'size:width',
