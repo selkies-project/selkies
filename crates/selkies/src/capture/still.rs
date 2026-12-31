@@ -67,6 +67,15 @@ const STANDING_S: f64 = 0.15;
 /// longer reads as a queue until then.
 const FLOOR_S: f64 = 10.0;
 
+/// What a queued tile supplies for one block. A margin inherited from a waiting
+/// saved tile can keep the PNG useful, but must give way to a new edit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Supply {
+    None,
+    New,
+    Margin,
+}
+
 /// A tile, or the end of a refresh, waiting for its page's path.
 struct Queued {
     message: Bytes,
@@ -75,13 +84,22 @@ struct Queued {
     ends: bool,
     /// The tile's place in blocks.
     at: [usize; 4],
-    /// Blocks first supplied by this tile and still current. Only an end marker has no mask.
-    fresh: Vec<bool>,
+    /// Blocks this tile still supplies. Only an end marker has no mask.
+    fresh: Vec<Supply>,
     /// The bytes of it that went.
     sent: usize,
 }
 
 impl Queued {
+    /// Release only the blocks that still depend on this tile.
+    fn release(&self, held: &mut HashSet<[usize; 2]>) {
+        let [x0, y0, x1, y1] = self.at;
+        let at = (y0..y1).flat_map(|y| (x0..x1).map(move |x| [x, y]));
+        for (block, _) in at.zip(&self.fresh).filter(|(_, b)| **b != Supply::None) {
+            held.remove(&block);
+        }
+    }
+
     /// Give an admitted change the blocks it can supply in this saved tile.
     ///
     /// A later clear can drop the whole saved tile. Its unchanged overlap
@@ -95,12 +113,14 @@ impl Queued {
         }
         for by in t.max(y)..b.min(bottom) {
             for bx in l.max(x)..r.min(right) {
-                if std::mem::take(&mut self.fresh[(by - t) * (r - l) + bx - l]) {
-                    change.fresh[(by - y) * (right - x) + bx - x] = true;
+                let block = &mut self.fresh[(by - t) * (r - l) + bx - l];
+                if *block == Supply::New {
+                    *block = Supply::None;
+                    change.fresh[(by - y) * (right - x) + bx - x] = Supply::Margin;
                 }
             }
         }
-        self.fresh.contains(&true)
+        self.fresh.contains(&Supply::New)
     }
 }
 
@@ -206,9 +226,43 @@ impl Queue {
                 (x + w).div_ceil(BLOCK),
                 (y + h).div_ceil(BLOCK),
             ],
-            fresh: blocks(rect).map(|b| self.held.insert(b)).collect(),
+            fresh: blocks(rect)
+                .map(|b| {
+                    if self.held.insert(b) {
+                        Supply::New
+                    } else {
+                        Supply::None
+                    }
+                })
+                .collect(),
             sent: 0,
         }
+    }
+
+    /// A refresh is contiguous. Keep its end only if a complete tile has
+    /// already gone or one before it survives. Release any discarded margin.
+    fn retain_tiles(&mut self, mut keep: impl FnMut(&mut Queued) -> bool) {
+        let mut open = self.open;
+        self.tiles.retain_mut(|tile| {
+            if tile.fresh.is_empty() {
+                let needed = open == Some(tile.stamp);
+                open = None;
+                return needed;
+            }
+            if keep(tile) {
+                open = (!tile.ends).then_some(tile.stamp);
+                return true;
+            }
+            tile.release(&mut self.held);
+            if !tile.ends || open != Some(tile.stamp) {
+                return false;
+            }
+            tile.message = end_message(tile.stamp);
+            tile.fresh = Vec::new();
+            tile.sent = 0;
+            open = None;
+            true
+        });
     }
 
     /// Nothing but saved tiles waits, nor is the rest of a change to come.
@@ -295,12 +349,29 @@ impl StillTiles {
                 .changed
                 .take_if(|at| stamp.wrapping_sub(*at) as i32 >= 0);
         }
-        if !ends && !tile.fresh.contains(&true) {
+        if !ends && !tile.fresh.contains(&Supply::New) {
             self.wake.notify_one();
             return;
         }
-        let queued: usize = queue.tiles.iter().map(|t| t.message.len()).sum();
-        if queued + tile.message.len() > QUEUED_MAX {
+        let message_len = tile.message.len();
+        let fits = |q: &Queue| {
+            q.tiles.iter().map(|t| t.message.len()).sum::<usize>() + message_len <= QUEUED_MAX
+        };
+        let mut room = fits(&queue);
+        if !room && queue.follows && queue.parts {
+            // Evict PNGs kept only for saved pixels before they can displace an edit.
+            queue.retain_tiles(|t| {
+                t.fresh.contains(&Supply::New) || !t.fresh.contains(&Supply::Margin)
+            });
+            // The incoming tile can itself cover a released margin.
+            for (b, supply) in blocks(rect).zip(&mut tile.fresh) {
+                if queue.held.insert(b) {
+                    *supply = Supply::New;
+                }
+            }
+            room = fits(&queue);
+        }
+        if !room {
             queue.saved.clear();
             queue.tiles.clear();
             queue.open = None;
@@ -327,7 +398,7 @@ impl StillTiles {
         let mut queue = self.queue.lock();
         if queue.follows {
             let tile = queue.tile(message, stamp, rect, more);
-            if !tile.fresh.contains(&true) {
+            if !tile.fresh.contains(&Supply::New) {
                 return;
             }
             queue.saved.push_back(tile);
@@ -362,10 +433,7 @@ impl StillTiles {
             let mut changed = rects.iter().copied().flat_map(blocks);
             let hit = changed.any(|[x, y]| (x0..x1).contains(&x) && (y0..y1).contains(&y));
             if hit {
-                let at = (y0..y1).flat_map(|y| (x0..x1).map(move |x| [x, y]));
-                for (block, _) in at.zip(&tile.fresh).filter(|(_, fresh)| **fresh) {
-                    held.remove(&block);
-                }
+                tile.release(held);
             }
             !hit
         });
@@ -375,40 +443,20 @@ impl StillTiles {
         if !queue.parts {
             return;
         }
-        // A refresh is contiguous in the FIFO. Keep its end only while a complete tile
-        // has already gone or one before it survives this clear.
-        let mut open = queue.open;
-        queue.tiles.retain_mut(|tile| {
-            if tile.fresh.is_empty() {
-                let needed = open == Some(tile.stamp);
-                open = None;
-                return needed;
-            }
+        queue.retain_tiles(|tile| {
             // Stamps count up and wrap.
             if (stamp.wrapping_sub(tile.stamp) as i32) <= 0 {
-                open = (!tile.ends).then_some(tile.stamp);
                 return true;
             }
             let [x0, y0, x1, y1] = tile.at;
             for [x, y, w, h] in rects.iter().map(|r| r.map(usize::from)) {
                 for by in (y / BLOCK).max(y0)..(y + h).div_ceil(BLOCK).min(y1) {
                     for bx in (x / BLOCK).max(x0)..(x + w).div_ceil(BLOCK).min(x1) {
-                        tile.fresh[(by - y0) * (x1 - x0) + bx - x0] = false;
+                        tile.fresh[(by - y0) * (x1 - x0) + bx - x0] = Supply::None;
                     }
                 }
             }
-            if tile.fresh.contains(&true) {
-                open = (!tile.ends).then_some(tile.stamp);
-                return true;
-            }
-            if !tile.ends || open != Some(tile.stamp) {
-                return false;
-            }
-            tile.message = end_message(tile.stamp);
-            tile.fresh = Vec::new();
-            tile.sent = 0;
-            open = None;
-            true
+            tile.fresh.iter().any(|b| *b != Supply::None)
         });
     }
 
@@ -804,12 +852,12 @@ mod tests {
         assert_eq!(joined(&rest(&page, 200)), (sent.to_vec(), vec![]));
     }
 
-    #[test]
-    fn dropping_a_saved_tile_keeps_the_unchanged_margin_of_a_change() {
-        let page = capable();
-        offer(&page, &[tile(1, 0, false), tile(2, 16, false)]);
+    /// Queue a change over a saved tile, then change the edited block again
+    /// and touch the saved tile. Only the overlap can still use the change.
+    fn queued_margin(page: &StillTiles) -> Bytes {
+        offer(page, &[tile(1, 0, false), tile(2, 16, false)]);
         assert_eq!(&page.part(200).unwrap()[3..], wire(1, 0, false));
-        taken(&page, &[damage(3, [0, 0, 16, 16])]);
+        taken(page, &[damage(3, [0, 0, 16, 16])]);
         let change = StillUpdate::Tile {
             stamp: 4,
             width: 64,
@@ -818,11 +866,35 @@ mod tests {
             more: false,
             png: vec![4; 100],
         };
-        taken(&page, std::slice::from_ref(&change));
-        // The changed block changes again. Only the margin over the saved tile survives.
-        taken(&page, &[damage(5, [0, 0, 16, 32])]);
         let expected = crate::ws::protocol::still_message(&change);
+        taken(page, &[change, damage(5, [0, 0, 16, 32])]);
+        expected
+    }
+
+    #[test]
+    fn dropping_a_saved_tile_keeps_the_unchanged_margin_of_a_change() {
+        let page = capable();
+        let expected = queued_margin(&page);
         assert_eq!(joined(&rest(&page, 50)), (vec![expected], vec![]));
+    }
+
+    #[test]
+    fn a_margin_gives_way_to_an_unrelated_change() {
+        let page = capable();
+        let _ = queued_margin(&page);
+        // Room for the margin or the incoming change, but not both.
+        page.push(
+            Bytes::from(vec![0; QUEUED_MAX - 200]),
+            6,
+            [0, 32, 64, 16],
+            false,
+        );
+        taken(&page, &[tile(7, 0, false)]);
+        let queue = page.queue.lock();
+        assert!(queue.follows);
+        assert_eq!(queue.tiles.len(), 2);
+        assert_eq!(queue.tiles.back().unwrap().stamp, 7);
+        assert!(!queue.held.contains(&[1, 1]));
     }
 
     #[test]
