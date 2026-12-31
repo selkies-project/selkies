@@ -2364,6 +2364,34 @@ async fn a_stream_box_whose_origin_is_no_number_is_ignored() {
     assert_eq!(kept(), Some((10.0, 20.0, 1.0, 1.0)));
 }
 
+/// A page beside the owner that pauses and resumes its video over and over has the display's
+/// encoder make no more key frames than its other requests would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_video_asks_for_key_frames_at_the_peers_rate() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("c", ClientType::Controller, "primary").await;
+    rig.peer("v", ClientType::Viewer, "primary").await;
+    {
+        let mut st = rig.service.st.lock();
+        st.peer_tabs.insert("c".into(), Some("tab".into()));
+        st.owner_tabs.insert("primary".into(), "tab".into());
+    }
+    for (peer, most) in [("v", 1), ("c", 3)] {
+        rig.log.lock().clear();
+        for _ in 0..3 {
+            rig.service.st.lock().last_idr.clear();
+            rig.service
+                .handle_video_consumer_active(peer, "primary", true)
+                .await;
+        }
+        let asked = rig.steps().iter().filter(|s| *s == "idr").count();
+        assert_eq!(asked, most, "{peer}");
+    }
+    rig.service.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_service_settles_captures_on_consumers() {
     let rig = Rig::new((1920, 1080), quick());

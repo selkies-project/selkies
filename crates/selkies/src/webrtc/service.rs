@@ -1606,8 +1606,10 @@ impl WebRtcService {
     // Consumers.
 
     /// One peer's tab pause: its sender gates its delivery, and the shared capture stops only once
-    /// every consumer of the display is paused. A resuming peer always gets a key frame: its decoder
-    /// needs a resync even when the capture kept running for others.
+    /// every consumer of the display is paused. A resuming peer gets a key frame, since its decoder
+    /// needs a resync even when the capture kept running for others, as often as it gets one for any
+    /// other request (`RtcEngine::peer_recovery_taken`): one resumed again within the second asks once
+    /// it finds it cannot decode.
     pub(crate) async fn handle_video_consumer_active(
         &self,
         peer: &str,
@@ -1629,7 +1631,8 @@ impl WebRtcService {
             return;
         };
         if active {
-            self.resume_display_capture(display, &pipeline, "consumer resume", true)
+            let resync = self.engine.peer_recovery_taken(peer, "keyframe");
+            self.resume_display_capture(display, &pipeline, "consumer resume", resync)
                 .await;
         } else if self.consumer_flags(display).iter().all(|(v, _)| *v)
             && pipeline.pause_screen().await
