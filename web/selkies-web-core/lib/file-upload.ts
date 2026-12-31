@@ -42,6 +42,7 @@
  * @module
  */
 import UploadWorker from '../upload-worker.ts?worker&inline';
+import { droppedFiles } from './dropped-files.ts';
 import { sessionAuthHeaders, withSessionToken } from './session-token.ts';
 import { seeThrough, type UploadAnswer } from './upload-answer.ts';
 import type { CreditReport, CreditUpload } from './upload-credit.ts';
@@ -428,25 +429,19 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             return;
         }
         try {
-            const entriesToProcess: FileSystemEntry[] = [];
-            const transfer = ev.dataTransfer!;
-            if (transfer.items) {
-                for (let i = 0; i < transfer.items.length; i++) {
-                    const item = transfer.items[i];
-                    if (item.kind !== 'file') continue;
-                    const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
-                    if (entry) entriesToProcess.push(entry);
-                }
-            } else if (transfer.files.length > 0) {
-                const names = distinctNames(Array.from(transfer.files, (file) => file.name));
-                for (let i = 0; i < transfer.files.length; i++) {
-                    await uploadFileObject(transfer.files[i], names[i]);
-                }
-                return;
-            }
+            const dropped = droppedFiles(ev.dataTransfer!);
             try {
-                const names = distinctNames(entriesToProcess.map((entry) => entry.name));
-                for (const [i, entry] of entriesToProcess.entries()) await handleDroppedEntry(entry, names[i]);
+                const names = distinctNames(dropped.map((item) => item.name));
+                for (const [i, item] of dropped.entries()) {
+                    if ('entry' in item) await handleDroppedEntry(item.entry, names[i]);
+                    else {
+                        try {
+                            await uploadFileObject(item.file, names[i]);
+                        } catch (error) {
+                            console.error(`Error uploading ${names[i]}: ${messageOf(error) || String(error)}`);
+                        }
+                    }
+                }
             } catch (error) {
                 const errorMsg = `Error during sequential upload: ${messageOf(error) || String(error)}`;
                 post({ status: 'error', fileName: 'N/A', message: errorMsg });
