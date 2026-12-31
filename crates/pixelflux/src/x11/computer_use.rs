@@ -1827,4 +1827,293 @@ mod tests {
         assert_eq!(reconciled_be.pinned_drag_seat(), None);
         drop(reconciled_be);
     }
+
+    #[test]
+    fn dual_screen_simultaneous_gtk3_menus_isolate_grabs_focus_and_input() {
+        let xvfb_bin = find_xvfb_binary()
+            .expect("Xvfb binary must be installed (set XVFB_BIN or install /usr/bin/Xvfb)");
+        let (_xvfb, test_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+        let (user_client, screen_num) = x11rb::connect(Some(&test_display)).unwrap();
+        let (agent_client, _) = x11rb::connect(Some(&test_display)).unwrap();
+        let root = user_client.setup().roots[screen_num].root;
+
+        user_client
+            .xinput_xi_query_version(2, 0)
+            .unwrap()
+            .reply()
+            .unwrap();
+        agent_client
+            .xinput_xi_query_version(2, 0)
+            .unwrap()
+            .reply()
+            .unwrap();
+
+        let agent_atom = user_client
+            .intern_atom(false, AGENT_SCREEN_ATOM)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        user_client
+            .change_property32(
+                PropMode::REPLACE,
+                root,
+                agent_atom,
+                AtomEnum::CARDINAL,
+                &[1928, 1088, 1920, 1080],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let ev_mask = EventMask::KEY_PRESS
+            | EventMask::KEY_RELEASE
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::FOCUS_CHANGE;
+        let create_mapped =
+            |c: &RustConnection, x: i16, y: i16, w: u16, h: u16, override_redirect: bool| -> u32 {
+                let wid = c.generate_id().unwrap();
+                c.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    wid,
+                    root,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new()
+                        .event_mask(ev_mask)
+                        .override_redirect(u32::from(override_redirect)),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+                c.map_window(wid).unwrap().check().unwrap();
+                wid
+            };
+
+        // Seat 0: `user_client` maps main window + GTK3-style `override_redirect` popup menu,
+        // sets core input focus on `user_menu`, and grabs Seat 0 (`Virtual core pointer` 2 and
+        // `Virtual core keyboard` 3, matching `gdk_seat_default_grab` in `gtk+-3.0` 3.24).
+        let _user_win = create_mapped(&user_client, 100, 100, 400, 300, false);
+        let user_menu = create_mapped(&user_client, 120, 140, 200, 160, true);
+        user_client
+            .set_input_focus(InputFocus::PARENT, user_menu, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let ptr_xi_mask = [u32::from(
+            xinput::XIEventMask::BUTTON_PRESS
+                | xinput::XIEventMask::BUTTON_RELEASE
+                | xinput::XIEventMask::MOTION,
+        )];
+        let kbd_xi_mask = [u32::from(
+            xinput::XIEventMask::KEY_PRESS | xinput::XIEventMask::KEY_RELEASE,
+        )];
+        let user_ptr_grab = user_client
+            .xinput_xi_grab_device(
+                user_menu,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                CORE_MASTER_POINTER_ID,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                false.into(),
+                &ptr_xi_mask,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let user_kbd_grab = user_client
+            .xinput_xi_grab_device(
+                user_menu,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                3u16,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                false.into(),
+                &kbd_xi_mask,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(
+            user_ptr_grab.status,
+            x11rb::protocol::xproto::GrabStatus::SUCCESS
+        );
+        assert_eq!(
+            user_kbd_grab.status,
+            x11rb::protocol::xproto::GrabStatus::SUCCESS
+        );
+
+        // Seat 1: `agent_client` maps main window on `--agent-screen`, `CuX11Backend` clicks it
+        // (assigning `XISetClientPointer(agent_win, agent_ptr)`), then `agent_client` maps its
+        // `override_redirect` popup menu, calls core `XSetInputFocus`, and grabs `"Agent"`.
+        let _agent_win = create_mapped(&agent_client, 2000, 1150, 500, 400, false);
+        let cu_be = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
+        cu_be.mouse_move(2100.0, 1250.0);
+        cu_be.button(CuButton::Left, true);
+        cu_be.button(CuButton::Left, false);
+        let mpx = cu_be.mpx_devices.get();
+        let agent_ptr = mpx.master_ptr_id.unwrap();
+        let agent_kbd = mpx.master_kbd_id.unwrap();
+        let _ = cu_be.conn.get_input_focus().unwrap().reply();
+
+        let agent_menu = create_mapped(&agent_client, 2050, 1200, 220, 180, true);
+        agent_client
+            .set_input_focus(InputFocus::PARENT, agent_menu, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        let agent_ptr_grab = agent_client
+            .xinput_xi_grab_device(
+                agent_menu,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                agent_ptr,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                false.into(),
+                &ptr_xi_mask,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let agent_kbd_grab = agent_client
+            .xinput_xi_grab_device(
+                agent_menu,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                agent_kbd,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                false.into(),
+                &kbd_xi_mask,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+
+        // 1. Both `XIGrabDevice` pairs succeed simultaneously without `AlreadyGrabbed`.
+        assert_eq!(
+            agent_ptr_grab.status,
+            x11rb::protocol::xproto::GrabStatus::SUCCESS
+        );
+        assert_eq!(
+            agent_kbd_grab.status,
+            x11rb::protocol::xproto::GrabStatus::SUCCESS
+        );
+
+        // 2. Core `XSetInputFocus` on `agent_client` routed via `PickKeyboard` to `"Agent keyboard"`
+        //    and did NOT steal Seat 0's `Virtual core keyboard` focus.
+        assert_eq!(
+            user_client
+                .get_input_focus()
+                .unwrap()
+                .reply()
+                .unwrap()
+                .focus,
+            user_menu
+        );
+        assert_eq!(
+            agent_client
+                .get_input_focus()
+                .unwrap()
+                .reply()
+                .unwrap()
+                .focus,
+            agent_menu
+        );
+        assert_eq!(
+            user_client
+                .xinput_xi_get_focus(3u16)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .focus,
+            user_menu
+        );
+        assert_eq!(
+            agent_client
+                .xinput_xi_get_focus(agent_kbd)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .focus,
+            agent_menu
+        );
+
+        while user_client.poll_for_event().unwrap().is_some() {}
+        while agent_client.poll_for_event().unwrap().is_some() {}
+
+        // 3. Deliver simultaneous clicks & keys to `agent_menu` (Seat 1) and `user_menu` (Seat 0).
+        let resolved = cu_be.resolve_keysyms(&[0x61, 0x62]); // 'a', 'b'
+        let (kc_a, _) = resolved[0];
+        let (kc_b, _) = resolved[1];
+        assert!(kc_a != 0 && kc_b != 0);
+
+        cu_be.mouse_move(2120.0, 1260.0);
+        cu_be.button(CuButton::Left, true);
+        cu_be.button(CuButton::Left, false);
+        cu_be.key(kc_a, true);
+        cu_be.key(kc_a, false);
+
+        cu_be.mouse_move(180.0, 190.0);
+        cu_be.button(CuButton::Left, true);
+        cu_be.button(CuButton::Left, false);
+        cu_be.key(kc_b, true);
+        cu_be.key(kc_b, false);
+
+        // Round-trip both client connections so queued XInput2 events are flushed into `poll_for_event`.
+        let _ = agent_client.get_input_focus().unwrap().reply().unwrap();
+        let _ = user_client.get_input_focus().unwrap().reply().unwrap();
+
+        let mut agent_got_btn = false;
+        let mut agent_got_key = false;
+        while let Some(ev) = agent_client.poll_for_event().unwrap() {
+            match ev {
+                Event::XinputButtonPress(e) if e.event == agent_menu && e.deviceid == agent_ptr => {
+                    agent_got_btn = true;
+                }
+                Event::XinputKeyPress(e)
+                    if e.event == agent_menu && e.deviceid == agent_kbd && e.detail == kc_a =>
+                {
+                    agent_got_key = true;
+                }
+                _ => {}
+            }
+        }
+        let mut user_got_btn = false;
+        let mut user_got_key = false;
+        while let Some(ev) = user_client.poll_for_event().unwrap() {
+            match ev {
+                Event::XinputButtonPress(e)
+                    if e.event == user_menu && e.deviceid == CORE_MASTER_POINTER_ID =>
+                {
+                    user_got_btn = true;
+                }
+                Event::XinputKeyPress(e)
+                    if e.event == user_menu && e.deviceid == 3 && e.detail == kc_b =>
+                {
+                    user_got_key = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(agent_got_btn, "agent_menu must receive Agent pointer click");
+        assert!(agent_got_key, "agent_menu must receive Agent keyboard key");
+        assert!(user_got_btn, "user_menu must receive Seat 0 pointer click");
+        assert!(user_got_key, "user_menu must receive Seat 0 keyboard key");
+
+        let _ = agent_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, agent_ptr);
+        let _ = agent_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, agent_kbd);
+        let _ = user_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, CORE_MASTER_POINTER_ID);
+        let _ = user_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, 3u16);
+    }
 }
