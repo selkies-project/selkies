@@ -917,11 +917,29 @@ fn widen_sps(nal: &[u8]) -> Option<(u32, Vec<u8>)> {
     Some((minus4 + 4, out))
 }
 
+/// The bytes of a slice that hold the fields ahead of its `frame_num` and that itself: three
+/// exp-Golomb codes and sixteen bits, escaped.
+const SLICE_START: usize = 48;
+
+/// How much of an escaped unit from `least` bytes on is to be written anew where what is ahead of
+/// `least` changes: up to a byte that ends every run of zeros and is no escape itself, so that
+/// whatever stands before it, the rest is escaped as it is. All of it where there is no such byte.
+fn settled(nal: &[u8], least: usize) -> usize {
+    let ends = |byte: &u8| *byte > 3;
+    let from = least.min(nal.len());
+    nal[from..]
+        .iter()
+        .position(ends)
+        .map_or(nal.len(), |more| from + more + 1)
+}
+
 /// A slice under a widened set, and its widened `frame_num`: the encoder's `narrow` bits numbered
 /// on from `last`, the widened value of the slice before it, with the byte above them inserted
-/// ahead.
+/// ahead. Only the slice's start is read and escaped again: the rest, which is a frame's nearly
+/// every byte, moves by one and is copied.
 fn widen_slice(nal: &[u8], narrow: u32, idr: bool, last: u32) -> Option<(u32, Vec<u8>)> {
-    let mut rbsp = unescape(nal.get(1..)?);
+    let (start, rest) = nal.split_at(settled(nal, SLICE_START));
+    let mut rbsp = unescape(start.get(1..)?);
     let mut r = Reader::new(&rbsp);
     // first_mb_in_slice, slice_type, pic_parameter_set_id
     for _ in 0..3 {
@@ -948,6 +966,11 @@ fn widen_slice(nal: &[u8], narrow: u32, idr: bool, last: u32) -> Option<(u32, Ve
     let mut out = Vec::with_capacity(nal.len() + 4);
     out.push(nal[0]);
     out.extend_from_slice(&escape(&rbsp));
+    out.extend_from_slice(rest);
+    // As `escape` ends a unit.
+    if rest.last() == Some(&0) {
+        out.push(3);
+    }
     Some((frame_num, out))
 }
 
@@ -1721,6 +1744,58 @@ mod tests {
             offsets,
             [false, true, false, true, false, true, false, true]
         );
+    }
+
+    /// The slice written anew from its first byte to its last, which what is copied has to equal.
+    fn widened_whole(nal: &[u8], narrow: u32, idr: bool, last: u32) -> Option<Vec<u8>> {
+        let mut rbsp = unescape(nal.get(1..)?);
+        let mut r = Reader::new(&rbsp);
+        for _ in 0..3 {
+            r.ue().ok()?;
+        }
+        let at = r.pos;
+        let low = r.bits(narrow as usize).ok()?;
+        let range = 1 << narrow;
+        let count = (last + (low + range - last % range) % range) % (range << WIDER_FRAME_NUM);
+        let high = if idr { 0 } else { (count >> narrow) as u8 };
+        let mut w = Writer::new();
+        w.copy_from(&rbsp, 0, at);
+        w.bits(u32::from(high), 8);
+        let end = rbsp.len() * 8;
+        w.copy_from(&rbsp, at, end);
+        rbsp = w.bytes;
+        Some([&nal[..1], &escape(&rbsp)].concat())
+    }
+
+    /// Slices of every length around the part written anew, most of their bytes zeros and ones
+    /// and threes, come out as they would written anew whole.
+    #[test]
+    fn a_widened_slice_is_the_one_written_anew_whole() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        for round in 0..40_000u32 {
+            let len = draw(140) as usize;
+            let busy = draw(6);
+            let tail: Vec<u8> = (0..len)
+                .map(|_| match draw(8) {
+                    n if n <= busy => 0,
+                    6 => draw(5) as u8,
+                    _ => draw(256) as u8,
+                })
+                .collect();
+            let slice_type = if draw(4) == 0 { 7 } else { 5 };
+            let wide = draw(4096) as u32;
+            let nal = slice(draw(8160) as u32, slice_type, 4, wide & 15, &tail);
+            let last = (wide + 4095) % 4096;
+            let (_, got) = widen_slice(&nal[4..], 4, slice_type == 7, last).expect("widens");
+            let whole = widened_whole(&nal[4..], 4, slice_type == 7, last).unwrap();
+            assert_eq!(got, whole, "round {round}: {nal:02x?}");
+        }
     }
 
     /// The count runs on across x264's wraps, stays with a picture's every slice, restarts at a

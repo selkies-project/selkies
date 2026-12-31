@@ -180,11 +180,15 @@ pub(crate) fn annexb_nals(au: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut starts = Vec::new();
     let mut i = 0usize;
     while i + 2 < au.len() {
-        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
+        // A code ends in a one behind two zeros, so none reaches past any other byte.
+        match au[i + 2] {
+            0 => i += 1,
+            byte => {
+                if byte == 1 && au[i] == 0 && au[i + 1] == 0 {
+                    starts.push(i + 3);
+                }
+                i += 3;
+            }
         }
     }
     let mut nals = Vec::with_capacity(starts.len());
@@ -224,6 +228,42 @@ pub(crate) fn av1_obus<'a>(unit: &'a [u8], ivf: &mut bool) -> Option<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scan steps over what no start code can begin in, and finds each all the same.
+    #[test]
+    fn every_start_code_is_found() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Zeros, ones, and twos, up to 24 of them.
+            let len = (state >> 58) as usize % 25;
+            let au: Vec<u8> = (0..len).map(|i| (state >> (2 * i)) as u8 & 3).collect();
+            let au: Vec<u8> = au.iter().map(|b| if *b == 3 { 0 } else { *b }).collect();
+            let codes: Vec<usize> = (2..au.len().max(2))
+                .filter(|&i| au[i - 2..=i] == [0, 0, 1])
+                .map(|i| i + 1)
+                .collect();
+            let ends = codes.iter().skip(1).map(|next| next - 3);
+            let ends = ends.chain([au.len()]);
+            let trim = |unit: &[u8]| {
+                let len = unit
+                    .iter()
+                    .rposition(|b| *b != 0)
+                    .map_or(0, |last| last + 1);
+                unit[..len].to_vec()
+            };
+            let want: Vec<Vec<u8>> = codes
+                .iter()
+                .zip(ends)
+                .map(|(start, end)| trim(&au[*start..end]))
+                .filter(|unit| !unit.is_empty())
+                .collect();
+            let got: Vec<Vec<u8>> = annexb_nals(&au).map(<[u8]>::to_vec).collect();
+            assert_eq!(got, want, "{au:?}");
+        }
+    }
 
     #[test]
     fn av1_ivf_headers_leave_only_the_obus() {
