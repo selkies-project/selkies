@@ -478,6 +478,8 @@ pub struct Manager {
     deferred: VecDeque<XEvent>,
     /// The stamp of the last focus the manager set, `CurrentTime` before the first.
     focus_time: u32,
+    /// The stamp of the last Seat-1 (`Agent keyboard`) focus the manager set.
+    agent_focus_time: u32,
     /// The press last replayed to a client, until its climbed release arrives.
     replayed: Option<Replayed>,
     focus: Option<WindowId>,
@@ -814,6 +816,7 @@ impl Manager {
             deferred: VecDeque::new(),
             popups: Vec::new(),
             focus_time: x11rb::CURRENT_TIME,
+            agent_focus_time: x11rb::CURRENT_TIME,
             replayed: None,
             focus: None,
             focus_handoff: None,
@@ -973,9 +976,7 @@ impl Manager {
         let mut agent_cmds = Vec::new();
         self.engine
             .set_agent_screen(self.agent_screen_px.map(|r| self.to_logical(r)), &mut agent_cmds);
-        for cmd in agent_cmds {
-            self.apply(cmd);
-        }
+        self.apply_and_sync(agent_cmds);
         self.outputs.clear();
         self.publish_outputs();
         for (window, pixels) in pixel_rects {
@@ -1136,10 +1137,7 @@ impl Manager {
         }
         let mut out = Vec::new();
         let verdict = self.engine.handle(event, &mut out);
-        for command in out {
-            self.apply(command);
-        }
-        self.sync_agent_state();
+        self.apply_and_sync(out);
         verdict
     }
 
@@ -1230,9 +1228,7 @@ impl Manager {
         let mut cmds = Vec::new();
         self.engine
             .set_agent_screen(next.map(|r| self.to_logical(r)), &mut cmds);
-        for cmd in cmds {
-            self.apply(cmd);
-        }
+        self.apply_and_sync(cmds);
     }
 
     fn is_managed_agent_xid(&self, raw_win: Window) -> bool {
@@ -1257,9 +1253,7 @@ impl Manager {
         };
         let mut cmds = Vec::new();
         self.engine.set_agent_pinned_window(target_id, ttl, &mut cmds);
-        for cmd in cmds {
-            self.apply(cmd);
-        }
+        self.apply_and_sync(cmds);
     }
 
     /// Validate and clamp untrusted writes to root `_SELKIES_AGENT_SEAT_STATE`.
@@ -1486,6 +1480,71 @@ impl Manager {
         if id_mask != 0 { window & !id_mask } else { window }
     }
 
+    fn is_client_x11_mapped(&self, id: WindowId) -> bool {
+        self.by_id
+            .get(&id)
+            .and_then(|w| self.clients.get(w))
+            .is_some_and(|c| c.mapped && !c.states.minimized && !c.states.hidden && !c.client_hidden)
+    }
+
+    fn agent_conn_presence(&self) -> HashMap<u32, (Window, bool, bool)> {
+        let mut by_conn: HashMap<u32, (Window, bool, bool)> = HashMap::new();
+        for (&window, client) in &self.clients {
+            let on_agent = self.engine.is_agent_window(client.id);
+            let key = self.client_conn_key(window);
+            let entry = by_conn.entry(key).or_insert((window, false, false));
+            if on_agent {
+                entry.2 = true;
+            } else {
+                entry.1 = true;
+            }
+        }
+        by_conn
+    }
+
+    /// Release Seat-1 `XISetFocus` and restore Seat-0 `XISetClientPointer` before applying WM
+    /// commands so Seat-0 `FocusIn` / `WM_TAKE_FOCUS` never races ahead of `ClientPointer = 2`
+    /// or behind a trailing `XI_FocusOut(Agent keyboard)`.
+    fn pre_sync_agent_release(&mut self) -> Option<Option<WindowId>> {
+        let mut deferred_agent_focus = None;
+        if let Some(target) = self.engine.take_agent_focus_change() {
+            match target {
+                Some(id) if !self.is_client_x11_mapped(id) => {
+                    self.apply_agent_focus(None);
+                    deferred_agent_focus = Some(Some(id));
+                }
+                other => self.apply_agent_focus(other),
+            }
+        }
+        let by_conn = self.agent_conn_presence();
+        for (key, (sample_win, any_seat0, _)) in by_conn {
+            if any_seat0
+                && self
+                    .client_ptr_by_conn
+                    .get(&key)
+                    .copied()
+                    .is_some_and(|p| p != self.core_master_ptr)
+            {
+                self.set_client_pointer(sample_win, self.core_master_ptr);
+                self.client_ptr_by_conn.insert(key, self.core_master_ptr);
+            }
+        }
+        let _ = self.conn.flush();
+        deferred_agent_focus
+    }
+
+    /// Execute `commands` between pre-apply Seat-1 release and post-apply `sync_agent_state`.
+    fn apply_and_sync(&mut self, commands: Vec<Command>) {
+        let deferred_agent_focus = self.pre_sync_agent_release();
+        for command in commands {
+            self.apply(command);
+        }
+        if let Some(target) = deferred_agent_focus {
+            self.apply_agent_focus(target);
+        }
+        self.sync_agent_state();
+    }
+
     /// Synchronize `Seat 1` XInput2 focus (`XISetFocus`), per-connection XI2 `XISetClientPointer`
     /// binding, per-window `SKIP_TASKBAR`/`SKIP_PAGER` `_NET_WM_STATE`, and root
     /// `_SELKIES_AGENT_WINDOWS`.
@@ -1493,12 +1552,6 @@ impl Manager {
         if let Some(target) = self.engine.take_agent_focus_change() {
             self.apply_agent_focus(target);
         }
-        struct ConnPresence {
-            sample_win: Window,
-            any_seat0: bool,
-            any_agent: bool,
-        }
-        let mut by_conn: HashMap<u32, ConnPresence> = HashMap::new();
         let windows: Vec<(Window, bool)> = self
             .clients
             .iter()
@@ -1508,31 +1561,21 @@ impl Manager {
             if self.client_agent_flags.insert(window, on_agent) != Some(on_agent) {
                 self.publish_states(window);
             }
-            let key = self.client_conn_key(window);
-            let entry = by_conn.entry(key).or_insert(ConnPresence {
-                sample_win: window,
-                any_seat0: false,
-                any_agent: false,
-            });
-            if on_agent {
-                entry.any_agent = true;
-            } else {
-                entry.any_seat0 = true;
-            }
         }
+        let by_conn = self.agent_conn_presence();
         self.client_ptr_by_conn.retain(|k, _| by_conn.contains_key(k));
-        for (key, presence) in by_conn {
+        for (key, (sample_win, any_seat0, any_agent)) in by_conn {
             let prev = self.client_ptr_by_conn.get(&key).copied();
-            if presence.any_seat0 {
+            if any_seat0 {
                 if prev.is_some_and(|p| p != self.core_master_ptr) {
-                    self.set_client_pointer(presence.sample_win, self.core_master_ptr);
+                    self.set_client_pointer(sample_win, self.core_master_ptr);
                 }
                 self.client_ptr_by_conn.insert(key, self.core_master_ptr);
-            } else if presence.any_agent
+            } else if any_agent
                 && let Some(agent_ptr) = self.agent_master_ptr
                 && prev != Some(agent_ptr)
             {
-                self.set_client_pointer(presence.sample_win, agent_ptr);
+                self.set_client_pointer(sample_win, agent_ptr);
                 self.client_ptr_by_conn.insert(key, agent_ptr);
             }
         }
@@ -1584,10 +1627,8 @@ impl Manager {
         let Some(kbd) = self.agent_master_kbd else {
             return;
         };
-        let time = match self.event_time {
-            x11rb::CURRENT_TIME => self.server_time(),
-            t => t,
-        };
+        self.agent_focus_time = self.next_monotonic_focus_time(self.agent_focus_time);
+        let time = self.agent_focus_time;
         let _ = self.conn.xinput_xi_set_focus(target, time, kbd);
     }
 
@@ -1633,9 +1674,7 @@ impl Manager {
             crate::core::PointerSeat::Agent => {
                 let mut cmds = Vec::new();
                 let verdict = self.engine.agent_pointer(event, under, &mut cmds);
-                for cmd in cmds {
-                    self.apply(cmd);
-                }
+                self.apply_and_sync(cmds);
                 verdict
             }
         }
@@ -2803,6 +2842,25 @@ impl Manager {
         }
     }
 
+    fn next_monotonic_focus_time(&mut self, last: u32) -> u32 {
+        let mut time = match self.event_time {
+            x11rb::CURRENT_TIME => self.server_time(),
+            time => time,
+        };
+        // X timestamps wrap; the later of two is the one less than half the range ahead.
+        let later = |time: u32| last == x11rb::CURRENT_TIME || time.wrapping_sub(last).cast_signed() > 0;
+        for _ in 0..FOCUS_READS {
+            if later(time) {
+                break;
+            }
+            time = self.server_time();
+            if !later(time) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if later(time) { time } else { last }
+    }
+
     /// Focus a window, or the pointer's root for none, stamped with the time of the input event
     /// that caused it or, where none did (a window mapping, an activation from elsewhere), the
     /// server's time, and always later than the manager's last focus, which an input event
@@ -2816,23 +2874,7 @@ impl Manager {
             self.apply_agent_focus(id);
             return;
         }
-        let mut time = match self.event_time {
-            x11rb::CURRENT_TIME => self.server_time(),
-            time => time,
-        };
-        // X timestamps wrap; the later of two is the one less than half the range ahead.
-        let last = self.focus_time;
-        let later = |time: u32| last == x11rb::CURRENT_TIME || time.wrapping_sub(last).cast_signed() > 0;
-        for _ in 0..FOCUS_READS {
-            if later(time) {
-                break;
-            }
-            time = self.server_time();
-            if !later(time) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        self.focus_time = if later(time) { time } else { last };
+        self.focus_time = self.next_monotonic_focus_time(self.focus_time);
         let time = self.focus_time;
         self.focus_handoff = None;
         match id.and_then(|id| self.by_id.get(&id).copied()) {
@@ -3139,9 +3181,7 @@ impl Manager {
                 {
                     let mut cmds = Vec::new();
                     self.engine.focus_agent_from_x11(id, true, &mut cmds);
-                    for cmd in cmds {
-                        self.apply(cmd);
-                    }
+                    self.apply_and_sync(cmds);
                 }
                 self.last_time = e.time;
                 self.button_on_seat(
@@ -3155,9 +3195,6 @@ impl Manager {
                     true,
                     e.time,
                 );
-                if seat == crate::core::PointerSeat::Agent {
-                    self.sync_agent_state();
-                }
             }
             XEvent::ButtonRelease(e) => {
                 let (seat, _, _) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
@@ -3203,10 +3240,7 @@ impl Manager {
                 {
                     let mut cmds = Vec::new();
                     self.engine.focus_agent_from_x11(id, false, &mut cmds);
-                    for cmd in cmds {
-                        self.apply(cmd);
-                    }
-                    self.sync_agent_state();
+                    self.apply_and_sync(cmds);
                 }
                 self.last_time = e.time;
                 self.dispatch_for_seat(
@@ -3540,11 +3574,9 @@ impl Manager {
                     self.refresh_agent_screen();
                     self.outputs.clear();
                     self.publish_outputs();
-                    self.sync_agent_state();
                 }
             } else if e.atom == self.atoms._SELKIES_AGENT_PINNED_WINDOW {
                 self.refresh_agent_pinned_window();
-                self.sync_agent_state();
             } else if e.atom == self.atoms._SELKIES_AGENT_SEAT_STATE {
                 self.sanitize_agent_seat_state_prop();
             }
@@ -3595,25 +3627,18 @@ impl Manager {
             let Some(id) = self.id_of(client_win) else {
                 return;
             };
+            let mut out = Vec::new();
             if data[0] != 0 {
                 if self.agent_screen_px.is_none() && self.in_process_agent_screen.is_none() {
                     self.refresh_agent_screen();
                     self.outputs.clear();
                     self.publish_outputs();
                 }
-                let mut out = Vec::new();
                 self.engine.send_window_to_agent_screen(id, &mut out);
-                for cmd in out {
-                    self.apply(cmd);
-                }
             } else {
-                let mut out = Vec::new();
                 self.engine.pull_window_from_agent_screen(id, &mut out);
-                for cmd in out {
-                    self.apply(cmd);
-                }
             }
-            self.sync_agent_state();
+            self.apply_and_sync(out);
             return;
         }
         if e.type_ == a._NET_CURRENT_DESKTOP {
@@ -3714,9 +3739,7 @@ impl Manager {
             let desktop = (data[0] != ALL_DESKTOPS).then_some(data[0]);
             let mut out = Vec::new();
             self.engine.send_window_to_desktop(id, desktop, &mut out);
-            for command in out {
-                self.apply(command);
-            }
+            self.apply_and_sync(out);
         } else if e.type_ == a._NET_ACTIVE_WINDOW {
             self.dispatch(Event::Request {
                 id,

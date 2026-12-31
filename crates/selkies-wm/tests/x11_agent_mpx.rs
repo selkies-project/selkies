@@ -118,10 +118,24 @@ struct MpxDevices {
     agent_xtest_kbd: Option<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FocusTrace {
+    FocusIn {
+        win: Window,
+        dev: u16,
+        client_ptr: Option<(bool, u16)>,
+    },
+    FocusOut {
+        win: Window,
+        dev: u16,
+    },
+}
+
 struct TestClient {
     conn: RustConnection,
     root: Window,
     atoms: Atoms,
+    focus_trace: Mutex<Vec<FocusTrace>>,
 }
 
 impl TestClient {
@@ -134,7 +148,29 @@ impl TestClient {
             .reply()
             .expect("xi2");
         let atoms = Atoms::new(&conn).expect("atoms").reply().expect("atoms");
-        Self { conn, root, atoms }
+        Self {
+            conn,
+            root,
+            atoms,
+            focus_trace: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn select_xi_focus(&self, win: Window) {
+        self.conn
+            .xinput_xi_select_events(
+                win,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![xinput::XIEventMask::FOCUS_IN | xinput::XIEventMask::FOCUS_OUT],
+                }],
+            )
+            .expect("xi_select_events");
+        self.conn.flush().expect("flush");
+    }
+
+    fn take_focus_trace(&self) -> Vec<FocusTrace> {
+        std::mem::take(&mut *self.focus_trace.lock().unwrap())
     }
 
     fn create_window(
@@ -260,6 +296,20 @@ impl TestClient {
                 }
                 Event::ButtonPress(b) => seen.push((b.event, ev)),
                 Event::KeyPress(k) => seen.push((k.event, ev)),
+                Event::XinputFocusIn(e) => {
+                    let client_ptr = self.client_pointer(e.event);
+                    self.focus_trace.lock().unwrap().push(FocusTrace::FocusIn {
+                        win: e.event,
+                        dev: e.deviceid,
+                        client_ptr,
+                    });
+                }
+                Event::XinputFocusOut(e) => {
+                    self.focus_trace.lock().unwrap().push(FocusTrace::FocusOut {
+                        win: e.event,
+                        dev: e.deviceid,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1113,6 +1163,347 @@ fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
             .iter()
             .any(|o| o.agent && o.rect == Rect::new(1928, 1088, 1920, 1080))
     }));
+
+    manager.stop();
+}
+
+fn spawn_mpx_test_session() -> Option<(Xvfb, String, TestClient, selkies_wm::x11::ManagerHandle, u16, u16)> {
+    let (server, display) = start_xvfb()?;
+    let client = TestClient::connect(&display);
+    let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(&display))));
+    let control = SessionControl::new(SessionPolicy {
+        desktop: false,
+        locked: true,
+        switch: false,
+        maximize: false,
+        keep_maximized: false,
+        restart_app: false,
+        shell: String::new(),
+        wm: Policy::default(),
+    });
+    let manager = selkies_wm::x11::spawn(&display, env, control).expect("spawn wm");
+    assert!(
+        client.until(Duration::from_secs(5), |c| {
+            c.conn
+                .get_property(
+                    false,
+                    c.root,
+                    c.atoms._NET_SUPPORTING_WM_CHECK,
+                    AtomEnum::WINDOW,
+                    0,
+                    1,
+                )
+                .ok()
+                .and_then(|ck| ck.reply().ok())
+                .is_some_and(|r| r.value_len > 0)
+        }),
+        "manager started"
+    );
+    client
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            client.root,
+            client.atoms._SELKIES_AGENT_SCREEN,
+            AtomEnum::CARDINAL,
+            &[1928u32, 1088, 1920, 1080],
+        )
+        .expect("set _SELKIES_AGENT_SCREEN");
+    let add_master = xinput::HierarchyChange {
+        len: 4,
+        data: xinput::HierarchyChangeData::AddMaster(xinput::HierarchyChangeDataAddMaster {
+            send_core: true,
+            enable: true,
+            name: b"Agent".to_vec(),
+        }),
+    };
+    client
+        .conn
+        .xinput_xi_change_hierarchy(&[add_master])
+        .expect("add_master")
+        .check()
+        .expect("add_master");
+    assert!(client.until(Duration::from_secs(3), |c| {
+        let d = c.mpx_devices();
+        d.agent_ptr.is_some() && d.agent_kbd.is_some()
+    }));
+    let mpx = client.mpx_devices();
+    Some((
+        server,
+        display,
+        client,
+        manager,
+        mpx.agent_ptr.unwrap(),
+        mpx.agent_kbd.unwrap(),
+    ))
+}
+
+fn assert_seat0_focus_clean(trace: &[FocusTrace], win: Window, agent_kbd: u16, require_agent_out: bool) {
+    let focus_in_idx = trace
+        .iter()
+        .position(|ev| matches!(ev, FocusTrace::FocusIn { win: w, dev: 3, .. } if *w == win))
+        .unwrap_or_else(|| panic!("expected Seat-0 XI_FocusIn(3) on {win:#x}, trace={trace:?}"));
+    match &trace[focus_in_idx] {
+        FocusTrace::FocusIn { client_ptr, .. } => {
+            assert_eq!(
+                *client_ptr,
+                Some((true, 2)),
+                "XIGetClientPointer must already be core_ptr(2) at Seat-0 FocusIn: trace={trace:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+    if require_agent_out {
+        let agent_out_idx = trace
+            .iter()
+            .position(
+                |ev| matches!(ev, FocusTrace::FocusOut { win: w, dev } if *w == win && *dev == agent_kbd),
+            )
+            .unwrap_or_else(|| panic!("expected XI_FocusOut({agent_kbd}) on {win:#x}, trace={trace:?}"));
+        assert!(
+            agent_out_idx < focus_in_idx,
+            "XI_FocusOut(agent_kbd={agent_kbd}) must precede Seat-0 XI_FocusIn(3): trace={trace:?}"
+        );
+    }
+    let trailing_out = trace[focus_in_idx + 1..]
+        .iter()
+        .any(|ev| matches!(ev, FocusTrace::FocusOut { win: w, .. } if *w == win));
+    assert!(
+        !trailing_out,
+        "unexpected trailing XI_FocusOut after Seat-0 XI_FocusIn(3): trace={trace:?}"
+    );
+}
+
+#[test]
+fn start_minimized_handover_sets_client_pointer_before_seat0_focus_in() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        eprintln!("skipped: Xvfb binary not available");
+        return;
+    };
+
+    let agent_client = TestClient::connect(&display);
+    let min_win = agent_client.create_window("StartMinimized", Some((2020, 1180)), 420, 300, None, None);
+    // ICCCM IconicState (3) with StateHint (2) + InputHint (1) = flags 3.
+    agent_client
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            min_win,
+            AtomEnum::WM_HINTS,
+            AtomEnum::WM_HINTS,
+            &[3, 1, 3, 0, 0, 0, 0, 0, 0],
+        )
+        .expect("iconic wm_hints");
+    agent_client.select_xi_focus(min_win);
+    agent_client.map_window(min_win);
+
+    assert!(
+        client.until(Duration::from_secs(3), |c| {
+            c.agent_windows().contains(&min_win)
+                && c.agent_focus(agent_kbd) == x11rb::NONE
+                && c.client_pointer(min_win) == Some((true, agent_ptr))
+        }),
+        "minimized window on screen_2 has agent_focus=0 and ClientPointer=agent_ptr"
+    );
+
+    let _ = agent_client.pump();
+    let _ = agent_client.take_focus_trace();
+
+    client.send_move_to_agent(min_win, false);
+    assert!(
+        agent_client.until(Duration::from_secs(3), |ac| {
+            ac.active_window() == Some(min_win)
+                && ac.core_focus() == min_win
+                && ac
+                    .focus_trace
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|ev| matches!(ev, FocusTrace::FocusIn { win, dev: 3, .. } if *win == min_win))
+        }),
+        "pulled --start-minimized window received Seat-0 FocusIn(3)"
+    );
+    thread::sleep(Duration::from_millis(60));
+    let _ = agent_client.pump();
+    let trace = agent_client.take_focus_trace();
+    assert_seat0_focus_clean(&trace, min_win, agent_kbd, false);
+
+    manager.stop();
+}
+
+#[test]
+fn focused_agent_handover_and_minimized_to_agent_ordering() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        eprintln!("skipped: Xvfb binary not available");
+        return;
+    };
+    let remote = manager.remote();
+
+    let agent_client = TestClient::connect(&display);
+    let win = agent_client.create_window("HandoverOrder", Some((2020, 1180)), 420, 300, None, None);
+    agent_client.select_xi_focus(win);
+    agent_client.map_window(win);
+
+    assert!(
+        client.until(Duration::from_secs(3), |c| {
+            c.agent_windows().contains(&win)
+                && c.agent_focus(agent_kbd) == win
+                && c.client_pointer(win) == Some((true, agent_ptr))
+        }),
+        "focused window on screen_2"
+    );
+
+    // Path A: _SELKIES_MOVE_TO_AGENT(0)
+    let _ = agent_client.pump();
+    let _ = agent_client.take_focus_trace();
+    client.send_move_to_agent(win, false);
+    assert!(agent_client.until(Duration::from_secs(3), |ac| {
+        ac.core_focus() == win
+            && ac
+                .focus_trace
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, FocusTrace::FocusIn { win: w, dev: 3, .. } if *w == win))
+    }));
+    thread::sleep(Duration::from_millis(60));
+    let _ = agent_client.pump();
+    let trace = agent_client.take_focus_trace();
+    assert_seat0_focus_clean(&trace, win, agent_kbd, true);
+
+    // Minimize on Seat 0, then send back to screen_2 via _SELKIES_MOVE_TO_AGENT(1):
+    // must unminimize + map without BadMatch and focus on agent_kbd.
+    let win_id = remote
+        .view()
+        .and_then(|v| {
+            v.windows
+                .iter()
+                .find(|w| w.info.title == "HandoverOrder")
+                .map(|w| w.info.id)
+        })
+        .expect("HandoverOrder in view");
+    assert!(remote.request(win_id, Request::Minimize));
+    assert!(client.until(Duration::from_secs(3), |c| c.core_focus() != win));
+
+    client.send_move_to_agent(win, true);
+    assert!(
+        client.until(Duration::from_secs(3), |c| {
+            c.agent_windows().contains(&win)
+                && c.agent_focus(agent_kbd) == win
+                && c.client_pointer(win) == Some((true, agent_ptr))
+        }),
+        "minimized Seat-0 window sent to screen_2 mapped and focused on agent_kbd"
+    );
+
+    // Path B: Request::AgentScreen(false)
+    let _ = agent_client.pump();
+    let _ = agent_client.take_focus_trace();
+    assert!(remote.request(win_id, Request::AgentScreen(false)));
+    assert!(agent_client.until(Duration::from_secs(3), |ac| {
+        ac.core_focus() == win
+            && ac
+                .focus_trace
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, FocusTrace::FocusIn { win: w, dev: 3, .. } if *w == win))
+    }));
+    thread::sleep(Duration::from_millis(60));
+    let _ = agent_client.pump();
+    let trace = agent_client.take_focus_trace();
+    assert_seat0_focus_clean(&trace, win, agent_kbd, true);
+
+    // Send back to screen_2, then Path C: Seat-0 mouse drag-off handover.
+    client.send_move_to_agent(win, true);
+    assert!(client.until(Duration::from_secs(3), |c| {
+        c.agent_windows().contains(&win)
+            && c.agent_focus(agent_kbd) == win
+            && c.client_pointer(win) == Some((true, agent_ptr))
+    }));
+    let frame = {
+        let mut cur = win;
+        for _ in 0..4 {
+            let rep = client.conn.query_tree(cur).expect("tree").reply().expect("tree");
+            if rep.parent == client.root || rep.parent == 0 {
+                break;
+            }
+            cur = rep.parent;
+        }
+        cur
+    };
+    let (fx, fy, fw, _fh) = client.root_origin(frame);
+    let _ = agent_client.pump();
+    let _ = agent_client.take_focus_trace();
+    let start_x = (fx + fw / 2) as i16;
+    let start_y = (fy + 10) as i16;
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::MOTION_NOTIFY_EVENT,
+            0,
+            x11rb::CURRENT_TIME,
+            client.root,
+            start_x,
+            start_y,
+            0,
+        )
+        .expect("move to titlebar");
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::BUTTON_PRESS_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            client.root,
+            start_x,
+            start_y,
+            0,
+        )
+        .expect("press titlebar");
+    client.conn.flush().expect("flush");
+    thread::sleep(Duration::from_millis(30));
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::MOTION_NOTIFY_EVENT,
+            0,
+            x11rb::CURRENT_TIME,
+            client.root,
+            300,
+            200,
+            0,
+        )
+        .expect("drag to seat0");
+    client.conn.flush().expect("flush");
+    thread::sleep(Duration::from_millis(30));
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::BUTTON_RELEASE_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            client.root,
+            300,
+            200,
+            0,
+        )
+        .expect("release on seat0");
+    client.conn.flush().expect("flush");
+
+    assert!(agent_client.until(Duration::from_secs(3), |ac| {
+        !ac.agent_windows().contains(&win)
+            && ac.core_focus() == win
+            && ac
+                .focus_trace
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, FocusTrace::FocusIn { win: w, dev: 3, .. } if *w == win))
+    }));
+    thread::sleep(Duration::from_millis(60));
+    let _ = agent_client.pump();
+    let trace = agent_client.take_focus_trace();
+    assert_seat0_focus_clean(&trace, win, agent_kbd, true);
 
     manager.stop();
 }
