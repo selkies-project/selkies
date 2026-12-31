@@ -629,14 +629,14 @@ pub(crate) mod testing {
     }
 
     /// Send `method uri` with `headers` and `body` through the router for `state` as `who`.
-    pub async fn call(
+    pub async fn send(
         state: &Arc<FilesState>,
         who: Who,
         method: Method,
         uri: &str,
         headers: &[(&str, &str)],
         body: impl Into<Body>,
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+    ) -> Response {
         let mut builder = Request::builder().method(method).uri(format!("/api{uri}"));
         for (k, v) in headers {
             builder = builder.header(*k, *v);
@@ -652,7 +652,19 @@ pub(crate) mod testing {
             .extensions_mut()
             .insert(crate::http::auth::principal_for_tests(role));
         let app = routes().with_state(state.clone()).into_router();
-        let response = app.oneshot(request).await.unwrap();
+        app.oneshot(request).await.unwrap()
+    }
+
+    /// [`send`], its answer read whole.
+    pub async fn call(
+        state: &Arc<FilesState>,
+        who: Who,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Body>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = send(state, who, method, uri, headers, body).await;
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response

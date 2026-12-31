@@ -162,7 +162,6 @@ pub async fn serve_paced_download(
         gauge,
         pacer: state.download_pacer.clone(),
         audit: state.hooks.lock().audit.clone(),
-        done: false,
     };
     let body = Body::from_stream(futures::stream::unfold(stream, |mut s| async move {
         match s.step().await {
@@ -181,7 +180,8 @@ pub async fn serve_paced_download(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// One paced download in flight; dropped before the end, it logs the client's stop.
+/// One paced download in flight. Its end is its drop, which records it where all of it went out:
+/// the response's length is told, so its last byte is followed by no other read.
 struct Streaming {
     file: tokio::fs::File,
     sent: u64,
@@ -192,11 +192,10 @@ struct Streaming {
     gauge: Option<UplinkGauge>,
     pacer: Arc<TransferPacer>,
     audit: Option<Arc<dyn AuditSink>>,
-    done: bool,
 }
 
 impl Streaming {
-    /// The next chunk, paced; `None` at the end, which records the download.
+    /// The next chunk, paced; `None` at the end.
     async fn step(&mut self) -> std::io::Result<Option<Bytes>> {
         let chunk_size = if self.gauge.is_some() {
             gauged_chunk_size(&self.pacer)
@@ -206,13 +205,6 @@ impl Streaming {
         let mut buf = vec![0u8; chunk_size];
         let n = self.file.read(&mut buf).await?;
         if n == 0 {
-            self.done = true;
-            if let Some(audit) = &self.audit
-                && let serde_json::Value::Object(fields) =
-                    json!({"filename": self.audit_name, "size_bytes": self.size, "partial": false})
-            {
-                audit.emit("file.download", fields);
-            }
             return Ok(None);
         }
         buf.truncate(n);
@@ -231,7 +223,14 @@ impl Streaming {
 
 impl Drop for Streaming {
     fn drop(&mut self) {
-        if !self.done {
+        if self.sent >= self.size {
+            if let Some(audit) = &self.audit
+                && let serde_json::Value::Object(fields) =
+                    json!({"filename": self.audit_name, "size_bytes": self.size, "partial": false})
+            {
+                audit.emit("file.download", fields);
+            }
+        } else {
             log::info!(
                 target: "server",
                 "Download '{}' stopped by the client after {} of {} bytes: the connection closed",

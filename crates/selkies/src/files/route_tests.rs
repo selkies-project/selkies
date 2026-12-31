@@ -1471,6 +1471,35 @@ async fn downloads_answer_as_the_file_response_on_the_resolved_path() {
         );
     }
 
+    // A connection reads as much as the length says and not on to the end; one that is cut has
+    // no whole file to record.
+    use http_body_util::BodyExt;
+    for (taken, recorded) in [(7, true), (0, false)] {
+        recorder.events.lock().clear();
+        let who = Who::Controller;
+        let none = axum::body::Body::empty();
+        let answer =
+            super::testing::send(&capped, who, Method::GET, "/files/link.txt", &[], none).await;
+        let mut body = answer.into_body();
+        let mut had = 0;
+        while had < taken {
+            had += body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .len();
+        }
+        drop(body);
+        assert_eq!(
+            recorder.events.lock().len(),
+            usize::from(recorded),
+            "{taken}"
+        );
+    }
+
     let spool = uncapped.print_spool().clone();
     std::fs::create_dir_all(&spool).unwrap();
     std::fs::write(spool.join("b.pdf"), b"%PDF target").unwrap();
