@@ -195,22 +195,26 @@ async function cutBlock(host: Host, res: Checks, mode: string): Promise<void> {
             await post(page, { type: 'pipelineControl', pipeline: 'video', enabled: true });
             res.check('toggle on: video flows', await videoUp(page, mode, 30));
             const chunks = async (): Promise<number> => Number(await js(page, 'window.videoChunksReceived'));
-            /** Cuts the page's connections; whether video reached the page again within ten seconds of the new one. */
-            const cut = async (between: () => Promise<void>): Promise<boolean> => {
+            /**
+             * Cuts the page's connections; whether video reached the page again within ten seconds of the new one.
+             * It is counted from the cut: a still screen can have all of its picture before the server's line is read.
+             * `between` runs on the new connection and may start the count anew.
+             */
+            const cut = async (between: () => Promise<number | void>): Promise<boolean> => {
                 // A drop is a reconnect in place for a socket that held for ten seconds.
                 await sleep(11_000);
                 const offset = await host.mark();
+                const atCut = await chunks();
                 res.check('the relay cut the page', relay.cut() > 0);
                 for (const until = Date.now() + 15_000; Date.now() < until && !(await host.log(offset)).includes(VIDEO_OFF_AT_START[mode]);) await sleep(100);
-                await between();
-                const before = await chunks();
+                const before = (await between()) ?? atCut;
                 for (const until = Date.now() + 10_000; Date.now() < until && (await chunks()) === before;) await sleep(250);
                 return (await chunks()) > before;
             };
             res.check('video the user switched on comes back over a cut', await cut(() => Promise.resolve()), await pipe(page));
             await setHidden(page, true);
             await sleep(1000);
-            res.check('a hidden tab gets its video once it is shown', await cut(async () => { await sleep(2000); await setHidden(page, false); }), await pipe(page));
+            res.check('a hidden tab gets its video once it is shown', await cut(async () => { await sleep(2000); const hidden = await chunks(); await setHidden(page, false); return hidden; }), await pipe(page));
             await post(page, { type: 'pipelineControl', pipeline: 'video', enabled: false });
             await sleep(1000);
             res.check('video the user switched off again stays off', !(await cut(() => sleep(1000))), await pipe(page));
