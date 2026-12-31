@@ -681,8 +681,18 @@ impl WebRtcService {
         }
     }
 
+    /// Active realized local-X11 `--agent-screen` rectangle `(x, y, w, h)`, `None` on Wayland,
+    /// host monitors, remote machines, or when no agent screen is realized.
+    pub(crate) fn agent_screen_rect(&self) -> Option<crate::display::Rect> {
+        crate::display::active_agent_screen_rect(
+            self.wayland(),
+            self.deps.display.host_monitors(),
+            self.deps.display.remote(),
+        )
+    }
+
     /// Give the display the size an administrator set, and the pipeline what came of it.
-    async fn take_manual_size(&self, pipeline: &Arc<dyn MediaPipeline>) {
+    pub(crate) async fn take_manual_size(&self, pipeline: &Arc<dyn MediaPipeline>) {
         let manual = self.st.lock().manual_dims;
         if let Some((w, h)) = manual {
             let realized = self
@@ -695,7 +705,8 @@ impl WebRtcService {
             if !self.deps.display.host_monitors() {
                 self.st.lock().manual_dims = Some(realized);
             }
-            pipeline.set_geometry(realized.0, realized.1, None);
+            let region = self.agent_screen_rect().map(|_| (0, 0));
+            pipeline.set_geometry(realized.0, realized.1, region);
         }
     }
 
@@ -1058,6 +1069,13 @@ impl WebRtcService {
         if limited && settings().max_displays() < 2 {
             return (false, display_refusal(1));
         }
+        if !self.wayland()
+            && !self.deps.display.host_monitors()
+            && self.agent_screen_rect().is_some()
+            && self.display_limit() < 2
+        {
+            return (false, display_refusal(1));
+        }
         if !self.wayland() {
             return (true, String::new());
         }
@@ -1348,6 +1366,24 @@ impl WebRtcService {
             }
         }
         self.await_primary_size(&pipeline).await;
+        if let Some(agent) = self.agent_screen_rect()
+            && pipeline.geometry().2.is_none()
+        {
+            let manual = self.st.lock().manual_dims;
+            let (pw, ph) = if let Some(dims) = manual {
+                dims
+            } else if let Some(dims) = crate::display::primary_crtc_size().await {
+                dims
+            } else if let Some(root) = self.deps.display.root_size().await {
+                crate::display::crop_root_for_agent_screen(root, Some(agent))
+            } else {
+                let (w, h, _) = pipeline.geometry();
+                (w, h)
+            };
+            if pw > 0 && ph > 0 {
+                pipeline.set_geometry(pw, ph, Some((0, 0)));
+            }
+        }
         let starting = self.wayland() && !pipeline.is_screen_capturing();
         if starting {
             let (w, h, _) = pipeline.geometry();

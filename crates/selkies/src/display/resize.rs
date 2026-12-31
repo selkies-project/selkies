@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 
 use super::geometry::fit_res;
 use super::x11::{self, on_x11};
@@ -147,7 +147,16 @@ pub async fn resize_display(
         }
         Err(e) => {
             info!(target: "display", "Native RandR resize for '{res_str}' failed ({e}); falling back to xrandr.");
-            xrandr::resize_display_xrandr(res_str, refresh).await
+            let realized = xrandr::resize_display_xrandr(res_str, refresh).await;
+            if let Some((w, h)) = realized {
+                let _ = on_x11(move |x| {
+                    let rects = x.live_user_rects_for_barriers(Some((w, h)));
+                    x.refresh_pointer_barriers(&rects);
+                    Ok(())
+                })
+                .await;
+            }
+            realized
         }
     }
 }
@@ -159,7 +168,16 @@ pub async fn grow_framebuffer(w: i32, h: i32) -> bool {
         Ok(()) => true,
         Err(e) => {
             info!(target: "display", "Native framebuffer grow failed ({e}); using xrandr fallback.");
-            run_xrandr(&["--fb", &format!("{w}x{h}")], "grow framebuffer").await
+            let ok = run_xrandr(&["--fb", &format!("{w}x{h}")], "grow framebuffer").await;
+            if ok {
+                let _ = on_x11(|x| {
+                    let rects = x.live_user_rects_for_barriers(None);
+                    x.refresh_pointer_barriers(&rects);
+                    Ok(())
+                })
+                .await;
+            }
+            ok
         }
     }
 }
@@ -244,6 +262,64 @@ pub async fn retire_displays() {
         warn!(target: "display", "Could not retire the secondary outputs ({e}).");
     }
     super::monitors::clear_selkies_monitors().await;
+}
+
+/// Realize (or tear down, when empty/off) the reserved headless `--agent-screen` RandR output
+/// on X11 startup so the output and `_SELKIES_AGENT_SCREEN` exist before any browser resize.
+pub async fn setup_agent_screen() {
+    x11::mark_server_agent_screen_authoritative();
+    let dims = crate::settings::try_settings().as_deref().and_then(|s| {
+        let raw = s.agent_screen().trim();
+        let parsed = super::geometry::parse_agent_screen_dims(raw);
+        if !raw.is_empty() && parsed.is_none() {
+            warn!(
+                target: "display",
+                "Ignoring invalid --agent-screen={raw:?}; expected WxH (e.g. \"1920x1080\")."
+            );
+        }
+        parsed
+    });
+    match on_x11(move |x| x.configure_agent_screen(dims)).await {
+        Ok(Some((ax, ay, aw, ah))) => {
+            info!(
+                target: "display",
+                "Realized headless agent screen at {aw}x{ah}+{ax}+{ay}."
+            );
+        }
+        Ok(None) => {}
+        Err(e) if dims.is_none() => {
+            debug!(target: "display", "No look at a former agent screen ({e}).");
+        }
+        Err(e @ DisplayError::Connection(_)) => {
+            warn!(target: "display", "Could not configure agent screen ({e}).");
+        }
+        Err(e) => {
+            x11::give_up_agent_screen();
+            warn!(target: "display", "The X server refused --agent-screen, so there is none in this session ({e}).");
+        }
+    }
+}
+
+/// The primary connected output's active CRTC size `(w, h)` on X11 when running in an initialized
+/// X11 server session, or `None` otherwise (including stand-in unit tests).
+pub async fn primary_crtc_size() -> Option<(i32, i32)> {
+    if !x11::is_server_agent_screen_authoritative()
+        || std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
+    {
+        return None;
+    }
+    on_x11(|x| x.primary_crtc_size()).await.ok().flatten()
+}
+
+/// Bounding size `(w, h)` of the user's realized X11 outputs when running in an initialized X11
+/// server session, or `None` otherwise (including stand-in unit tests).
+pub async fn user_extent_size() -> Option<(i32, i32)> {
+    if !x11::is_server_agent_screen_authoritative()
+        || std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
+    {
+        return None;
+    }
+    on_x11(|x| x.user_extent().map(|e| e.user)).await.ok()
 }
 
 /// Drop the retained X connection, for a caller that changed `DISPLAY`.

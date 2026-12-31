@@ -2232,6 +2232,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "agent_screen",
+        kind: Kind::Str,
+        default: "",
+        help: "Size WxH (e.g. \"1920x1080\", rounded down to even) of a dedicated unstreamed display output reserved for background agents, kept separate from the user displays across browser resizes. While active on a non-host X server, it reserves one display slot from max_displays. Currently supported on X11; empty (default) disables it.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "wayland_host_display",
         kind: Kind::Str,
         default: "",
@@ -3933,6 +3947,10 @@ impl Settings {
 
     pub fn computer_use_token(&self) -> &str {
         self.str_value("computer_use_token")
+    }
+
+    pub fn agent_screen(&self) -> &str {
+        self.str_value("agent_screen")
     }
 
     pub fn wayland_host_display(&self) -> &str {

@@ -26,11 +26,12 @@
 //! encodes silence rather than gating it, so the track spans the recording instead of stopping
 //! at every silence. A capture that does not start leaves the recording video-only.
 //!
-//! A screenshot is a PNG of one display by pixelflux: on X11 the root, which holds every
-//! display, with the cursor drawn in; on Wayland the output, with the cursor where the stream
+//! A screenshot is a PNG of one display by pixelflux: on X11 the root (cropped to the user
+//! desktop bounding box when `--agent-screen` is active so the reserved agent screen is
+//! excluded), with the cursor drawn in; on Wayland the output, with the cursor where the stream
 //! draws it into the picture. A display pixelflux does not know is not found; a screenshot it is
-//! too busy for or that timed out is a 503 to retry. A screenshot handed out is on the audit
-//! trail with the role that took it; the refusals are not.
+//! too busy for (including a concurrent resize) or that timed out is a 503 to retry. A
+//! screenshot handed out is on the audit trail with the role that took it; the refusals are not.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -244,6 +245,68 @@ async fn stop_recording_audio(audio: &mut Option<pcmflux::AudioCapture>) {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum ScreenshotTaskError {
+    Capture(pixelflux::Error),
+    Busy,
+    Crop(String),
+}
+
+/// `png`, a picture of a root of the size `root`, cut to the user's displays. One of another
+/// size was taken while the displays changed, and is to be taken again.
+#[cfg(any(target_os = "linux", test))]
+fn crop_to_user_displays(
+    png: &[u8],
+    root: (i32, i32),
+    user: (i32, i32),
+) -> Result<Vec<u8>, ScreenshotTaskError> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| ScreenshotTaskError::Crop(format!("decode screenshot png: {e}")))?;
+    if (i64::from(img.width()), i64::from(img.height())) != (i64::from(root.0), i64::from(root.1)) {
+        return Err(ScreenshotTaskError::Busy);
+    }
+    let (Ok(w), Ok(h)) = (u32::try_from(user.0), u32::try_from(user.1)) else {
+        return Err(ScreenshotTaskError::Crop(format!("displays of {user:?}")));
+    };
+    if w == 0 || h == 0 {
+        return Err(ScreenshotTaskError::Crop(format!("displays of {user:?}")));
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.crop_imm(0, 0, w, h)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| ScreenshotTaskError::Crop(format!("encode cropped screenshot png: {e}")))?;
+    Ok(out.into_inner())
+}
+
+/// A screenshot, on X11 without the agent screen. The displays are read before and after it, and
+/// it is taken again where they changed meanwhile.
+fn capture_screenshot_blocking(output: u32, wayland: bool) -> Result<Vec<u8>, ScreenshotTaskError> {
+    #[cfg(target_os = "linux")]
+    if !wayland {
+        let extent = || {
+            crate::display::x11::user_extent()
+                .map_err(|e| ScreenshotTaskError::Crop(format!("read the displays: {e}")))
+        };
+        for _ in 0..3 {
+            let before = extent()?;
+            let png = pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)?;
+            if extent()? != before {
+                continue;
+            }
+            let Some(at) = before else {
+                return Ok(png);
+            };
+            match crop_to_user_displays(&png, at.root, at.user) {
+                Err(ScreenshotTaskError::Busy) => {}
+                done => return done,
+            }
+        }
+        return Err(ScreenshotTaskError::Busy);
+    }
+    let _ = wayland;
+    pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)
+}
+
 /// `GET /api/screenshot?display=<name>` (module docs).
 pub async fn handle_screenshot(
     State(state): State<Arc<FilesState>>,
@@ -251,7 +314,8 @@ pub async fn handle_screenshot(
     request: Request,
 ) -> Response {
     let display = query_param(request.uri(), "display").unwrap_or_else(|| "primary".to_string());
-    let output = if state.config.wayland && display != "primary" {
+    let wayland = state.config.wayland;
+    let output = if wayland && display != "primary" {
         state
             .hooks
             .lock()
@@ -261,10 +325,11 @@ pub async fn handle_screenshot(
     } else {
         0
     };
-    let shot = tokio::task::spawn_blocking(move || pixelflux::screenshot_png(output)).await;
+    let shot =
+        tokio::task::spawn_blocking(move || capture_screenshot_blocking(output, wayland)).await;
     let png = match shot {
         Ok(Ok(png)) => png,
-        Ok(Err(e)) => {
+        Ok(Err(ScreenshotTaskError::Capture(e))) => {
             log::warn!(target: "server", "Screenshot of display {display:?} refused: {e}");
             let reason = e.to_string();
             if reason.starts_with("Unknown display") || reason == "Screenshot output was removed" {
@@ -278,6 +343,18 @@ pub async fn handle_screenshot(
                 )
                     .into_response();
             }
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "Screenshot failed");
+        }
+        Ok(Err(ScreenshotTaskError::Busy)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                "Screenshot busy",
+            )
+                .into_response();
+        }
+        Ok(Err(ScreenshotTaskError::Crop(e))) => {
+            log::warn!(target: "server", "Screenshot crop for {display:?} failed: {e}");
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Screenshot failed");
         }
         Err(e) => {
@@ -323,5 +400,49 @@ mod tests {
             "a traversal past a directory that does not exist yet, which would lead out once it does"
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn screenshot_crop_excludes_agent_screen_rectangle() {
+        let mut img = image::RgbaImage::from_pixel(200, 120, image::Rgba([0, 0, 255, 255]));
+        // Paint the agent-screen rectangle (starting at 100 + 8 = 108, 60 + 8 = 68) red.
+        for y in 68..120 {
+            for x in 108..200 {
+                img.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let Ok(cropped_bytes) = crop_to_user_displays(&png, (200, 120), (100, 60)) else {
+            panic!("a picture of the root is cut");
+        };
+        let cropped = image::load_from_memory_with_format(&cropped_bytes, image::ImageFormat::Png)
+            .expect("decode cropped")
+            .to_rgba8();
+        assert_eq!(cropped.dimensions(), (100, 60));
+        assert!(
+            cropped
+                .pixels()
+                .all(|p| *p == image::Rgba([0, 0, 255, 255])),
+            "cropped screenshot must exclude the agent screen"
+        );
+
+        assert!(
+            matches!(
+                crop_to_user_displays(&png, (300, 200), (100, 60)),
+                Err(ScreenshotTaskError::Busy)
+            ),
+            "a picture of another root is taken again"
+        );
+        assert!(
+            matches!(
+                crop_to_user_displays(&png, (200, 120), (0, 60)),
+                Err(ScreenshotTaskError::Crop(_))
+            ),
+            "without a display there is no picture"
+        );
     }
 }

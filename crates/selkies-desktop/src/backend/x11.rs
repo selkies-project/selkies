@@ -67,6 +67,7 @@ x11rb::atom_manager! {
         _NET_WM_STRUT,
         _NET_WM_STRUT_PARTIAL,
         _NET_WM_ICON_GEOMETRY,
+        _SELKIES_AGENT_SCREEN,
         TARGETS,
         XdndAware,
         XdndEnter,
@@ -262,6 +263,8 @@ pub struct X11Backend {
     notifications: Option<X11Surface>,
     /// The stack's logical size and top offset while it is shown.
     notify_place: Option<(i32, i32, i32)>,
+    /// Whether a validated `_SELKIES_AGENT_SCREEN` rectangle was active on the last monitor read.
+    has_agent_screen: bool,
 }
 
 impl X11Backend {
@@ -381,6 +384,7 @@ impl X11Backend {
             xdnd_offer: None,
             notifications: None,
             notify_place: None,
+            has_agent_screen: false,
         };
         let _ = backend.conn.randr_select_input(
             root,
@@ -465,9 +469,26 @@ impl X11Backend {
         }
     }
 
-    /// Reads the RandR monitors, the primary first, falling back to the whole
-    /// screen when the server reports none.
-    fn read_monitors(&self) -> Vec<Rect> {
+    /// Reads `_SELKIES_AGENT_SCREEN` (`CARDINAL[4]` = `[x, y, w, h]`) from the root window,
+    /// strictly holding it to valid root screen bounds so no untrusted X11 client can stretch
+    /// or hide desktop surfaces outside what is physically possible.
+    fn read_agent_screen(&self) -> Option<Rect> {
+        let reply = self.property(
+            self.root,
+            self.atoms._SELKIES_AGENT_SCREEN,
+            xproto::AtomEnum::CARDINAL.into(),
+            4,
+        )?;
+        let vals: Vec<u32> = reply.value32()?.collect();
+        validate_agent_screen_rect(&vals, self.screen_w, self.screen_h)
+    }
+
+    /// Reads the RandR monitors, the primary first, excluding the headless agent monitor
+    /// matched by `_SELKIES_AGENT_SCREEN`, and falling back to the whole screen when the server
+    /// reports none.
+    fn read_monitors(&mut self) -> Vec<Rect> {
+        let agent_rect = self.read_agent_screen();
+        self.has_agent_screen = agent_rect.is_some();
         let mut monitors: Vec<(bool, Rect)> = self
             .conn
             .randr_get_monitors(self.root, true)
@@ -478,16 +499,15 @@ impl X11Backend {
                     .monitors
                     .iter()
                     .filter(|m| m.width > 0 && m.height > 0)
-                    .map(|m| {
-                        (
-                            m.primary,
-                            Rect::new(
-                                i32::from(m.x),
-                                i32::from(m.y),
-                                i32::from(m.width),
-                                i32::from(m.height),
-                            ),
-                        )
+                    .filter_map(|m| {
+                        let rect = Rect::new(
+                            i32::from(m.x),
+                            i32::from(m.y),
+                            i32::from(m.width),
+                            i32::from(m.height),
+                        );
+                        let is_agent = is_agent_monitor(m.primary, rect, agent_rect);
+                        (!is_agent).then_some((m.primary, rect))
                     })
                     .collect()
             })
@@ -500,12 +520,21 @@ impl X11Backend {
         rects
     }
 
+    /// Recomputes monitor assignments for every tracked toplevel window.
+    fn sync_all_displays(&mut self) {
+        let windows: Vec<xproto::Window> = self.toplevels.keys().copied().collect();
+        for window in windows {
+            self.sync_display(window);
+        }
+    }
+
     /// Reads the monitors again after a RandR change and lays the windows out
     /// when they moved.
     fn sync_monitors(&mut self) {
         let monitors = self.read_monitors();
         if monitors != self.monitors {
             self.monitors = monitors;
+            self.sync_all_displays();
             self.apply_geometry();
         }
     }
@@ -526,8 +555,27 @@ impl X11Backend {
             .first()
             .copied()
             .unwrap_or(Rect::new(0, 0, self.screen_w, self.screen_h));
-        let logical_w = (self.screen_w + s - 1) / s;
-        let logical_h = (self.screen_h + s - 1) / s;
+        let (desk_w, desk_h) = if self.has_agent_screen && !self.monitors.is_empty() {
+            let max_r = self
+                .monitors
+                .iter()
+                .map(Rect::right)
+                .max()
+                .unwrap_or(self.screen_w)
+                .clamp(1, self.screen_w);
+            let max_b = self
+                .monitors
+                .iter()
+                .map(Rect::bottom)
+                .max()
+                .unwrap_or(self.screen_h)
+                .clamp(1, self.screen_h);
+            (max_r, max_b)
+        } else {
+            (self.screen_w, self.screen_h)
+        };
+        let logical_w = (desk_w + s - 1) / s;
+        let logical_h = (desk_h + s - 1) / s;
         let panel_h = (primary.h + s - 1) / s;
 
         let panel_y = if self.panel_top {
@@ -543,14 +591,7 @@ impl X11Backend {
             primary.w,
             panel_h * s,
         );
-        set_fixed_geometry(
-            &self.conn,
-            self.desktop.window,
-            0,
-            0,
-            self.screen_w,
-            self.screen_h,
-        );
+        set_fixed_geometry(&self.conn, self.desktop.window, 0, 0, desk_w, desk_h);
         self.update_struts(self.panel.window, primary);
         self.place_bars();
         for (surface, rects) in self.task_rects.clone() {
@@ -568,7 +609,7 @@ impl X11Backend {
         // changed, and an expose of a moved panel is drawn from them.
         for (surface, width, height) in [
             (&mut self.panel, primary.w, panel_h * s),
-            (&mut self.desktop, self.screen_w, self.screen_h),
+            (&mut self.desktop, desk_w, desk_h),
         ] {
             if surface.width != width || surface.height != height {
                 surface.resize(&self.conn, width, height);
@@ -1876,6 +1917,10 @@ impl X11Backend {
                 || event.atom == self.atoms._NET_CURRENT_DESKTOP
             {
                 self.sync_desktops();
+            } else if event.atom == self.atoms._SELKIES_AGENT_SCREEN {
+                self.monitors = self.read_monitors();
+                self.sync_all_displays();
+                self.apply_geometry();
             } else if event.atom == u32::from(xproto::AtomEnum::RESOURCE_MANAGER) {
                 let (_arrow, hand, drag) = load_cursors(&self.conn, self.screen);
                 let mut old = [None, None];
@@ -2126,7 +2171,11 @@ impl X11Backend {
                 {
                     self.screen_w = i32::from(e.width);
                     self.screen_h = i32::from(e.height);
-                    self.monitors = self.read_monitors();
+                    let monitors = self.read_monitors();
+                    if monitors != self.monitors {
+                        self.monitors = monitors;
+                        self.sync_all_displays();
+                    }
                     self.apply_geometry();
                 } else if let SurfaceId::Window(id) = self.surface_of(e.window)
                     && let Some(window) = self.windows.iter_mut().find(|w| w.id == id)
@@ -2747,6 +2796,26 @@ impl Drop for X11Backend {
     }
 }
 
+/// Validates `_SELKIES_AGENT_SCREEN` (`CARDINAL[4]` = `[x, y, w, h]`) against the root
+/// screen bounds `(screen_w, screen_h)`. Any X11 client on the display can write root properties,
+/// so out-of-bounds, negative, zero-sized, or overflowing values are rejected.
+fn validate_agent_screen_rect(vals: &[u32], screen_w: i32, screen_h: i32) -> Option<Rect> {
+    if vals.len() < 4 || screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    let x = i32::try_from(vals[0]).ok()?;
+    let y = i32::try_from(vals[1]).ok()?;
+    let w = i32::try_from(vals[2]).ok()?;
+    let h = i32::try_from(vals[3]).ok()?;
+    (w >= 2
+        && h >= 2
+        && x >= 0
+        && y >= 0
+        && x.saturating_add(w) <= screen_w
+        && y.saturating_add(h) <= screen_h)
+        .then_some(Rect::new(x, y, w, h))
+}
+
 /// Parses an X11 `WM_CLASS` property (`instance\0class\0`) into `(instance, class)`.
 /// When only one non-empty string is present it is returned as `class` with an empty `instance`.
 fn parse_wm_class(value: &[u8]) -> (String, String) {
@@ -2764,6 +2833,12 @@ fn parse_wm_class(value: &[u8]) -> (String, String) {
     } else {
         (instance, class)
     }
+}
+
+/// Whether a RandR monitor `rect` matches the validated `_SELKIES_AGENT_SCREEN` rectangle and
+/// should be excluded from desktop surfaces (never excluding the primary monitor or `(0, 0)`).
+fn is_agent_monitor(primary: bool, rect: Rect, agent_rect: Option<Rect>) -> bool {
+    !primary && agent_rect.is_some_and(|ar| ar == rect && (ar.x > 0 || ar.y > 0))
 }
 
 #[cfg(test)]
@@ -3055,5 +3130,109 @@ mod tests {
                 .any(|e| matches!(e, Event::KeyboardLeave { .. } | Event::KeyboardEnter { .. })),
             "ungrabbing keyboard emitted focus events: {ungrab_events:?}"
         );
+    }
+
+    #[test]
+    fn validates_agent_screen_root_property_bounds() {
+        assert_eq!(
+            validate_agent_screen_rect(&[1928, 1088, 1920, 1080], 3848, 2168),
+            Some(Rect::new(1928, 1088, 1920, 1080))
+        );
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 1920], 3848, 2168), None);
+        assert_eq!(
+            validate_agent_screen_rect(&[1928, 1088, 1920, 1080], 0, 2168),
+            None
+        );
+        assert_eq!(
+            validate_agent_screen_rect(&[u32::MAX, 0, 1920, 1080], 3848, 2168),
+            None
+        );
+        assert_eq!(
+            validate_agent_screen_rect(&[0, u32::MAX, 1920, 1080], 3848, 2168),
+            None
+        );
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 0, 1080], 3848, 2168), None);
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 1, 1080], 3848, 2168), None);
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 1920, 0], 3848, 2168), None);
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 1920, 1], 3848, 2168), None);
+        assert_eq!(
+            validate_agent_screen_rect(&[i32::MAX as u32, 0, 100, 100], 3848, 2168),
+            None
+        );
+        assert_eq!(
+            validate_agent_screen_rect(&[1929, 1088, 1920, 1080], 3848, 2168),
+            None
+        );
+        assert_eq!(
+            validate_agent_screen_rect(&[1928, 1089, 1920, 1080], 3848, 2168),
+            None
+        );
+    }
+
+    #[test]
+    fn agent_screen_property_bounds_enforced_on_x11_root() {
+        let (_server, display) = xvfb();
+        let (ctrl, screen) = RustConnection::connect(Some(&display)).expect("connect");
+        let root = ctrl.setup().roots[screen].root;
+        let prop_atom = ctrl
+            .intern_atom(false, b"_SELKIES_AGENT_SCREEN")
+            .expect("atom")
+            .reply()
+            .expect("atom")
+            .atom;
+
+        let stamp = |words: &[u32]| {
+            ctrl.change_property32(
+                xproto::PropMode::REPLACE,
+                root,
+                prop_atom,
+                xproto::AtomEnum::CARDINAL,
+                words,
+            )
+            .expect("stamp")
+            .check()
+            .expect("stamp");
+        };
+
+        // Malformed / out-of-bounds property on root before backend connects is ignored.
+        stamp(&[600, 500, 900, 900]);
+        let mut backend = X11Backend::connect_display(Some(&display)).expect("backend connect");
+        assert_eq!(backend.read_agent_screen(), None);
+        assert_eq!((backend.desktop.width, backend.desktop.height), (1024, 768));
+
+        // Negative-when-cast and overflow properties are rejected on PropertyNotify too.
+        stamp(&[u32::MAX, 0, 100, 100]);
+        backend.conn.sync().expect("sync");
+        let _ = backend.dispatch(true).expect("dispatch");
+        assert_eq!(backend.read_agent_screen(), None);
+
+        // In-bounds property is accepted and cleared again when deleted.
+        stamp(&[512, 384, 512, 384]);
+        backend.conn.sync().expect("sync");
+        let _ = backend.dispatch(true).expect("dispatch");
+        assert_eq!(backend.read_agent_screen(), Some(Rect::new(512, 384, 512, 384)));
+
+        ctrl.delete_property(root, prop_atom)
+            .expect("delete")
+            .check()
+            .expect("delete");
+        backend.conn.sync().expect("sync");
+        let _ = backend.dispatch(true).expect("dispatch");
+        assert_eq!(backend.read_agent_screen(), None);
+    }
+
+    #[test]
+    fn excludes_anchored_agent_monitor_at_zero_y() {
+        let anchored = Rect::new(7688, 0, 1920, 1080);
+        assert!(is_agent_monitor(false, anchored, Some(anchored)));
+        assert!(!is_agent_monitor(true, anchored, Some(anchored)));
+
+        let vertical = Rect::new(0, 1088, 1920, 1080);
+        assert!(is_agent_monitor(false, vertical, Some(vertical)));
+
+        let origin = Rect::new(0, 0, 1920, 1080);
+        assert!(!is_agent_monitor(false, origin, Some(origin)));
+        assert!(!is_agent_monitor(false, origin, Some(anchored)));
+        assert!(!is_agent_monitor(false, anchored, None));
     }
 }

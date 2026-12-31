@@ -2433,6 +2433,18 @@ impl WsService {
             if bounded && s.max_displays() < 2 {
                 return (false, display_refusal(1));
             }
+            if !s.wayland().on
+                && !self.deps.display.host_monitors()
+                && crate::display::active_agent_screen_rect(
+                    false,
+                    false,
+                    self.deps.display.remote(),
+                )
+                .is_some()
+                && self.display_limit() < 2
+            {
+                return (false, display_refusal(1));
+            }
             if !s.wayland().on {
                 return (true, String::new());
             }
@@ -2956,10 +2968,43 @@ impl WsService {
                 _ => None,
             };
         }
+        if self.deps.display.host_monitors() || self.deps.display.remote() {
+            return self
+                .deps
+                .display
+                .current_root_size()
+                .await
+                .filter(|(w, h)| *w > 0 && *h > 0);
+        }
+        self.x11_primary_bounds().await
+    }
+
+    /// Active realized local-X11 `--agent-screen` rectangle `(x, y, w, h)`, `None` on Wayland,
+    /// host monitors, remote machines, or when no agent screen is realized.
+    fn agent_screen_rect(&self) -> Option<crate::display::Rect> {
+        crate::display::active_agent_screen_rect(
+            Self::is_wayland(),
+            self.deps.display.host_monitors(),
+            self.deps.display.remote(),
+        )
+    }
+
+    /// Primary display's own `(w, h)` on X11, cropped of any `--agent-screen` extension so
+    /// single-display captures never adopt the union root framebuffer.
+    async fn x11_primary_bounds(&self) -> Option<(i32, i32)> {
+        let agent = self.agent_screen_rect();
+        if agent.is_some()
+            && let Some((pw, ph)) = crate::display::primary_crtc_size().await
+            && pw > 0
+            && ph > 0
+        {
+            return Some((pw, ph));
+        }
         self.deps
             .display
             .current_root_size()
             .await
+            .map(|root| crate::display::crop_root_for_agent_screen(root, agent))
             .filter(|(w, h)| *w > 0 && *h > 0)
     }
 
@@ -5095,7 +5140,7 @@ impl WsService {
                     (st.seeds.display_width, st.seeds.display_height)
                 };
                 if !Self::is_wayland() {
-                    match self.deps.display.current_root_size().await {
+                    match self.x11_primary_bounds().await {
                         Some((cw, ch)) => (w, h) = (cw, ch),
                         None => {
                             warn!(target: "ws", "Viewer capture: desktop geometry query failed; using {w}x{h}.")
@@ -5796,6 +5841,8 @@ impl WsService {
 
     /// X11: the server is the authority: a driver can refuse the size and leave the root as it
     /// was, and a region outside the root grabs garbage. Displays that cannot fit are dropped.
+    /// When `--agent-screen` is active, layouts are clamped against the live user-output extent
+    /// (`clamp_w`x`clamp_h`) rather than the agent-extended root framebuffer (`rw`x`rh`).
     async fn clamp_to_realized_root(
         &self,
         layouts: &mut Layouts,
@@ -5809,22 +5856,34 @@ impl WsService {
             .display
             .read_realized_root((*total_w, *total_h))
             .await;
-        if (rw, rh) == (*total_w, *total_h) {
+        let agent = self.agent_screen_rect();
+        let (clamp_w, clamp_h) = if agent.is_some()
+            && let Some((uw, uh)) = crate::display::user_extent_size()
+                .await
+                .filter(|&(w, h)| w > 0 && h > 0)
+        {
+            (uw, uh)
+        } else {
+            crate::display::crop_root_for_agent_screen((rw, rh), agent)
+        };
+        if (clamp_w, clamp_h) == (*total_w, *total_h)
+            || (agent.is_some() && clamp_w >= *total_w && clamp_h >= *total_h)
+        {
             return;
         }
-        warn!(target: "ws", "Realized screen size {rw}x{rh} differs from target {total_w}x{total_h}; clamping display layouts to it.");
+        warn!(target: "ws", "Realized screen size {rw}x{rh} differs from target {total_w}x{total_h}; clamping display layouts to {clamp_w}x{clamp_h}.");
         let offsets = layouts.clone();
-        let fit = reconcile_realized_layout(layouts, rw, rh);
+        let fit = reconcile_realized_layout(layouts, clamp_w, clamp_h);
         if fit.reanchored {
             let was = offsets.get(PRIMARY_DISPLAY).copied().unwrap_or_default();
-            error!(target: "ws", "Primary at +{}+{} does not fit the realized {rw}x{rh} root; re-anchored at the origin.", was.x, was.y);
+            error!(target: "ws", "Primary at +{}+{} does not fit the realized {clamp_w}x{clamp_h} bound (root {rw}x{rh}); re-anchored at the origin.", was.x, was.y);
             if keep.remove(PRIMARY_DISPLAY) {
                 self.stop_capture_for_display(PRIMARY_DISPLAY).await;
             }
         }
         for did in &fit.dropped {
             let was = offsets.get(did).copied().unwrap_or_default();
-            error!(target: "ws", "Display '{did}' at +{}+{} does not fit the realized {rw}x{rh} root; dropping it. The X server must allow a framebuffer covering all displays (e.g. a larger Xvfb -screen) for extended layouts.", was.x, was.y);
+            error!(target: "ws", "Display '{did}' at +{}+{} does not fit the realized {clamp_w}x{clamp_h} bound (root {rw}x{rh}); dropping it. The X server must allow a framebuffer covering all displays (e.g. a larger Xvfb -screen) for extended layouts.", was.x, was.y);
             keep.remove(did);
             self.drop_display(
                 did,
@@ -5867,11 +5926,11 @@ impl WsService {
                 }
             }
         }
-        (*total_w, *total_h) = (rw, rh);
+        (*total_w, *total_h) = (clamp_w, clamp_h);
         if !fit.dropped.is_empty() || fit.reanchored || !fit.clamped.is_empty() {
             self.deps
                 .display
-                .apply_extended_layout(layouts, rw, rh, fps)
+                .apply_extended_layout(layouts, clamp_w, clamp_h, fps)
                 .await;
         }
     }
@@ -6798,4 +6857,49 @@ pub(crate) fn announcement(kind: &str, payload: Json) -> String {
     };
     fields.insert("type".to_string(), Json::String(kind.to_string()));
     Json::Object(fields).to_string()
+}
+
+#[cfg(test)]
+mod agent_screen_tests {
+    use super::*;
+    use crate::ws::testkit::Rig;
+
+    #[tokio::test]
+    async fn agent_screen_crops_ws_single_display_and_viewer_captures() {
+        if crate::http::testing::rerun_alone(
+            "ws::server::agent_screen_tests::agent_screen_crops_ws_single_display_and_viewer_captures",
+        ) {
+            return;
+        }
+        let rig = Rig::new();
+        settings_mut().set_str("agent_screen", "1920x1080".into());
+        crate::display::set_agent_screen_rect(Some((7688, 0, 1920, 1080)));
+        // Simulate an X11 root of 9608x1080 (anchored agent at (7688, 0) + 1920x1080).
+        *rig.display.root.lock() = Some((9608, 1080));
+
+        let ok = rig.service.ensure_viewer_capture().await;
+        crate::display::set_agent_screen_rect(None);
+        assert!(ok);
+        let primary_layout = rig
+            .service
+            .st
+            .lock()
+            .layouts
+            .get(PRIMARY_DISPLAY)
+            .copied()
+            .expect("primary layout");
+        assert_eq!(primary_layout, Layout::new(0, 0, 7680, 1080));
+        let cap = rig.captures.of(PRIMARY_DISPLAY).expect("primary capture");
+        let started = cap.starts.lock().last().cloned().expect("capture settings");
+        assert_eq!(
+            (
+                started.capture_x,
+                started.capture_y,
+                started.width,
+                started.height,
+                started.auto_adjust_screen_capture_size,
+            ),
+            (0, 0, 7680, 1080, false)
+        );
+    }
 }

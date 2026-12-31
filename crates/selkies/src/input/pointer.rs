@@ -360,6 +360,10 @@ impl PointerTracker {
 
 /// A display's point in the combined layout: offset by the display's origin, the primary's when
 /// `display_id` is empty; None for a display the layout does not hold.
+///
+/// When `--agent-screen` is active, points that land outside every user display are clamped to the
+/// nearest user display so absolute pointer/pen/touch injection never crosses the dead zone onto
+/// the agent screen while still permitting cross-display drags between user displays.
 pub fn layout_point(x: i32, y: i32, display_id: &str, layouts: &Layouts) -> Option<(i32, i32)> {
     let lookup = if display_id.is_empty() {
         crate::core::PRIMARY_DISPLAY
@@ -371,7 +375,43 @@ pub fn layout_point(x: i32, y: i32, display_id: &str, layouts: &Layouts) -> Opti
         None if !layouts.is_empty() && lookup != crate::core::PRIMARY_DISPLAY => return None,
         None => (0, 0),
     };
-    Some((x.saturating_add(ox), y.saturating_add(oy)))
+    let (rx, ry) = (x.saturating_add(ox), y.saturating_add(oy));
+    let Some(agent) = crate::display::agent_screen_rect() else {
+        return Some((rx, ry));
+    };
+    if layouts.is_empty() {
+        let end = agent.x - crate::display::AGENT_SCREEN_DEAD_ZONE;
+        if end > 0 {
+            return Some((rx.min(end - 1), ry));
+        }
+        return Some((rx, ry));
+    }
+    let inside_user = layouts.values().any(|l| {
+        l.w > 0
+            && l.h > 0
+            && rx >= l.x
+            && rx < l.x.saturating_add(l.w)
+            && ry >= l.y
+            && ry < l.y.saturating_add(l.h)
+    });
+    if inside_user {
+        return Some((rx, ry));
+    }
+    let clamped = layouts
+        .values()
+        .filter(|l| l.w > 0 && l.h > 0)
+        .map(|l| {
+            let cx = rx.clamp(l.x, l.x.saturating_add(l.w - 1));
+            let cy = ry.clamp(l.y, l.y.saturating_add(l.h - 1));
+            let dist =
+                i64::from(rx.saturating_sub(cx)).pow(2) + i64::from(ry.saturating_sub(cy)).pow(2);
+            (dist, cx, cy)
+        })
+        .min_by_key(|&(dist, _, _)| dist);
+    match clamped {
+        Some((_, cx, cy)) => Some((cx, cy)),
+        None => Some((rx, ry)),
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +433,39 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn layout_point_clamps_outside_user_displays_when_agent_screen_active() {
+        if crate::http::testing::rerun_alone(
+            "input::pointer::tests::layout_point_clamps_outside_user_displays_when_agent_screen_active",
+        ) {
+            return;
+        }
+        let l = layouts(&[
+            ("primary", 0, 0, 1920, 1080),
+            ("display2", 1920, 0, 1280, 720),
+        ]);
+        // Without an agent screen, cross-display and saturating coordinates pass through.
+        crate::display::set_agent_screen_rect(None);
+        assert_eq!(layout_point(2050, 500, "primary", &l), Some((2050, 500)));
+
+        // With an agent screen active, drags across user displays still work, while points
+        // outside the user union (including toward the agent screen) clamp back onto user space.
+        crate::display::set_agent_screen_rect(Some((7688, 0, 1920, 1080)));
+        assert_eq!(layout_point(-10, -5, "primary", &l), Some((0, 0)));
+        assert_eq!(layout_point(2050, 500, "primary", &l), Some((2050, 500)));
+        assert_eq!(layout_point(7700, 200, "primary", &l), Some((3199, 200)));
+        assert_eq!(layout_point(1500, 900, "display2", &l), Some((3199, 719)));
+        assert_eq!(layout_point(10, 20, "missing", &l), None);
+        // Empty layouts (single primary fallback) still clamp horizontally before the dead zone.
+        let empty = Layouts::new();
+        assert_eq!(
+            layout_point(7680, 200, "primary", &empty),
+            Some((7679, 200))
+        );
+        assert_eq!(layout_point(100, 200, "primary", &empty), Some((100, 200)));
+        crate::display::set_agent_screen_rect(None);
     }
 
     /// A caret is told in the pixels of the display it lies on, and its absence as `none`.

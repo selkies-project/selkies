@@ -378,18 +378,20 @@ pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
 /// The mask of what `view` has on `display_id`: each window with its frame, as far as it
 /// shows, the popups and menus, and the room the panel has for itself.
 fn view_chop(view: &DesktopView, display_id: &str) -> Option<Vec<u8>> {
+    let agent_rect = crate::display::agent_screen_rect();
+    let mut user_outputs = view.outputs.iter().filter(|o| agent_rect != Some(o.rect));
     let output_index = display_id
         .strip_prefix("display")
         .and_then(|s| s.parse::<usize>().ok())
         .and_then(|n| n.checked_sub(1))
         .unwrap_or(0);
     let output = if display_id == PRIMARY_DISPLAY {
-        view.outputs
-            .iter()
+        user_outputs
+            .clone()
             .find(|o| o.primary)
-            .or_else(|| view.outputs.first())?
+            .or_else(|| user_outputs.next())?
     } else {
-        view.outputs.get(output_index)?
+        user_outputs.nth(output_index)?
     };
     let scale = if output.scale.is_finite() && output.scale > 0.0 {
         output.scale
@@ -844,5 +846,37 @@ mod tests {
             assert_eq!(serde_json::from_str::<WmAction>(json).unwrap(), action);
         }
         assert!(serde_json::from_str::<WmAction>(r#"{"action":"close","data":7}"#).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn view_chop_skips_reserved_agent_output() {
+        if crate::http::testing::rerun_alone(
+            "seamless::tests::view_chop_skips_reserved_agent_output",
+        ) {
+            return;
+        }
+        let agent_rect = Rect::new(3208, 1088, 1920, 1080);
+        let output = |id: u32, rect: Rect, primary: bool| OutputInfo {
+            id,
+            rect,
+            workarea: rect,
+            scale: 1.0,
+            primary,
+        };
+        let view = DesktopView {
+            outputs: vec![
+                output(0, Rect::new(0, 0, 1920, 1080), true),
+                output(1, Rect::new(1920, 0, 1280, 720), false),
+                output(2, agent_rect, false),
+                output(3, Rect::new(3200, 0, 1024, 768), false),
+            ],
+            ..DesktopView::default()
+        };
+        crate::display::set_agent_screen_rect(Some((3208, 1088, 1920, 1080)));
+        let wire = view_chop(&view, "display3").expect("display3 mask");
+        crate::display::set_agent_screen_rect(None);
+        let mask = pixelflux::chop::ChopMask::decode(&wire).expect("valid mask");
+        assert_eq!((mask.width(), mask.height()), (1024, 768));
     }
 }

@@ -69,7 +69,7 @@ const INFLATED: usize = 1 << 20;
 
 /// Whether `valid_display_id` is asked for by `types`.
 pub fn valid_display_id(id: &str) -> bool {
-    (1..=32).contains(&id.len())
+    selkies_rtc::signaling::valid_display_id(id)
 }
 
 /// The parts of `data`, each behind a byte that says what it is and one that says how long.

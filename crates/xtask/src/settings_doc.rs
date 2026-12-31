@@ -158,6 +158,7 @@ const SECTIONS: &[Section] = &[
             "vnc_weak_login",
             "computer_use_bind",
             "computer_use_token",
+            "agent_screen",
         ],
     },
     Section {

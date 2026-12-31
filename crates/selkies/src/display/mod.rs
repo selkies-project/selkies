@@ -112,10 +112,12 @@ pub use capture::{
 };
 pub use dpi::{applied_dpi, desktop_dpi, restore_dpi, set_cursor_size, set_dpi};
 pub use geometry::{
-    DPI_FOLLOWS_PRIMARY, RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
-    cursor_size_for_dpi, dpi_fixed, extended_layout, fit_res, is_duplicate_layout, layout_extent,
-    layouts_literal, output_layout_stage, parse_resize_dims, reconcile_realized_layout,
-    window_moves,
+    AGENT_DISPLAY_ID, AGENT_SCREEN_DEAD_ZONE, AGENT_SCREEN_MAX_ROOT, DPI_FOLLOWS_PRIMARY,
+    RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
+    compute_agent_screen_placement, crop_root_for_agent_screen, cursor_size_for_dpi, dpi_fixed,
+    extended_layout, fit_res, is_duplicate_layout, layout_extent, layouts_literal,
+    outer_edge_barriers, output_layout_stage, parse_agent_screen_dims, parse_resize_dims,
+    reconcile_realized_layout, select_agent_output, validate_agent_screen_prop, window_moves,
 };
 pub use monitors::{
     MultiMonitorWindowManager, announce_monitor_change, apply_monitor_layout,
@@ -125,8 +127,8 @@ pub use monitors::{
 pub use monitors::{WindowSnapshot, follow_display_moves, window_snapshot};
 pub use resize::{
     ResolutionInfo, apply_extended_layout, apply_output_layout, get_new_res, grow_framebuffer,
-    has_pluggable_outputs, read_realized_root, refresh_output_mode, resize_display,
-    retire_displays,
+    has_pluggable_outputs, primary_crtc_size, read_realized_root, refresh_output_mode,
+    resize_display, retire_displays, setup_agent_screen, user_extent_size,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
 
@@ -165,7 +167,12 @@ pub fn displays_without_monitor<'a>(
 pub fn display_limit(host: Option<usize>, monitors: bool) -> usize {
     let s = crate::settings::settings();
     let configured = usize::try_from(s.max_displays()).unwrap_or(1);
-    limit_of(configured, s.was_provided("max_displays"), host, monitors)
+    let limit = limit_of(configured, s.was_provided("max_displays"), host, monitors);
+    if !monitors && agent_screen_rect().is_some() {
+        limit.saturating_sub(1).max(1)
+    } else {
+        limit
+    }
 }
 
 /// [`display_limit`] of the setting's value and whether the operator gave it. A Windows host of
@@ -199,11 +206,12 @@ pub fn admit_display<'a>(
     present: impl Iterator<Item = &'a String>,
     limit: usize,
 ) -> Result<(), String> {
+    let effective_limit = limit.max(1);
     let others: BTreeSet<&String> = present
         .filter(|id| *id != crate::core::PRIMARY_DISPLAY && *id != asked)
         .collect();
-    if others.len() + 2 > limit {
-        return Err(display_refusal(limit));
+    if others.len() + 2 > effective_limit {
+        return Err(display_refusal(effective_limit));
     }
     Ok(())
 }
@@ -247,6 +255,31 @@ pub fn realized_line(wayland: bool, display_id: &str, (w, h, scale): (i32, i32, 
 
 /// A display's rectangle, `(x, y, w, h)` in root coordinates.
 pub type Rect = (i32, i32, i32, i32);
+
+static AGENT_SCREEN_RECT: std::sync::Mutex<Option<pixelflux::wm::Rect>> =
+    std::sync::Mutex::new(None);
+
+/// Active dedicated agent screen rectangle in root/layout pixel coordinates, if realized
+/// in this process.
+pub fn agent_screen_rect() -> Option<pixelflux::wm::Rect> {
+    *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Active realized local-X11 `--agent-screen` rectangle `(x, y, w, h)`, `None` on Wayland,
+/// host monitors, remote sessions, or when no agent screen is realized.
+pub fn active_agent_screen_rect(wayland: bool, host_monitors: bool, remote: bool) -> Option<Rect> {
+    if wayland || host_monitors || remote {
+        return None;
+    }
+    agent_screen_rect().map(|r| (r.x, r.y, r.w, r.h))
+}
+
+/// Update the in-process active agent screen rectangle.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn set_agent_screen_rect(rect: Option<Rect>) {
+    *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
+        rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
+}
 
 /// One display's rectangle in an extended layout, as the transports keep it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -435,5 +468,21 @@ mod tests {
             realized_line(false, "display2", (800, 600, 1.0)),
             "Remote realized geometry for 'display2': 800x600 @ scale 1"
         );
+    }
+
+    #[test]
+    fn agent_screen_reduces_non_host_display_limit_consistently() {
+        if crate::http::testing::rerun_alone(
+            "display::tests::agent_screen_reduces_non_host_display_limit_consistently",
+        ) {
+            return;
+        }
+        crate::ws::testkit::settings_installed();
+        set_agent_screen_rect(Some((1928, 1088, 1920, 1080)));
+        let limit = display_limit(None, false);
+        set_agent_screen_rect(None);
+        assert_eq!(limit, 3);
+        let present = ["primary", "display2", "display3"].map(String::from);
+        assert!(admit_display("display4", present.iter(), limit).is_err());
     }
 }
