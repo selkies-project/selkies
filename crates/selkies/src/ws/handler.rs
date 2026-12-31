@@ -963,17 +963,21 @@ impl Connection {
             });
             let earlier =
                 stamp.is_some_and(|(_, received)| self.client.names_an_earlier_frame(received));
-            let (land, kept) = {
+            let (land, kept, owed) = {
                 let mut state = link.lock();
                 if earlier {
                     state.note_earlier_ack(frame_id);
                 } else {
                     state.note_ack_held_back(frame_id, held_ms, back_ms, now());
                 }
-                (state.sounding.land_due, state.take_kept())
+                let owed = state.answer_owed(now()).is_some();
+                (state.sounding.land_due, state.take_kept(), owed)
             };
             if let Some(kbps) = kept {
                 self.service.start_at_kept(&display_id, kbps);
+            }
+            if owed {
+                self.service.retarget_capture(&display_id);
             }
             if land {
                 self.service.land_sounding(&display_id, &link).await;

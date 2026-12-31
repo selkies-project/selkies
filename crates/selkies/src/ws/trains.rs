@@ -34,6 +34,11 @@
 //! doubles the wait for the next, until a cut starts it over, but for a climb the last reading
 //! holds back.
 //!
+//! The rate a queue cut a target from is asked for apart from those runs, once the queue is gone
+//! (`DisplayLink::owe`): two segments first ([`TrainRun::asks`]), then what a transport sends at
+//! once, which a path that carries the rate passes in a few milliseconds. That it carried it a
+//! moment ago stands in for the length a run of the others needs.
+//!
 //! The trains only allow the climb: the target still rises on what the path sustains, and the
 //! next run waits [`PathTrains::QUIET_S`], doubling to [`PathProbe::QUIET_MAX_S`] until a target
 //! reaches the ceiling.
@@ -51,6 +56,8 @@ pub struct TrainRun {
     most: usize,
     /// The bytes and span, in s, of the last train the path did not spread.
     passed: (usize, f64),
+    /// Whether it asks for a rate (`asks`), and not for what a burst allowance hides.
+    asks: bool,
 }
 
 /// What a run does once a train is in.
@@ -74,7 +81,37 @@ pub struct TrainEnd {
     whole: bool,
 }
 
+impl TrainEnd {
+    /// The rate the run's last train crossed at, in kbps, where the path spread none.
+    pub fn crossed_kbps(&self) -> Option<f64> {
+        (!self.spread).then(|| self.bytes as f64 / 125.0 / self.span_s)
+    }
+}
+
 impl TrainRun {
+    /// The first train that asks a path for a rate (`asks`), two segments; how long the longest
+    /// stands at that rate; the share of the rate it has to cross at, and how much later its end
+    /// may come for a path that delivers unevenly, or a frame between its two pings.
+    pub const ASK_LEAST: usize = 2 * 1448;
+    pub const ASK_S: f64 = 0.02;
+    pub const ASK_SHARE: f64 = 0.5;
+    pub const ASK_SLACK_S: f64 = 0.005;
+
+    /// The run that asks a path whether it carries `kbps`, no train of it over `most` bytes. The
+    /// first train ends it on a path that carries far less, which it stands in for as short a time
+    /// as tells; behind one that passed goes the longest, whose crossing is the answer.
+    pub fn asks(kbps: f64, most: usize) -> TrainRun {
+        TrainRun {
+            capacity: kbps * 125.0 * Self::ASK_SHARE,
+            bytes: Self::ASK_LEAST,
+            most: ((kbps * 125.0 * Self::ASK_S) as usize)
+                .min(most)
+                .max(Self::ASK_LEAST),
+            passed: (0, 0.0),
+            asks: true,
+        }
+    }
+
     pub const GROW_S: f64 = 0.04;
     pub const MOST_S: f64 = 0.3;
     pub const WIDER: f64 = 3.0;
@@ -83,8 +120,12 @@ impl TrainRun {
     pub fn arrived(&mut self, bytes: usize, span_s: f64) -> TrainStep {
         debug!("Path trains: {bytes} B over {:.1} ms", span_s * 1_000.0);
         let (passed, passed_s) = self.passed;
-        let spread = (bytes.saturating_sub(passed) as f64)
-            < (span_s - passed_s) * self.capacity * Self::WIDER;
+        let spread = if self.asks {
+            (bytes as f64) < (span_s - Self::ASK_SLACK_S) * self.capacity
+        } else {
+            (bytes.saturating_sub(passed) as f64)
+                < (span_s - passed_s) * self.capacity * Self::WIDER
+        };
         // The transport counts a train without what its packets add, a little under what was
         // asked: the length asked for is what grows.
         if spread || self.bytes >= self.most {
@@ -96,6 +137,10 @@ impl TrainRun {
                 whole: self.bytes >= (self.capacity * Self::MOST_S) as usize,
                 passed: self.passed,
             });
+        }
+        if self.asks {
+            self.bytes = self.most;
+            return TrainStep::Send;
         }
         self.passed = (bytes, span_s);
         let step = self.bytes.min((self.capacity * Self::GROW_S) as usize);
@@ -240,6 +285,11 @@ impl PathTrains {
         self.arrived(bytes, span_s + late_s)
     }
 
+    /// Whether a pong of the last train came back too late to read it, once.
+    pub fn take_late(&mut self) -> bool {
+        std::mem::take(&mut self.late)
+    }
+
     /// The trains as they start, but for what outlasts a path's queue.
     fn anew(&self) -> PathTrains {
         PathTrains {
@@ -371,6 +421,7 @@ impl PathTrains {
                 .min(most),
             most,
             passed: self.passed,
+            asks: false,
         };
         (Some(run), None)
     }
@@ -489,6 +540,41 @@ mod tests {
             }
             asked
         }
+    }
+
+    /// What a run that asks for 8000 kbps sends and ends on, over a path that carries `kbps` and
+    /// brings the last byte of a train `uneven_s` late.
+    fn asked(kbps: f64, uneven_s: f64) -> (Vec<usize>, Option<f64>) {
+        let (mut run, mut sent) = (TrainRun::asks(8000.0, 8 * 1448), Vec::new());
+        loop {
+            sent.push(run.bytes);
+            let span_s = run.bytes as f64 / 125.0 / kbps + uneven_s;
+            if let TrainStep::End(end) = run.arrived(run.bytes, span_s) {
+                return (sent, end.crossed_kbps());
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_is_asked_for_a_rate_with_two_segments_and_answers_with_the_longest_train() {
+        for uneven_s in [0.0, 0.006] {
+            let (sent, crossed) = asked(50_000.0, uneven_s);
+            assert_eq!(sent, [2 * 1448, 8 * 1448], "{uneven_s}");
+            assert!(
+                crossed.is_some_and(|kbps| kbps > 9_500.0),
+                "{uneven_s}: {crossed:?}"
+            );
+        }
+        for kbps in [250.0, 1_000.0, 2_000.0] {
+            let (sent, crossed) = asked(kbps, 0.0);
+            assert_eq!((sent, crossed), (vec![2 * 1448], None), "{kbps}");
+        }
+        // One that carries over half of it says how much.
+        let (_, crossed) = asked(5_000.0, 0.0);
+        assert!(
+            crossed.is_some_and(|kbps| (kbps - 5_000.0).abs() < 1.0),
+            "{crossed:?}"
+        );
     }
 
     /// A path that stays as the cut left it is never taken for widened, whatever burst up to a

@@ -741,6 +741,15 @@ impl CongestionSteer {
         }
     }
 
+    /// Go on at `now` from here, as if the ticks since had not been: a cut read them as the path's
+    /// rate, and they were not.
+    pub fn resume(&mut self, now: f64) {
+        self.tick_at = Some(now);
+        self.last_queue_s = Some(0.0);
+        self.clean_since = Some(now);
+        self.restored = false;
+    }
+
     /// Whether content lifts the target past a wall's cap: a queue the lift builds is read
     /// from its first feedback.
     pub fn lifting(&self) -> bool {

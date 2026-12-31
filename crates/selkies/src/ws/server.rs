@@ -4491,6 +4491,7 @@ impl WsService {
             announced: client.as_ref().is_some_and(|c| c.pad()),
             streaming: video_active && !paused,
             back_s: client.as_ref().map_or(0.0, |c| c.held_back()),
+            paced: client.as_ref().is_some_and(|c| c.paced()),
         };
         let padded = relay.clone();
         let input = TickInput {
@@ -4533,6 +4534,10 @@ impl WsService {
             metrics: self.deps.metrics.clone(),
         };
         let shared = self.pages_streaming(display_id) >= 2;
+        // On a still screen no ack takes the path's answer.
+        if link.lock().answer_owed(at).is_some() {
+            self.retarget_capture(display_id);
+        }
         let (outcome, ceiling) = {
             let mut link = link.lock();
             link.loop_late_ms = late_ms;

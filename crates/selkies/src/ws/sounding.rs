@@ -602,6 +602,8 @@ impl DisplayLink {
         }
         let current = self.video_bitrate_kbps(target_kbps);
         let steer = self.link_steer.get_or_insert_with(CongestionSteer::default);
+        // A landing on a queue may be on another flow's.
+        let uncut = matches!(self.sounding.phase, SoundPhase::Read { .. }).then(|| steer.clone());
         let carried = matches!(self.sounding.phase, SoundPhase::Carried);
         let landing = matches!(
             self.sounding.phase,
@@ -693,6 +695,9 @@ impl DisplayLink {
         self.link_tick_sent = Some(self.sent_bytes);
         self.link_tick_pad = Some(self.pad_bytes);
         self.link_padding = pad_bps;
+        if let Some(steer) = uncut.filter(|_| rate < current) {
+            self.owe(steer, current, rate / CongestionSteer::HEADROOM, now);
+        }
         self.link_kbps = Some(rate);
         let mut outcome = SteerOutcome {
             cc_rate: self.keep_rate(rate, now),
