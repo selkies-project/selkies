@@ -885,7 +885,7 @@ unsafe fn read_cursor(shared: &Shared, meta: &SpaMeta, motion: u64) {
             rgba.extend_from_slice(&[r, g, b, a]);
         }
     }
-    let hash = xxhash_rust::xxh3::xxh3_64(&rgba) ^ (u64::from(w) << 32 | u64::from(h));
+    let hash = cursor_sprite_hash(&rgba, w, h, cursor.hot_x, cursor.hot_y);
     let kept = shared.sink.cursor.lock().unwrap().sprite.clone();
     let sprite = match kept {
         Some(s) if s.hash == hash && s.hot == (cursor.hot_x, cursor.hot_y) => s,
@@ -919,6 +919,17 @@ unsafe fn read_cursor(shared: &Shared, meta: &SpaMeta, motion: u64) {
     if !draw {
         send_sprite(shared, Some(&sprite));
     }
+}
+
+/// Identify the whole cursor presented to the client, including the hotspot that positions it.
+fn cursor_sprite_hash(rgba: &[u8], width: u32, height: u32, hot_x: i32, hot_y: i32) -> u64 {
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    hash.update(&width.to_le_bytes());
+    hash.update(&height.to_le_bytes());
+    hash.update(&hot_x.to_le_bytes());
+    hash.update(&hot_y.to_le_bytes());
+    hash.update(rgba);
+    hash.digest()
 }
 
 /// Hand the cursor callback `sprite` (`None` hides the cursor) unless it already has it.
@@ -1506,6 +1517,16 @@ impl Drop for PwStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hotspot change must be sent even when the cursor's pixels are unchanged.
+    #[test]
+    fn cursor_sprite_identity_includes_the_hotspot() {
+        let pixels = [255, 0, 0, 255];
+        let original = cursor_sprite_hash(&pixels, 1, 1, 0, 0);
+        assert_eq!(original, cursor_sprite_hash(&pixels, 1, 1, 0, 0));
+        assert_ne!(original, cursor_sprite_hash(&pixels, 1, 1, 1, 0));
+        assert_ne!(original, cursor_sprite_hash(&pixels, 1, 1, 0, 1));
+    }
 
     const PERIOD: i64 = 16_683_333;
     const NOW: i64 = 5_000_000_000_000;
