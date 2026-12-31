@@ -19,7 +19,9 @@
 //! What is left before a turn is enough for a slow frame. A picture that comes within it is drawn at
 //! once all the same where the server tells which turn each frame had: most are in time ([`Edge`]).
 //!
-//! The turns are heard over a connection of its own, which the window's thread knows nothing of.
+//! The turns are heard over a connection of its own, which the window's thread knows nothing of, and
+//! asked for on a window of its own ([`Asker`]): an answer goes to everyone who listens to the window
+//! it was asked on, and a driver that listens to the one it draws on may take it for its own frame's.
 //! Nothing waits to hear of one: they are reckoned from the last that was heard.
 //!
 //! A screen that only exists in memory is read by nobody line by line, and has no turns to wait for.
@@ -33,7 +35,9 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::present::{CompleteKind, CompleteMode, ConnectionExt as _, EventMask};
 use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
+};
 use x11rb::rust_connection::RustConnection;
 
 use crate::canvas::Due;
@@ -99,6 +103,13 @@ impl Turns {
     fn at(&self, number: u64) -> Option<u64> {
         let after = number.checked_sub(self.last.1)?;
         Some(self.last.0 + (after as f64 * self.length()?) as u64)
+    }
+
+    /// The number of the turn that was at `at`. A window's turns are counted from where it has been, so
+    /// that another's numbers say nothing here.
+    fn number_at(&self, at: u64) -> Option<u64> {
+        let turns = (at as f64 - self.last.0 as f64) / self.length()?;
+        self.last.1.checked_add_signed(turns.round() as i64)
     }
 
     /// The first turn after `now`, whether it has a frame or not: when, and its number.
@@ -206,10 +217,61 @@ impl Plan {
     }
 }
 
+/// The window turns are asked for on: one inside the drawn one, never seen and of its size, so that it
+/// is on the same screen. It goes with the connection, or with the window it is in.
+struct Asker {
+    id: u32,
+    size: (u16, u16),
+}
+
+impl Asker {
+    fn inside(to: &RustConnection, window: u32) -> Result<Self, Box<dyn std::error::Error>> {
+        let around = to.get_geometry(window)?.reply()?;
+        let (id, size) = (to.generate_id()?, (around.width, around.height));
+        to.create_window(
+            0,
+            id,
+            window,
+            0,
+            0,
+            size.0,
+            size.1,
+            0,
+            WindowClass::INPUT_ONLY,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        let events = to.generate_id()?;
+        to.present_select_input(events, id, EventMask::COMPLETE_NOTIFY)?
+            .check()?;
+        Ok(Self { id, size })
+    }
+
+    /// Follows the size of `window`, which it is in.
+    fn follow(
+        &mut self,
+        to: &RustConnection,
+        window: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let around = to.get_geometry(window)?.reply()?;
+        let size = (around.width, around.height);
+        if self.size != size {
+            self.size = size;
+            let size = ConfigureWindowAux::new()
+                .width(u32::from(size.0))
+                .height(u32::from(size.1));
+            to.configure_window(self.id, &size)?;
+        }
+        Ok(())
+    }
+}
+
 /// The screen a window is on.
 pub struct Screen {
     to: RustConnection,
     window: u32,
+    asker: Asker,
     /// Who holds this shows whole pictures.
     compositor: u32,
     looked: Option<Instant>,
@@ -257,30 +319,38 @@ impl Screen {
             RawWindowHandle::Xcb(handle) => handle.window.get(),
             _ => return None,
         };
-        Self::meet(window)
+        Self::meet(None, window, waits_for_screen() == Some(true))
             .inspect_err(|why| log::info!(target: "desktop", "the screen's turns: {why}"))
             .ok()
             .flatten()
     }
 
-    fn meet(window: u32) -> Result<Option<Self>, Box<dyn std::error::Error>> {
-        let (to, screen) = x11rb::connect(None)?;
+    /// `any` is whether a screen that only exists in memory counts too.
+    fn meet(
+        server: Option<&str>,
+        window: u32,
+        any: bool,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let (to, screen) = x11rb::connect(server)?;
         // Behind it is a compositor of Wayland, which shows whole pictures.
         if to.query_extension(b"XWAYLAND")?.reply()?.present {
             return Ok(None);
         }
-        if waits_for_screen() != Some(true) && is_in_memory(&to, screen)? {
+        if !any && is_in_memory(&to, screen)? {
             return Ok(None);
         }
         to.present_query_version(1, 0)?.reply()?;
         let name = format!("_NET_WM_CM_S{screen}");
         let compositor = to.intern_atom(false, name.as_bytes())?.reply()?.atom;
+        // When its frames are shown.
         let events = to.generate_id()?;
         to.present_select_input(events, window, EventMask::COMPLETE_NOTIFY)?
             .check()?;
+        let asker = Asker::inside(&to, window)?;
         let mut screen = Self {
             to,
             window,
+            asker,
             compositor,
             looked: None,
             is_bare: false,
@@ -303,7 +373,7 @@ impl Screen {
         let number = number.unwrap_or(0);
         let sent = self
             .to
-            .present_notify_msc(self.window, serial, number, 0, 0)
+            .present_notify_msc(self.asker.id, serial, number, 0, 0)
             .map(|_| ());
         let _ = sent.and_then(|()| self.to.flush());
         self.asked = Some(now());
@@ -317,7 +387,8 @@ impl Screen {
             if let Event::PresentCompleteNotify(turn) = event {
                 if turn.kind == CompleteKind::PIXMAP {
                     if turn.mode != CompleteMode::SKIP
-                        && let Some(number) = self.plan.edge.shown(turn.msc)
+                        && let Some(number) = self.plan.turns.number_at(turn.ust)
+                        && let Some(number) = self.plan.edge.shown(number)
                     {
                         // The next one is for a turn that has none.
                         self.plan.turns.taken = self.plan.turns.taken.max(number);
@@ -345,6 +416,7 @@ impl Screen {
         let at = Instant::now();
         if self.looked.is_none_or(|looked| at - looked >= LOOK) {
             self.looked = Some(at);
+            let _ = self.asker.follow(&self.to, self.window);
             let owner = self.to.get_selection_owner(self.compositor);
             let owner = owner.ok().and_then(|asked| asked.reply().ok());
             self.is_bare = owner.is_some_and(|answer| answer.owner == x11rb::NONE);
@@ -386,6 +458,8 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
+    use x11rb::wrapper::ConnectionExt as _;
+
     use super::*;
 
     /// Those of a screen with 60 a second, from number 1000 at 5 s on.
@@ -532,6 +606,50 @@ mod tests {
         let (at, number) = turns.next(6_801_000, 0).expect("a turn");
         assert_eq!(number, 77 + 102);
         assert!(at.abs_diff(6_806_931) <= 1, "{at}");
+    }
+
+    #[test]
+    fn a_frame_of_another_window_s_count_is_known_by_its_time() {
+        let turns = turns();
+        assert_eq!(turns.number_at(6_000_000), Some(1_060));
+        assert_eq!(turns.number_at(5_983_400), Some(1_059));
+        assert_eq!(turns.number_at(6_050_100), Some(1_063));
+        assert_eq!(Turns::default().number_at(6_000_000), None);
+    }
+
+    /// A driver that draws to a window hears all that is told of it, and one took the turns for its own
+    /// frames: each then waited for as many turns as there had been frames.
+    #[test]
+    fn nobody_who_draws_to_the_window_hears_of_the_turns() {
+        let Some(server) = crate::x11_server::Server::start() else {
+            return;
+        };
+        let (driver, screen) = x11rb::connect(Some(&server.name)).unwrap();
+        let root = driver.setup().roots[screen].root;
+        let window = driver.generate_id().unwrap();
+        let how = CreateWindowAux::new();
+        let kind = WindowClass::INPUT_OUTPUT;
+        let made = driver.create_window(0, window, root, 0, 0, 64, 48, 0, kind, 0, &how);
+        made.unwrap().check().unwrap();
+        driver.map_window(window).unwrap();
+        driver.present_query_version(1, 0).unwrap().reply().unwrap();
+        let events = driver.generate_id().unwrap();
+        let asks = driver.present_select_input(events, window, EventMask::COMPLETE_NOTIFY);
+        asks.unwrap().check().unwrap();
+
+        let of_window = Screen::meet(Some(&server.name), window, true).unwrap();
+        let mut screen = of_window.expect("a server with turns");
+        assert!(screen.plan.turns.length().is_some(), "the turns are heard");
+        let size = ConfigureWindowAux::new().width(320).height(200);
+        driver.configure_window(window, &size).unwrap();
+        driver.sync().unwrap();
+        assert!(screen.is_bare(), "no compositor runs");
+        assert_eq!(screen.asker.size, (320, 200));
+        screen.sleep_until();
+        assert!(screen.plan.turns.last.1 > 0);
+
+        driver.sync().unwrap();
+        assert!(driver.poll_for_event().unwrap().is_none());
     }
 
     #[test]
