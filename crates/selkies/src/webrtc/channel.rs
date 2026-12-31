@@ -273,12 +273,7 @@ impl ChannelTx {
                     continue;
                 }
                 channel.settle(STILL_DRAIN_TIMEOUT).await;
-                if !channel.is_open() {
-                    return;
-                }
-                if !tiles.parts()
-                    && let Some(tile) = tiles.tile()
-                {
+                if let Some(tile) = tiles.tile() {
                     channel.send_binary(tile);
                 }
             }
