@@ -872,6 +872,8 @@ struct RawFrame {
     /// Where the frame changed since the one before, in its own coordinates, as the server
     /// reported it and the overlays moved; empty where the server cannot say.
     changed: Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>,
+    /// Smaller verified damage for lossless refinement only.
+    repaint: Option<framebuffer::Repaint>,
     /// Whether `changed` holds every change: the shared framebuffer's watch, which the server
     /// fills as it draws (`X11Pipeline::process_reported`), where XDamage can miss directly
     /// rendered GL.
@@ -881,6 +883,36 @@ struct RawFrame {
     /// hold.
     planes: Option<*const HostPlanes>,
 }
+
+impl RawFrame {
+    /// A small report can precede the canvas repaint. Its invalidations stay
+    /// dirty until a packed read, the only way to start a still here. Keep a
+    /// settled baseline across those reports only while taking planes directly.
+    fn still_damage(
+        &self,
+        direct: bool,
+        leading: &mut bool,
+        still: &crate::still::StillRefresh,
+    ) -> &[framebuffer::StillRect] {
+        if !direct {
+            *leading = false;
+            return &self.changed;
+        }
+        if self.changed.is_empty() {
+            return &[];
+        }
+        let small = !framebuffer::large_report(&self.changed);
+        let safe = *leading
+            || ((small || self.repaint.is_some())
+                && still.settled_at(i32::from(self.width), i32::from(self.height)));
+        *leading = safe && small;
+        match &self.repaint {
+            Some(rects) if safe => &rects[..rects.iter().take_while(|r| r.size.w != 0).count()],
+            _ => &self.changed,
+        }
+    }
+}
+
 /// `RawFrame` is `Send`: its raw pointer addresses a pooled shm surface that the pool
 /// guarantees is not reused until the encode thread recycles this frame, so the handle is safe to
 /// move across the capture -> encode thread boundary.
@@ -1180,6 +1212,7 @@ fn encode_loop<F>(
     // The surface whose picture the session reads through its next encode, and that picture.
     let mut held: Option<(usize, *const u8)> = None;
     let mut still = crate::still::StillRefresh::with_max_mib(settings.still_max_mib);
+    let mut leading_damage = false;
     let mut on_still = controls.still_sink.lock().unwrap().take();
 
     while let Some(frame) = pool.take(|| {
@@ -1190,6 +1223,7 @@ fn encode_loop<F>(
     }) {
         let (fw, fh) = (i32::from(frame.width), i32::from(frame.height));
         if pipeline.is_none() || pw != fw || ph != fh || pgen != frame.generation {
+            leading_damage = false;
             let size_changed = pw != fw || ph != fh;
             psettings.width = fw;
             psettings.height = fh;
@@ -1280,7 +1314,12 @@ fn encode_loop<F>(
             });
             let at = Instant::now();
             let again = controls.still_wanted.swap(false, Ordering::Relaxed) || requested;
-            let updates = still.frame(fw, fh, Some(&frame.changed), pixels, again, at);
+            let damage = frame.still_damage(
+                live && !again && planes.is_some(),
+                &mut leading_damage,
+                &still,
+            );
+            let updates = still.frame(fw, fh, Some(damage), pixels, again, at);
             controls
                 .still_pixels
                 .store(live && still.wants_pixels(at), Ordering::Relaxed);
@@ -1896,6 +1935,9 @@ where
                     (Some(grab), None) => {
                         grab.streamed = controls.reads_by_dma.load(Ordering::Relaxed);
                         if grab.read(idx, surface.as_mut_slice(), stride, region) {
+                            if still_reads {
+                                grab.remember_rgb(idx);
+                            }
                             Ok(())
                         } else {
                             grab_frame(&conn, root, surface, cap_x, cap_y, cap_w, cap_h)
@@ -1913,6 +1955,21 @@ where
                 (None, Some(rects)) => frame_rects(&rects, cap_x, cap_y, cap_w, cap_h),
                 (None, None) => Vec::new(),
             };
+            let mut repaint = None;
+            if let Some(grab) = shared.as_mut() {
+                if grab_result.is_err() {
+                    // changed() consumed damage no frame will deliver.
+                    grab.invalidate();
+                } else if !settings.still_lossless
+                    || !last_overlays.is_empty()
+                    || watermark.is_active()
+                    || controls.capture_cursor.load(Ordering::Relaxed)
+                {
+                    grab.forget_rgb();
+                } else if use_planes {
+                    repaint = grab.still_damage(&surfaces, region, &changed);
+                }
+            }
             if let Err(e) = grab_result {
                 // Most likely an external root resize between geometry polls made
                 // the grab run past the root edge: return the surface, re-poll
@@ -2053,6 +2110,12 @@ where
 
             // The overlays moved, or the cursor changed its image: where they were and where
             // they are now changed with them.
+            if !overlays.is_empty() || cursor_serial != last_cursor_serial {
+                repaint = None;
+                if let Some(grab) = shared.as_mut() {
+                    grab.forget_rgb();
+                }
+            }
             if overlays != last_overlays || cursor_serial != last_cursor_serial {
                 changed.extend(last_overlays.iter().copied());
                 changed.extend(overlays.iter().copied());
@@ -2070,6 +2133,7 @@ where
                     generation: pool.generation(),
                     captured_ns: crate::clock::now_ns(),
                     changed,
+                    repaint,
                     complete: shared.is_some(),
                     planes: use_planes.then(|| &planes_pool[idx] as *const HostPlanes),
                 },
@@ -2339,9 +2403,63 @@ mod pool_tests {
             generation: 0,
             captured_ns: 0,
             changed: Vec::new(),
+            repaint: None,
             complete: false,
             planes: None,
         }
+    }
+
+    #[test]
+    fn a_small_change_stays_dirty_across_a_repaint_that_restores_the_original_pixels() {
+        use crate::still::{StillPixels, StillRefresh, StillUpdate};
+        let mut still = StillRefresh::default();
+        let mut frame = dummy(0);
+        frame.width = 256;
+        frame.height = 256;
+        let mut leading = false;
+        let now = Instant::now();
+        let pixels = vec![0; 256 * 256 * 4];
+        still.frame(256, 256, None, None, false, now);
+        let at = now + Duration::from_secs(1);
+        let read = || {
+            Some(StillPixels {
+                data: &pixels,
+                stride: 256 * 4,
+                rgba: false,
+            })
+        };
+        still.frame(256, 256, Some(&[]), read(), false, at);
+        still.settle();
+        still.frame(256, 256, Some(&[]), None, false, at);
+        assert!(still.settled_at(256, 256));
+
+        frame
+            .changed
+            .push(framebuffer::StillRect::new((17, 35).into(), (1, 1).into()));
+        let damage = frame.still_damage(true, &mut leading, &still);
+        assert_eq!(damage, frame.changed);
+        still.frame(256, 256, Some(damage), None, false, at);
+        assert!(!still.settled_at(256, 256));
+        frame.changed[0] = framebuffer::StillRect::new((0, 0).into(), (256, 256).into());
+        frame.repaint = Some([framebuffer::StillRect::new((0, 0).into(), (0, 0).into()); 2]);
+        let damage = frame.still_damage(true, &mut leading, &still);
+        assert!(damage.is_empty());
+        let next = at + Duration::from_secs(1);
+        still.frame(256, 256, Some(damage), read(), false, next);
+        still.settle();
+        let sent = still.frame(256, 256, Some(&[]), None, false, next);
+        assert!(matches!(
+            sent.as_slice(),
+            [StillUpdate::Tile {
+                rect: [16, 32, 16, 16],
+                more: false,
+                ..
+            }]
+        ));
+        assert_eq!(
+            frame.still_damage(false, &mut leading, &still),
+            frame.changed
+        );
     }
 
     /// A full acquire -> publish -> take -> recycle round-trip returns the same surface, and

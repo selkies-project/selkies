@@ -10,8 +10,8 @@
 //! lossless tiles the consumer lays over the video ([`StillUpdate`]), and says where the picture
 //! changed since, where the consumer drops them. The video itself is unchanged.
 //!
-//! The frame is a grid of `BLOCK`-pixel blocks, each dirty (changed since its tile was read),
-//! covered (the consumer holds its tile), or neither. A frame's damage marks its blocks dirty,
+//! The frame is a grid of `BLOCK`-pixel blocks. A dirty block needs reading. A covered block
+//! may still be on a page, even while dirty for a replay. Damage marks its blocks dirty,
 //! and the covered ones among them are cleared, in that frame's [`StillUpdate::Clear`], which the
 //! capture hands over before the frame's stripes. Once no damage came for `STILL_AFTER`, at most
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
@@ -240,6 +240,16 @@ fn keep(mut tiles: Encoded) -> Encoded {
     tiles
 }
 
+/// A page following a restart still needs clears for its old tiles. A joining
+/// page can only have tiles published since that restart.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Coverage {
+    #[default]
+    Missing,
+    Previous,
+    Current,
+}
+
 /// What a refresh came to, including any change that fit on its own.
 struct Done {
     stamp: u32,
@@ -265,7 +275,7 @@ pub struct StillRefresh {
     dirty: Vec<bool>,
     /// Send the whole picture, keeping the actual damage in `dirty` until the read.
     replay: bool,
-    covered: Vec<bool>,
+    covered: Vec<Coverage>,
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
     stamp: u32,
@@ -343,6 +353,11 @@ impl StillRefresh {
                     self.restore(job);
                 }
                 self.replay = !self.dirty.is_empty();
+                for block in &mut self.covered {
+                    if *block == Coverage::Current {
+                        *block = Coverage::Previous;
+                    }
+                }
                 out.push(StillUpdate::Restart {
                     stamp: self.stamp,
                     width: w,
@@ -359,7 +374,7 @@ impl StillRefresh {
                 any = true;
                 self.dirty[i] = true;
                 self.changed_at[i] = self.stamp;
-                cleared[i] |= std::mem::take(&mut self.covered[i]);
+                cleared[i] |= std::mem::take(&mut self.covered[i]) != Coverage::Missing;
             }
         }
         if any {
@@ -419,6 +434,16 @@ impl StillRefresh {
         }
     }
 
+    /// Repainting equal pixels must not hide a refresh we still owe.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settled_at(&self, width: i32, height: i32) -> bool {
+        (self.width, self.height) == (width, height)
+            && self.in_flight.is_none()
+            && self.retry_since.is_none()
+            && !self.dirty.contains(&true)
+            && self.covered.iter().all(|&block| block == Coverage::Current)
+    }
+
     /// Whether a refresh is due at `now` and waits for a frame's pixels.
     pub fn wants_pixels(&self, now: Instant) -> bool {
         self.in_flight.is_none()
@@ -438,7 +463,7 @@ impl StillRefresh {
         self.cols = in_blocks(self.width) as usize;
         let n = self.cols * in_blocks(self.height) as usize;
         self.dirty = vec![true; n];
-        self.covered = vec![false; n];
+        self.covered = vec![Coverage::Missing; n];
         self.changed_at = vec![self.stamp; n];
         self.replay = false;
         self.abandon();
@@ -572,7 +597,9 @@ impl StillRefresh {
                 blocks.iter().for_each(|&i| self.dirty[i] = true);
                 continue;
             }
-            blocks.iter().for_each(|&i| self.covered[i] = true);
+            blocks
+                .iter()
+                .for_each(|&i| self.covered[i] = Coverage::Current);
             out.push(StillUpdate::Tile {
                 stamp,
                 width: w,
@@ -749,7 +776,7 @@ impl StillRefresh {
 
     /// Wait for the refresh in flight to finish, for the tests.
     #[cfg(test)]
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         if let Some((_, rx)) = &self.worker {
             self.ready = rx.recv_timeout(Duration::from_secs(10)).ok();
         }
@@ -1509,6 +1536,96 @@ mod tests {
             );
         }
         (still, tiles_of(&updates, &frame, w))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repaint_cannot_hide_a_rejection_or_a_partially_covered_retry() {
+        let (missed, none) = retry_after_damage(&[]);
+        assert!(none.is_empty());
+        assert!(!missed.dirty.contains(&true));
+        assert!(!missed.settled_at(768, 512));
+        let (partial, one) = retry_after_damage(&[rect(51, 70, 1, 1)]);
+        assert_eq!(one, [[48, 64, 16, 16]]);
+        assert!(!partial.dirty.contains(&true));
+        assert!(!partial.settled_at(768, 512));
+        let (complete, all) = retry_after_damage(&[rect(0, 0, 768, 80)]);
+        assert_eq!(area(&all), 768 * 512);
+        assert!(complete.settled_at(768, 512));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repaint_can_narrow_again_after_an_oversized_change_is_replaced() {
+        let (w, h) = (768, 528);
+        let flat = vec![0; (w * h * 4) as usize];
+        let mut noisy = noise(w, h);
+        noisy[(w * 512 * 4) as usize..].fill(0);
+        let canvas = rect(0, 0, w, 512);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        let mut refresh = |s: &mut StillRefresh, frame: &[u8], change: &[_]| {
+            s.frame(w, h, Some(change), None, false, t);
+            t += REFRESH_EVERY + STILL_AFTER;
+            s.frame(w, h, Some(&[]), pixels_of(frame, w), false, t);
+            s.settle();
+            let over = s.ready.as_ref().unwrap().rejected.is_some();
+            let updates = s.frame(w, h, Some(&[]), None, false, t);
+            (over, area(&tiles_of(&updates, frame, w)))
+        };
+        assert_eq!(refresh(&mut still, &flat, &[]), (false, 768 * 528));
+        assert!(still.settled_at(w, h));
+        // The last row of blocks stays covered throughout. No page joins.
+        assert_eq!(refresh(&mut still, &noisy, &[canvas]), (true, 0));
+        assert!(!still.settled_at(w, h));
+        assert_eq!(refresh(&mut still, &flat, &[canvas]), (false, 768 * 512));
+        assert!(still.settled_at(w, h));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repaint_cannot_hide_a_restart_that_exceeds_the_budget() {
+        // A follower has both halves. A joining page has neither.
+        let (w, h) = (768, 512);
+        let frame = noise(w, h);
+        let half = rect(0, 0, w, h / 2);
+        let mut first = frame.clone();
+        first[frame.len() / 2..].fill(0);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        let mut refresh = |s: &mut StillRefresh, pixels: &[u8], change: &[_], restart| {
+            let start = s.frame(w, h, Some(change), None, restart, t);
+            t += REFRESH_EVERY + STILL_AFTER;
+            s.frame(w, h, Some(&[]), pixels_of(pixels, w), false, t);
+            s.settle();
+            let done = s.ready.as_ref().unwrap();
+            assert_eq!(done.rejected.is_some(), restart);
+            let updates = s.frame(w, h, Some(&[]), None, false, t);
+            let sent = area(&tiles_of(&updates, pixels, w));
+            (start, sent)
+        };
+        assert_eq!(refresh(&mut still, &first, &[], false).1, (w * h) as u32);
+        let bottom = rect(0, h / 2, w, h / 2);
+        assert_eq!(
+            refresh(&mut still, &frame, &[bottom], false).1,
+            (w * h / 2) as u32
+        );
+        assert!(still.settled_at(w, h));
+
+        let (start, sent) = refresh(&mut still, &frame, &[], true);
+        assert!(matches!(start.as_slice(), [StillUpdate::Restart { .. }]));
+        assert_eq!(sent, 0);
+        // Keep the old page's coverage to issue clears. Do not elide the
+        // top-half repaint, even when its pixels match the packed surface.
+        assert!(!still.settled_at(w, h));
+        let (clear, recovered) = refresh(&mut still, &frame, &[half], false);
+        assert!(matches!(clear.as_slice(), [StillUpdate::Clear { .. }]));
+        assert_eq!(recovered, (w * h / 2) as u32);
+        assert!(!still.settled_at(w, h), "the bottom half is still missing");
+        let (clear, recovered) = refresh(&mut still, &frame, &[bottom], false);
+        assert!(matches!(clear.as_slice(), [StillUpdate::Clear { .. }]));
+        assert_eq!(recovered, (w * h / 2) as u32);
+        assert!(still.settled_at(w, h));
     }
 
     #[test]
