@@ -954,7 +954,7 @@ impl WebRtcService {
             debug!(target: "webrtc", "Server has rate control disabled. Ignoring rate-control change.");
             return;
         }
-        self.apply_display_setting(display, "rate_control_mode", json!(mode))
+        self.apply_sanitized(display, "rate_control_mode", &json!(mode))
             .await;
     }
 

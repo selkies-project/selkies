@@ -2392,6 +2392,25 @@ async fn a_resumed_video_asks_for_key_frames_at_the_peers_rate() {
     rig.service.shutdown().await;
 }
 
+/// The mode a page asks for passes the operator's list, as its other settings do.
+#[tokio::test]
+async fn a_rate_control_mode_off_the_list_is_not_taken() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let mode = || {
+        rig.service.st.lock().displays["primary"]
+            .rate_control_mode
+            .clone()
+    };
+    for (asked, taken) in [("crf", "crf"), ("vbr", "cbr")] {
+        rig.service
+            .handle_rate_control_change(asked, "primary")
+            .await;
+        assert_eq!(mode(), taken, "{asked}");
+    }
+    rig.service.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_service_settles_captures_on_consumers() {
     let rig = Rig::new((1920, 1080), quick());
