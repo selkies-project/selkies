@@ -700,6 +700,19 @@ impl CaptureSettings {
 mod display_rate_tests {
     use super::*;
 
+    /// A rate near zero has the period of the slowest stream: its own fits in no `Duration`, and
+    /// the compositor's thread ended on it.
+    #[test]
+    fn any_rate_has_a_period() {
+        for fps in [1e-300, 1e-19, 0.5, 1.0] {
+            assert_eq!(frame_period(fps), Duration::from_secs(1), "{fps}");
+        }
+        assert_eq!(frame_period(1e300), Duration::from_millis(1));
+        for fps in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert_eq!(frame_period(fps), frame_period(DEFAULT_FPS), "{fps}");
+        }
+    }
+
     /// The display runs at its own rate only where it is faster than the stream; a display rate
     /// that is unset, equal, or slower leaves the stream's rate as the display's and thins
     /// nothing.
@@ -794,6 +807,8 @@ pub(crate) fn memfd_create(name: &std::ffi::CStr, flags: libc::c_uint) -> libc::
 /// real display wall; the fps/scale bounds keep timing math finite and sane.
 const MAX_CAPTURE_DIM: i32 = 16384;
 const MAX_FPS: f64 = 1000.0;
+/// A picture a second is the slowest stream: the period of a rate near zero fits in no `Duration`.
+const MIN_FPS: f64 = 1.0;
 const DEFAULT_FPS: f64 = 60.0;
 
 /// The frame period for a target rate. Settings are sanitized at the API boundary; a rate
@@ -801,7 +816,7 @@ const DEFAULT_FPS: f64 = 60.0;
 /// `Duration::from_secs_f64`.
 fn frame_period(fps: f64) -> Duration {
     let fps = if fps.is_finite() && fps > 0.0 {
-        fps.min(MAX_FPS)
+        fps.clamp(MIN_FPS, MAX_FPS)
     } else {
         DEFAULT_FPS
     };
