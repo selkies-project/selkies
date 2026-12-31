@@ -334,6 +334,9 @@ pub struct Renderer {
     pieces: pieces::Pieces,
 }
 
+/// The most of a client's side a frame drawn whole spans, in logical pixels: the largest screen's.
+const MAX_WHOLE: i32 = 16_384;
+
 impl Renderer {
     /// A renderer over the system fonts and the named icon theme, or the detected one.
     pub fn new(icon_theme: Option<&str>) -> Renderer {
@@ -358,6 +361,12 @@ impl Renderer {
         {
             return frame;
         }
+        // A client says of its size what it likes, and a picture of its frame at a size no screen
+        // has takes memory the process does not get.
+        let client = Size {
+            w: client.w.min(MAX_WHOLE),
+            h: client.h.min(MAX_WHOLE),
+        };
         let style = &look.style;
         let palette = &look.palette;
         let layout = layout(
@@ -1183,6 +1192,39 @@ mod tests {
             ..appearance(2, true)
         };
         assert_eq!(renderer.render(&look, client, &maximized).parts.len(), 1);
+    }
+
+    /// A frame drawn whole spans no more of a client than a screen could show, whatever the client
+    /// says of its size.
+    #[test]
+    fn the_frame_of_an_absurd_size_is_bounded() {
+        let mut renderer = Renderer::new(None);
+        let look = Look::default();
+        for client in [
+            Size {
+                w: 500_000_000,
+                h: 10,
+            },
+            Size {
+                w: 50,
+                h: 1_000_000_000,
+            },
+        ] {
+            for sliced in [false, true] {
+                let frame = renderer.render(
+                    &look,
+                    client,
+                    &Appearance {
+                        sliced,
+                        ..appearance(1, false)
+                    },
+                );
+                let bytes: u64 = (frame.parts.iter())
+                    .map(|part| u64::from(part.image.width) * u64::from(part.image.height) * 4)
+                    .sum();
+                assert!(bytes < 64 << 20, "{client:?}: {bytes}");
+            }
+        }
     }
 
     /// A hovered close button is a red circle: its center takes the fill and its bounding box's
