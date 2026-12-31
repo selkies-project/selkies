@@ -77,7 +77,8 @@
 //!   brake per `BRAKE_HOLD_S`; recovery is +25%/s toward `PACE_FACTOR` x the steered target
 //!   (the target itself under a hold), or the configured target without one, and only a brake
 //!   resets its clock. A raised setting (`raise_steered_bps`) and a path that trains of padding
-//!   read as widened (`path_widened`) take the brake back whole.
+//!   read as widened (`path_widened`) take the brake back whole. A path that reads clear for
+//!   `BRAKE_CLEAR_S` returns a pace under `BRAKE_DEEP` of the target to it at once.
 
 use std::collections::VecDeque;
 
@@ -167,6 +168,12 @@ pub const FRAME_ENDS_MAX: usize = 64;
 pub const GOODPUT_WARMUP_S: f64 = 5.0;
 /// At most one brake per hold.
 pub const BRAKE_HOLD_S: f64 = 1.0;
+/// How long feedback must read no queue on the path, counted from the brake at the earliest, before
+/// a pace braked far under the target returns to it: past the feedback sent before the brake.
+pub const BRAKE_CLEAR_S: f64 = 0.25;
+/// Only a pace under this share of the target returns so: a stall sizes a brake that deep. A
+/// shallower one was sized by a path somewhat narrower than the target, whose buffer it spares.
+pub const BRAKE_DEEP: f64 = 0.5;
 /// A brake only trusts an estimate this fresh.
 pub const GOODPUT_MAX_AGE_S: f64 = 2.0;
 /// If no keyframe resurrects a dead GOP within this of the last request, resurrect anyway.
@@ -321,6 +328,7 @@ pub struct Pacer {
     goodput_bps: Option<u64>,
     goodput_at: f64,
     brake_hold_until: f64,
+    clear_since: Option<f64>,
     /// Tags whose frame's end the sender waits on, oldest first.
     frame_ends: VecDeque<u16>,
     /// The subset that ends a keyframe still queued, rather than already on the wire.
@@ -389,6 +397,7 @@ impl Pacer {
             goodput_bps: None,
             goodput_at: 0.0,
             brake_hold_until: 0.0,
+            clear_since: None,
             frame_ends: VecDeque::with_capacity(FRAME_ENDS_MAX),
             key_ends: VecDeque::with_capacity(FRAME_ENDS_MAX),
             overflows: None,
@@ -529,6 +538,7 @@ impl Pacer {
             self.deliveries.push_back((now, bps));
         }
         self.hold_path(queue_s, now);
+        self.release_brake(now);
         if self.follows_path {
             self.follow_path(queue_s, now);
         }
@@ -600,6 +610,26 @@ impl Pacer {
         let ceiling = self.pace_ceiling();
         self.pace_bps = (pace.min(ceiling) as u64).max(MIN_PACE_BPS);
         self.apply_pace(now);
+    }
+
+    /// Return a pace braked under `BRAKE_DEEP` of the target to it once the path has read clear for
+    /// `BRAKE_CLEAR_S`: the encoder runs at the target, so a pace under it overflows the video queue
+    /// again and again for as long as the recovery takes, on a path that has the room.
+    fn release_brake(&mut self, now: f64) {
+        if self.path_queued {
+            self.clear_since = None;
+            return;
+        }
+        let since = *self.clear_since.get_or_insert(now);
+        let target = self.target_bps();
+        if self.ever_overflowed
+            && self.path_bps.is_none()
+            && (self.pace_bps as f64) < BRAKE_DEEP * target as f64
+            && now - since >= BRAKE_CLEAR_S
+        {
+            self.pace_bps = target;
+            self.apply_pace(now);
+        }
     }
 
     /// The hold `set_path_queue` describes.
@@ -786,6 +816,7 @@ impl Pacer {
             self.pace_before_hold = None;
             self.ever_overflowed = true;
             self.brake_hold_until = now + BRAKE_HOLD_S;
+            self.clear_since = None;
             self.last_pace_update_at = now;
             self.pace_bps = target;
             self.apply_pace(now);
@@ -2920,5 +2951,34 @@ mod tests {
         }
         assert_eq!(pacer.frame_end_tags().len(), FRAME_ENDS_MAX);
         assert_eq!(pacer.frame_end_tags()[0], 1000 + 2 * FRAME_ENDS_MAX as u16);
+    }
+
+    #[test]
+    fn a_path_that_reads_clear_returns_a_braked_pace_to_the_target() {
+        let mut p = Pacer::new(50_000_000, 0.0);
+        p.set_goodput_bps(Some(900_000), 10.0);
+        p.overflow_now(10.0);
+        let braked = p.pace_bps();
+        assert_eq!(braked, 17_500_000);
+        p.set_path_queue(0.0, None, 10.05);
+        p.set_path_queue(0.15, None, 10.1);
+        p.set_path_queue(0.15, None, 10.5);
+        assert_eq!(p.pace_bps(), braked, "a queue stands on the path");
+        p.set_path_queue(0.0, None, 10.6);
+        p.set_path_queue(0.0, None, 10.8);
+        assert_eq!(p.pace_bps(), braked, "clear, but not for long enough");
+        p.set_path_queue(0.0, None, 10.9);
+        assert_eq!(p.pace_bps(), 50_000_000);
+        p.set_steered_bps(Some(1_000_000), 11.0);
+        p.set_steered_bps(Some(50_000_000), 12.0);
+        p.set_path_queue(0.0, None, 12.1);
+        assert_eq!(p.pace_bps(), 50_000_000, "a target back after a stall");
+        p.force_braked(30_000_000, 13.0);
+        p.set_path_queue(0.0, None, 13.5);
+        assert_eq!(
+            p.pace_bps(),
+            30_000_000,
+            "a shallow brake recovers by itself"
+        );
     }
 }
