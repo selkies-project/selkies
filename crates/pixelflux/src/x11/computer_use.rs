@@ -303,14 +303,14 @@ impl CuX11Backend {
         Ok(())
     }
 
-    /// Bind `keysyms` onto spare keycodes and run `seq` with the keysym -> keycode map,
-    /// choose/bind/inject atomically under a server grab; then, after a settle window,
-    /// restore the spares under a second grab. The settle exists because clients
-    /// translate a keycode by RE-FETCHING the keymap when they process the bind's
-    /// MappingNotify — a fetch the grab itself blocks — so a restore issued inside the
-    /// first grab would be what they read back and every transient key would translate
-    /// to nothing (observed with xterm). Once `seq` has run, every failure is logged and
-    /// swallowed so the caller never re-runs the sequence.
+    /// Bind `keysyms` onto spare keycodes, chosen and bound under a server grab, and run `seq` with
+    /// the keysym -> keycode map once it is released: `seq` paces its keys and may take seconds, in
+    /// which nobody else's request would be served. Then, after a settle window, restore the spares
+    /// under a second grab. The settle exists because clients translate a keycode by RE-FETCHING
+    /// the keymap when they process the bind's MappingNotify, so a restore right after the last key
+    /// would be what they read back and that key would translate to nothing (observed with xterm).
+    /// Once `seq` has run, every failure is logged and swallowed so the caller never re-runs the
+    /// sequence.
     fn type_with_transient_binds(
         &self,
         keysyms: &[u32],
@@ -319,7 +319,7 @@ impl CuX11Backend {
         let setup = self.conn.setup();
         let (lo, hi) = (setup.min_keycode, setup.max_keycode);
         let mut chosen: Vec<u32> = Vec::with_capacity(keysyms.len());
-        let (span_lo, count, per, bound_syms) = {
+        let (span_lo, count, per, bound_syms, map) = {
             self.conn
                 .grab_server()
                 .map_err(|e| format!("grab_server: {e}"))?;
@@ -385,11 +385,10 @@ impl CuX11Backend {
             // The binding must be live server-side before the first fake press resolves
             // against it.
             self.sync()?;
-            seq(&map);
-            (span_lo, count, per, bound_syms)
-            // Guard drops: ungrab + flush, releasing clients to process the injected
-            // events against the still-live bindings.
+            (span_lo, count, per, bound_syms, map)
+            // Guard drops: ungrab + flush.
         };
+        seq(&map);
         // Settle: clients consume the queued MappingNotify + key events and re-fetch the
         // BOUND map before the spares disappear again.
         thread::sleep(TRANSIENT_BIND_SETTLE);

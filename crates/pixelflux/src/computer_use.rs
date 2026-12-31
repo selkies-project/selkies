@@ -461,8 +461,7 @@ pub trait CuBackend {
     /// keysym -> keycode for the transient bindings (empty when none could be arranged,
     /// in which case those keysyms simply stay untypeable). Wayland's `resolve_keysyms`
     /// already overlay-binds anything the base keymap lacks, so the default runs `seq`
-    /// with no bindings; the X11 backend overrides this with a grab-atomic spare-keycode
-    /// remap.
+    /// with no bindings; the X11 backend overrides this with a spare-keycode remap.
     fn with_transient_keysyms(&self, keysyms: &[u32], seq: &mut dyn FnMut(&HashMap<u32, u32>)) {
         let _ = keysyms;
         seq(&HashMap::new());
