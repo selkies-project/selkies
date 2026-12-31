@@ -138,6 +138,8 @@ impl Queued {
 #[derive(Default)]
 struct Queue {
     tiles: VecDeque<Queued>,
+    /// An overflowing refresh may finish only until the next tile needs its space.
+    discard_on_push: bool,
     /// Unchanged tiles that wait until `tiles` is empty. `held` counts their blocks too.
     saved: VecDeque<Queued>,
     /// The frame of the last change whose tiles are still to come.
@@ -353,6 +355,10 @@ impl StillTiles {
     /// A page that has not taken `QUEUED_MAX` of them is left the video in their place.
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let mut queue = self.queue.lock();
+        if std::mem::take(&mut queue.discard_on_push) {
+            queue.tiles.clear();
+            queue.open = None;
+        }
         let ends = !more && queue.begun == Some(stamp);
         let mut tile = queue.tile(message, stamp, rect, more);
         if !more {
@@ -364,12 +370,10 @@ impl StillTiles {
             self.wake.notify_one();
             return;
         }
-        let message_len = tile.message.len();
-        let fits = |q: &Queue| {
-            q.tiles.iter().map(|t| t.message.len()).sum::<usize>() + message_len <= QUEUED_MAX
-        };
-        let mut room = fits(&queue);
-        if !room && queue.follows && queue.parts {
+        let remaining =
+            |q: &Queue| QUEUED_MAX.saturating_sub(q.tiles.iter().map(|t| t.message.len()).sum());
+        let mut room = remaining(&queue);
+        if tile.message.len() > room && queue.follows && queue.parts {
             // Evict PNGs kept only for saved pixels before they can displace an edit.
             queue.retain_tiles(|t| {
                 t.fresh.contains(&Supply::New) || !t.fresh.contains(&Supply::Margin)
@@ -379,12 +383,25 @@ impl StillTiles {
             let Queue { saved, held, .. } = &mut *queue;
             tile.supply(held);
             saved.iter_mut().for_each(|saved| saved.supply(held));
-            room = fits(&queue);
+            room = remaining(&queue);
         }
-        if !room {
+        if tile.message.len() > room {
+            // A redundant PNG need only close its group. Let the backlog drain without
+            // counting on its delivery or letting it displace the next change.
+            if queue.follows && queue.parts && ends && !tile.fresh.contains(&Supply::New) {
+                let end = end_message(stamp);
+                if end.len() <= room {
+                    let marker = queue.tile(end, stamp, [0; 4], false);
+                    queue.tiles.push_back(marker);
+                    queue.discard_on_push = true;
+                    self.wake.notify_one();
+                }
+            }
             queue.saved.clear();
-            queue.tiles.clear();
-            queue.open = None;
+            if !queue.discard_on_push {
+                queue.tiles.clear();
+                queue.open = None;
+            }
             queue.begun = None;
             queue.held.clear();
             queue.follows = false;
@@ -422,6 +439,7 @@ impl StillTiles {
         let mut queue = self.queue.lock();
         queue.saved.clear();
         queue.tiles.clear();
+        queue.discard_on_push = false;
         queue.changed = None;
         queue.open = None;
         queue.begun = None;
@@ -923,6 +941,42 @@ mod tests {
         assert!(queue.follows);
         assert_eq!(queue.tiles.front().unwrap().stamp, 3);
         assert_eq!(queue.saved.front().unwrap().stamp, 2);
+    }
+
+    fn full_replay() -> (StillTiles, Bytes) {
+        let page = capable();
+        taken(&page, &[tile(1, 32, false)]);
+        assert!(page.part(200).is_some());
+
+        let first = wire(4, 16, true);
+        let end = end_message(4);
+        let edit = message(2, QUEUED_MAX - first.len() - end.len());
+        page.push(edit.clone(), 2, [0, 0, 64, 16], false);
+        taken(&page, &[restart(3), tile(4, 16, true), tile(4, 32, false)]);
+        (page, edit)
+    }
+
+    #[test]
+    fn a_redundant_last_tile_does_not_displace_a_queued_edit() {
+        let (page, edit) = full_replay();
+        assert_eq!(&page.part(QUEUED_MAX).unwrap()[3..], &edit[..]);
+        assert_eq!(
+            joined(&rest(&page, 200)),
+            (vec![wire(4, 16, true)], vec![4])
+        );
+    }
+
+    #[test]
+    fn an_overflowing_replay_gives_way_to_the_next_edit() {
+        let (page, _) = full_replay();
+        assert!(page.part(200).is_some());
+        taken(&page, &[damage(5, [0, 32, 16, 16]), tile(6, 32, false)]);
+        assert_eq!(
+            joined(&rest(&page, 200)),
+            (vec![wire(6, 32, false)], vec![])
+        );
+        assert_eq!(taken(&page, &[restart(7)]).0, [2]);
+        assert!(page.part(200).is_none());
     }
 
     #[test]
