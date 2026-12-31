@@ -218,8 +218,8 @@ CPU H.264 session, and a build without it (`PIXELFLUX_ENABLE_GPL=0` →
 (`encoders/oh264.rs`) with the same wire framing; selkies reads the exported names to
 name the encoder and to keep a WebRTC offer on OpenH264 at the 4:2:0 profile. Every session, on every backend,
 converts with the BT.709 matrix — the sRGB
-desktop's own primaries and transfer — at limited range for 4:2:0 and full range for the software
-4:4:4 sessions, and declares it; VP8 is the exception its bitstream forces, one color-space bit
+desktop's own primaries — at limited range for 4:2:0 and full range for the software
+4:4:4 sessions, and declares it with the sRGB transfer; VP8 is the exception its bitstream forces, one color-space bit
 whose only defined value is BT.601 — told BT.709 out of band, Firefox reads neither the decoder
 configuration nor the RTP color-space extension and inverts the other matrix. A device that
 converts in fixed function is the other exception, and only where it is probed and found to

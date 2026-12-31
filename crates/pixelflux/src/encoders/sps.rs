@@ -31,6 +31,12 @@
 //! refuses the frame after a gap a set does not. The encoders here leave the flag clear, so it is
 //! set in their sets (`allow_gaps`); OpenH264's encoder sets it itself.
 
+/// The sRGB transfer function as ITU-T H.273 codes it, which every header written here declares: the
+/// pixels are the desktop's own, and no conversion touches their curve. BT.709's code names a camera's
+/// curve, which macOS shows with a gamma of 1.961, lighter than the desktop and than the lossless
+/// tiles laid over the video.
+pub const SRGB_TRANSFER: u8 = 13;
+
 /// What a stream says about the color it carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorSignal {
@@ -46,15 +52,15 @@ impl ColorSignal {
     pub const BT601_FULL: Self = Self {
         full_range: true,
         primaries: 6,
-        transfer: 6,
+        transfer: SRGB_TRANSFER,
         matrix: 6,
     };
 
-    /// BT.709 at limited range, the crate's own convention for 4:2:0.
+    /// The BT.709 primaries and matrix at limited range, the crate's own convention for 4:2:0.
     pub const BT709_LIMITED: Self = Self {
         full_range: false,
         primaries: 1,
-        transfer: 1,
+        transfer: SRGB_TRANSFER,
         matrix: 1,
     };
 }

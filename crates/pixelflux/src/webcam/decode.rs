@@ -27,7 +27,7 @@ pub use crate::encoders::codec::Codec;
 use crate::encoders::codec::{
     FRAME_KEY, annexb_nals, av1_is_key, h264_frame_type, h265_frame_type, vp8_is_key, vp9_is_key,
 };
-use crate::encoders::sps;
+use crate::encoders::sps::{self, SRGB_TRANSFER};
 
 /// Whether an encoded frame is a key frame, read from the bitstream itself: every codec here
 /// declares it in its first bytes or NAL types.
@@ -87,28 +87,35 @@ pub fn new_decoder(codec: Codec) -> Result<Box<dyn Decoder>, String> {
 }
 
 /// The color a decoded stream declares: the matrix as ISO/IEC 23091-2 codes it (1 BT.709,
-/// 5 BT.470BG, 6 SMPTE 170M, 2 unspecified) and whether the range is full.
+/// 5 BT.470BG, 6 SMPTE 170M, 2 unspecified), the transfer in the same codes (1 BT.709, 13 sRGB,
+/// 2 unspecified, as in the two codecs that cannot declare one, VP8 and VP9), and whether the
+/// range is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorTags {
     pub matrix: u8,
+    pub transfer: u8,
     pub full_range: bool,
 }
 
 impl ColorTags {
     pub const BT709_LIMITED: Self = Self {
         matrix: 1,
+        transfer: SRGB_TRANSFER,
         full_range: false,
     };
     pub const BT709_FULL: Self = Self {
         matrix: 1,
+        transfer: SRGB_TRANSFER,
         full_range: true,
     };
     pub const BT470BG_LIMITED: Self = Self {
         matrix: 5,
+        transfer: 2,
         full_range: false,
     };
     pub const BT470BG_FULL: Self = Self {
         matrix: 5,
+        transfer: 2,
         full_range: true,
     };
 }
@@ -342,10 +349,12 @@ impl H264Backend {
             self.tags = Some(match sps::read_color(sps) {
                 Some(signal) => ColorTags {
                     matrix: signal.matrix,
+                    transfer: signal.transfer,
                     full_range: signal.full_range,
                 },
                 None => ColorTags {
                     matrix: 2,
+                    transfer: 2,
                     full_range: false,
                 },
             });
@@ -523,6 +532,7 @@ impl VpxBackend {
         {
             self.tags = Some(ColorTags {
                 matrix: if reserved { 2 } else { 5 },
+                transfer: 2,
                 full_range: clamping,
             });
         }
@@ -584,6 +594,7 @@ impl VpxBackend {
             };
             self.tags = Some(ColorTags {
                 matrix,
+                transfer: 2,
                 full_range: img.range == VPX_CR_FULL_RANGE,
             });
         }
@@ -704,6 +715,7 @@ impl Dav1dBackend {
         }
         let tags = unsafe { p.seq_hdr.as_ref() }.map(|s| ColorTags {
             matrix: s.mtrx as u8,
+            transfer: s.trc as u8,
             full_range: s.color_range != 0,
         });
         Ok(Some(Picture {
@@ -865,6 +877,7 @@ impl De265Backend {
             }
             let tags = Some(ColorTags {
                 matrix: de265_get_image_matrix_coefficients(image) as u8,
+                transfer: de265_get_image_transfer_characteristics(image) as u8,
                 full_range: de265_get_image_full_range_flag(image) != 0,
             });
             // The image lives only until the next libde265 call, so its planes are copied

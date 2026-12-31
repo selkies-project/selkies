@@ -2430,7 +2430,7 @@ impl NvencEncoder {
     ///    or ConstQP; infinite GOP (`gopLength` / `idrPeriod` = `0xFFFFFFFF`); `zeroReorderDelay`
     ///    and, for H.264, a bitstream-restriction VUI (`max_num_reorder_frames=0`) so no-reorder
     ///    decoders don't buffer; an explicit level from `nvenc_level` pinned from frame 1 so the
-    ///    level never bumps mid-stream; BT.709 primaries and transfer for the sRGB source, at
+    ///    level never bumps mid-stream; BT.709 primaries and the sRGB transfer for the source, at
     ///    limited range, with the matrix whichever conversion the session uses produces;
     ///    a decoded picture buffer of as many frames as the level admits, so a frame a client
     ///    lost can be left out of the predictions (`invalidate_reference`) with earlier frames
@@ -3175,8 +3175,8 @@ impl NvencSession {
     /// format, 8-bit input and output, parameter sets repeated on every key frame, and the
     /// color description every session converts with.
     ///
-    /// The whole description is BT.709 at limited range. Primaries and transfer describe the
-    /// source, sRGB desktop pixels, which shares both with BT.709; the matrix is what
+    /// The primaries and the matrix are BT.709's, at limited range, and the transfer is sRGB's.
+    /// Primaries and transfer describe the source, the desktop's pixels; the matrix is what
     /// `ChromaConvert` produces, and NVENC's own conversion — the fallback, and the 4:4:4
     /// sessions — follows the matrix declared here at the limited range it emits, which
     /// `gpu_hardware_conversion_matches_the_declared_matrix` holds it to. H.264 additionally
@@ -3207,7 +3207,7 @@ impl NvencSession {
         tuning: &NvencTuning,
     ) {
         let primaries = NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        let transfer = NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        let transfer = NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
         let matrix = NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709;
         let vui = |vui: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS| {
             vui.videoSignalTypePresentFlag = 1;
@@ -9414,9 +9414,9 @@ pub(crate) mod gpu_tests {
     /// The VUI has to describe what the session actually emits, on a real GPU and through the
     /// same caps negotiation a session takes: BT.709 at limited range, which is what the kernel
     /// writes for 4:2:0 and what NVENC's own conversion follows for 4:4:4. Primaries and
-    /// transfer follow the source, which is sRGB desktop pixels and therefore BT.709 too. A
-    /// client that inverts the wrong matrix, or expands a limited-range frame as full-range,
-    /// shifts color visibly.
+    /// transfer follow the source, the desktop's sRGB pixels: BT.709's primaries and sRGB's own
+    /// transfer. A client that inverts the wrong matrix, or expands a limited-range frame as
+    /// full-range, shifts color visibly.
     #[test]
     #[ignore]
     fn gpu_vui_describes_the_conversion() {
@@ -9440,7 +9440,7 @@ pub(crate) mod gpu_tests {
             );
             assert_eq!(
                 vui.transferCharacteristics as u32,
-                NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709 as u32
+                NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB as u32
             );
             assert_eq!(vui.videoFullRangeFlag, 0, "fullcolor={fullcolor}");
             assert_eq!(h264.chromaFormatIDC, if enc.is_fullcolor() { 3 } else { 1 });

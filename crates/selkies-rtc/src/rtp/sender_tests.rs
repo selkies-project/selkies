@@ -425,8 +425,8 @@ fn video_timing_legs_from_the_capture() {
 
 #[test]
 fn color_space_per_codec_on_every_packet_of_a_key_frame() {
-    assert_eq!(rtp_color_space(Codec::Vp8), Some((1, 1, 6, 1)));
-    assert_eq!(rtp_color_space(Codec::Vp9), Some((1, 1, 1, 1)));
+    assert_eq!(rtp_color_space(Codec::Vp8), Some((1, 13, 6, 1)));
+    assert_eq!(rtp_color_space(Codec::Vp9), Some((1, 13, 1, 1)));
     for codec in [Codec::H264, Codec::H265, Codec::Av1] {
         assert_eq!(rtp_color_space(codec), None);
     }
@@ -469,7 +469,7 @@ fn color_space_per_codec_on_every_packet_of_a_key_frame() {
     assert!(
         parsed[..3]
             .iter()
-            .all(|p| p.extensions.color_space == Some((1, 1, 6, 1)))
+            .all(|p| p.extensions.color_space == Some((1, 13, 6, 1)))
     );
     assert!(
         parsed[3..]

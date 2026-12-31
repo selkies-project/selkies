@@ -36,8 +36,8 @@ check('a full range session is told full range',
   full.fullRange === true && full.matrix === 'bt709', JSON.stringify(full));
 
 check('the primaries and transfer are the desktop\'s either way',
-  limited.primaries === 'bt709' && limited.transfer === 'bt709'
-  && full.primaries === 'bt709' && full.transfer === 'bt709');
+  limited.primaries === 'bt709' && limited.transfer === 'iec61966-2-1'
+  && full.primaries === 'bt709' && full.transfer === 'iec61966-2-1');
 
 const vp8 = decoderColorSpace('vp8', true);
 check('VP8 stays on the matrix its bitstream can name, at limited range',

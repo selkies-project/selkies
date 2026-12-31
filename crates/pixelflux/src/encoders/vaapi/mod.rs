@@ -25,7 +25,7 @@
 //! tries the surface formats
 //! the driver allocates and its video processor renders, read through a `VAProfileNone`
 //! configuration, until one survives the surface pool, the convert, and the codec open. Every
-//! session converts with the BT.709 matrix the sRGB source's own primaries and transfer belong
+//! session converts with the BT.709 matrix the sRGB source's own primaries belong
 //! to, at limited range, and declares it; VP8 is held to BT.601, the only matrix its bitstream
 //! can name, and Intel's i965 converts to a BT.601 of its own, which its H.264, H.265, and AV1
 //! sessions declare (`declared_color`). libva itself is loaded at run time, so the host's copy
@@ -68,7 +68,7 @@ use super::reference::{
     ReferenceWindow, SlotPlan,
 };
 use super::session::{RateSettings, check_host_frame};
-use super::sps::{ColorSignal, NoReorder, h264_frame_num_range};
+use super::sps::{ColorSignal, NoReorder, SRGB_TRANSFER, h264_frame_num_range};
 use crate::CaptureSettings;
 
 /// The slices an H.264 or HEVC picture is cut into, a decoder threading a frame across them.
@@ -3221,8 +3221,8 @@ struct ColorDescription {
 }
 
 impl ColorDescription {
-    /// The sRGB desktop picture every session starts from: BT.709 primaries and transfer,
-    /// full range.
+    /// The sRGB desktop picture every session starts from, at full range, as the video processor
+    /// is told it ([`Self::properties`]).
     const SRGB_SOURCE: Self = Self {
         primaries: 1,
         transfer: 1,
@@ -3231,12 +3231,14 @@ impl ColorDescription {
         rgb: true,
     };
 
-    /// The color as a stream's headers declare it.
+    /// The color as a stream's headers declare it, whose transfer is always sRGB's. The video
+    /// processor is told BT.709's on both sides of a conversion instead, so that no driver sees
+    /// two curves to convert between.
     fn signal(self) -> ColorSignal {
         ColorSignal {
             full_range: self.full_range,
             primaries: self.primaries,
-            transfer: self.transfer,
+            transfer: SRGB_TRANSFER,
             matrix: self.matrix,
         }
     }
@@ -3259,8 +3261,8 @@ impl ColorDescription {
 }
 
 /// The color a `codec` session on the driver `vendor` names declares, which its headers, its
-/// reported range, and what its video processor is asked for all read: BT.709, whose primaries
-/// and transfer the sRGB desktop source already carries, at limited range. VP8 is held to
+/// reported range, and what its video processor is asked for all read: the BT.709
+/// matrix and the primaries the sRGB desktop source already carries, at limited range. VP8 is held to
 /// BT.601, the only matrix its keyframe header's one color-space bit can name.
 ///
 /// Intel's i965 reads none of the color a conversion is handed: the BT.601 coefficients are

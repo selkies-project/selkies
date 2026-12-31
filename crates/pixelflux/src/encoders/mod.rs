@@ -3394,12 +3394,17 @@ mod software_tests {
         }
     }
 
-    /// Every session declares the BT.709 matrix it converts with, at limited range for 4:2:0
-    /// and full range for the x265 4:4:4 one, like x264. VP8 reads back as BT.470BG whatever it
+    /// Every session declares the BT.709 matrix it converts with and the sRGB transfer of its
+    /// source, at limited range for 4:2:0 and full range for the x265 4:4:4 one, like x264. VP9's
+    /// header has no field for a transfer. VP8 reads back as BT.470BG whatever it
     /// is handed: its keyframe header holds one color-space bit and BT.601 is its only defined
     /// value, so the transports carry the real matrix for that codec themselves.
     #[test]
-    fn sessions_declare_the_matrix_they_convert_with() {
+    fn sessions_declare_the_color_they_convert_with() {
+        let vp9 = ColorTags {
+            transfer: 2,
+            ..ColorTags::BT709_LIMITED
+        };
         for codec in lockstep_codecs() {
             let mut s = settings(codec);
             let mut enc = session(codec, &s, false);
@@ -3408,10 +3413,10 @@ mod software_tests {
                 .expect("encode");
             let mut dec = VideoDecoder::new(codec).expect("decoder");
             assert!(decode_one(&mut dec, &out));
-            let want = if codec == Codec::Vp8 {
-                ColorTags::BT470BG_LIMITED
-            } else {
-                ColorTags::BT709_LIMITED
+            let want = match codec {
+                Codec::Vp8 => ColorTags::BT470BG_LIMITED,
+                Codec::Vp9 => vp9,
+                _ => ColorTags::BT709_LIMITED,
             };
             assert_eq!(dec.color_tags(), Some(want), "{codec:?}");
             if software_fullcolor(codec) {
@@ -3424,7 +3429,7 @@ mod software_tests {
                 let mut dec = VideoDecoder::new(codec).expect("decoder");
                 assert!(decode_one(&mut dec, &out));
                 let want = if codec == Codec::Vp9 {
-                    ColorTags::BT709_LIMITED
+                    vp9
                 } else {
                     ColorTags::BT709_FULL
                 };

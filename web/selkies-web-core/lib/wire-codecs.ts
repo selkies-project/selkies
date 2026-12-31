@@ -508,7 +508,9 @@ export const codecStringFor = (codec: string, keyframe: Uint8Array | null, width
  * channel, and both honor the hint exactly. VP8 is held to BT.601 whatever the
  * session converted with, the one value its bitstream can name, because Firefox
  * reads that bit and ignores this; VP9 is told BT.709 because Chromium's
- * decoder does not read the matrix from the frame header.
+ * decoder does not read the matrix from the frame header. The transfer is sRGB's,
+ * as the desktop's pixels are: macOS shows video named BT.709 lighter than they
+ * are, and so than the lossless tiles over it.
  * @param codec The wire codec name or WebCodecs codec string.
  * @param fullRange Whether the session converted at full range.
  * @returns
@@ -516,7 +518,7 @@ export const codecStringFor = (codec: string, keyframe: Uint8Array | null, width
 export const decoderColorSpace = (codec: string, fullRange = false): VideoColorSpaceInit => {
   const vp8 = codec === 'vp8';
   const matrix = vp8 ? 'smpte170m' : 'bt709';
-  return { primaries: 'bt709', transfer: 'bt709', matrix, fullRange: !vp8 && !!fullRange };
+  return { primaries: 'bt709', transfer: 'iec61966-2-1', matrix, fullRange: !vp8 && !!fullRange };
 };
 
 /**
