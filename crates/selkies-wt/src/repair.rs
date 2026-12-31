@@ -116,16 +116,46 @@ impl Cut {
     }
 }
 
+/// The loss from which on a block's parity is bought by the chance that it does not suffice, and
+/// that chance: one frame in five hundred is asked for again, one in eight seconds at 60 a second.
+/// Under it three standard deviations over the mean come to about the same.
+const HEAVY: f64 = 0.08;
+const FALLS_SHORT: f64 = 0.002;
+/// The most loss parity is bought for.
+const LOSS_MOST: f64 = 0.3;
+
 /// The parity shards of a block of `data` against losing `loss` of what is sent: enough that three
-/// standard deviations over the mean are covered, and at least one where any loss was told of.
+/// standard deviations over the mean are covered, and at least one where any loss was told of. On
+/// a path that loses much, as many as leave [`FALLS_SHORT`] of the blocks to be asked for: a small
+/// block takes more than its data for that.
 pub fn parity(data: usize, loss: f64) -> usize {
     if loss <= 0.0 {
         return 0;
     }
-    let loss = loss.min(0.3);
+    let loss = loss.min(LOSS_MOST);
     let sent = data as f64 / (1.0 - loss);
     let need = sent * loss + 3.0 * (sent * loss * (1.0 - loss)).sqrt();
-    (need.ceil() as usize).clamp(1, PARITY_MAX.min(data.max(2)))
+    let need = (need.ceil() as usize).clamp(1, PARITY_MAX.min(data.max(2)));
+    if loss < HEAVY {
+        return need;
+    }
+    (need..PARITY_MAX)
+        .find(|extra| falls_short(data, *extra, loss) <= FALLS_SHORT)
+        .unwrap_or(PARITY_MAX)
+}
+
+/// The chance that fewer than `data` of `data + extra` shards come where each is lost with chance
+/// `loss`.
+fn falls_short(data: usize, extra: usize, loss: f64) -> f64 {
+    let odds = (1.0 - loss) / loss;
+    // From all of them lost to one short of enough.
+    let mut one = loss.powi((data + extra) as i32);
+    let mut sum = 0.0;
+    for came in 0..data {
+        sum += one;
+        one *= odds * (data + extra - came) as f64 / (came + 1) as f64;
+    }
+    sum
 }
 
 /// `extra` parity shards of a block of `data` and `spare` more, the spare never taking them past
@@ -272,7 +302,14 @@ mod tests {
     /// The published edge: a block of `k` and `m` is rebuilt from any `k`, never from fewer.
     #[test]
     fn any_as_many_shards_as_the_data_rebuild_it_and_no_fewer() {
-        for (len, loss) in [(14_000, 0.05), (14_000, 0.2), (60_000, 0.1), (3_000, 0.03)] {
+        for (len, loss) in [
+            (14_000, 0.05),
+            (14_000, 0.2),
+            (60_000, 0.1),
+            (3_000, 0.03),
+            (2_000, 0.25),
+            (160_000, 0.3),
+        ] {
             let data = message(len);
             let sent = shards(&[], Head::default(), &data, 1000, loss, 0);
             let have = len.div_ceil(1000);
@@ -310,8 +347,28 @@ mod tests {
     fn parity_grows_with_the_loss_told_of() {
         assert_eq!(parity(14, 0.0), 0);
         let few: Vec<_> = [0.01, 0.03, 0.1, 0.2].map(|l| parity(14, l)).into();
-        assert_eq!(few, [2, 3, 6, 9]);
+        assert_eq!(few, [2, 3, 7, 11]);
         assert!(parity(1, 0.01) == 1);
+    }
+
+    /// However few shards a frame has and however much the path loses, about one frame in five
+    /// hundred waits for a round trip more, and the parity never goes down as the loss goes up.
+    #[test]
+    fn heavy_loss_leaves_few_frames_to_ask_for() {
+        for have in [1, 2, 4, 8, 14, 30, 80] {
+            let mut before = 0;
+            for loss in [0.05, 0.07, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3] {
+                let extra = parity(have, loss);
+                assert!(extra >= before, "{have} at {loss}: {extra} after {before}");
+                before = extra;
+                if loss >= HEAVY {
+                    let covered = whole(have, extra, loss, 50_000);
+                    assert!(covered > 0.997, "{have}+{extra} at {loss}: {covered}");
+                    let least = whole(have, extra - 1, loss, 50_000);
+                    assert!(least < 0.9995, "{have}+{extra} at {loss}: no fewer do");
+                }
+            }
+        }
     }
 
     #[test]
@@ -343,7 +400,7 @@ mod tests {
     /// own arithmetic to.
     #[test]
     fn the_parity_is_the_pages() {
-        let sent = shards(&[], Head::default(), &message(10), 4, 0.1, 0);
+        let sent = shards(&[], Head::default(), &message(10), 4, 0.07, 0);
         assert_eq!(sent.len(), 5);
         let hex = |s: &Bytes| -> String {
             s[SHARD_HEADER..]
@@ -381,8 +438,9 @@ mod tests {
                 let extra = parity(have, loss);
                 let covered = whole(have, extra, loss, 20_000);
                 assert!(covered > 0.98, "{have}+{extra} at {loss}: {covered}");
-                let spent = extra as f64 / have as f64;
-                assert!(spent < 3.0 * loss + 0.5, "{have}+{extra} at {loss}");
+                // Two more than that for a frame of a few shards, whose chance is coarse.
+                let most = have as f64 * (3.0 * loss + 0.5) + 2.0;
+                assert!((extra as f64) < most, "{have}+{extra} at {loss}");
             }
         }
         // A quarter of parity: nearly all at a tenth lost, half at a fifth, none at two fifths.

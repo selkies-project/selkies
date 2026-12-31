@@ -76,7 +76,7 @@ function joiner(): { join: ShardJoiner; got: Map<number, ArrayBuffer> } {
 }
 {
   const wrong: string[] = [];
-  for (const [len, extra] of [[1, 1], [999, 2], [14_000, 3], [14_321, 8], [60_000, 12]]) {
+  for (const [len, extra] of [[1, 1], [999, 2], [2_000, 5], [14_000, 3], [14_321, 8], [14_000, 17], [60_000, 12]]) {
     for (let round = 0; round < 40; round++) {
       const { join, got } = joiner();
       const left = shardsOf(0, message(len), 1000, extra);
