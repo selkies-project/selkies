@@ -6,9 +6,9 @@
 
 /** The Linux installer's choice of package on a read-only `/usr`. @module */
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const root = mkdtempSync(join(tmpdir(), 'selkies-install-'));
@@ -26,6 +26,7 @@ function command(name: string, body: string): void {
 }
 command('findmnt', 'printf "%s\\n" "$TEST_MOUNT_OPTIONS"');
 command('id', 'case "$1" in -u) echo 1000 ;; -un) echo testuser ;; *) exit 1 ;; esac');
+command('uname', 'if [ "$1" = -m ]; then echo x86_64; else echo Linux; fi');
 command('sudo', 'echo called > "$TEST_SUDO_MARK"');
 command('apt-get', 'exit 99');
 command('curl', `out=''
@@ -34,15 +35,18 @@ while [ "$#" -gt 0 ]; do
 done
 case "$url" in */SHA256SUMS) cp "$TEST_MANIFEST" "$out" ;; *) cp "$TEST_PAYLOAD" "$out" ;; esac`);
 
+// A system the installer knows by name takes the AppImage whatever its mounts are.
+const named = existsSync('/run/ostree-booted') || (existsSync('/etc/os-release') && /^ID="?steamos\b/m.test(readFileSync('/etc/os-release', 'utf8')));
+
 let failed = false;
 try {
-    for (const [options, wantsAppImage] of [['ro,relatime', true], ['rw,relatime', false]] as const) {
+    for (const [options, wantsAppImage] of [['ro,relatime', true], ['rw,relatime', named]] as const) {
         const home = join(root, options.slice(0, 2));
         mkdirSync(home);
         const mark = join(home, 'sudo');
         const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, SELKIES_VERSION: '2.3.2', TEST_MOUNT_OPTIONS: options, TEST_SUDO_MARK: mark, TEST_MANIFEST: manifest, TEST_PAYLOAD: payload };
         delete env.SELKIES_FORMAT;
-        const result = spawnSync('sh', [resolve(import.meta.dirname, '../../scripts/install.sh')], { env, encoding: 'utf8' });
+        const result = spawnSync('sh', [join(import.meta.dirname, '../../scripts/install.sh')], { env, encoding: 'utf8' });
         const app = existsSync(join(home, '.local/bin/selkies'));
         const elevated = existsSync(mark);
         const pass = result.status === 0 && app === wantsAppImage && elevated !== wantsAppImage;
