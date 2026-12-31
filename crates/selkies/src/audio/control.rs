@@ -864,10 +864,11 @@ impl AudioControl {
 
     /// Provision the `SelkiesVirtualMic` control plane shared by both transports.
     ///
-    /// Creates the `input` and, unless capturing a direct source, capture null sinks, loads `module-virtual-source` bridging
-    /// `input.monitor` to a recordable source, and makes it the default source so an app
-    /// recording it hears the client's forwarded mic. The capture sink becomes the default
-    /// output unless the capture names a direct source or the source lookup fails. The PCM data
+    /// Creates the `input` sink and, unless a source is captured directly, the capture's, loads
+    /// `module-virtual-source` bridging `input.monitor` to a recordable source, and makes it the
+    /// default source, so an app recording that hears the client's forwarded mic. The capture's
+    /// sink becomes the default output unless a source is captured directly or the lookup of the
+    /// sources fails. The PCM data
     /// plane (pcmflux `AudioPlayback` into the `input` sink) belongs to the caller.
     ///
     /// Idempotent: an existing `SelkiesVirtualMic` is reused, so the websockets mic path and the
