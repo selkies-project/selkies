@@ -885,9 +885,9 @@ struct RawFrame {
 }
 
 impl RawFrame {
-    /// A small report can precede the canvas repaint. Its invalidations stay
-    /// dirty until a packed read, the only way to start a still here. Keep a
-    /// settled baseline across those reports only while taking planes directly.
+    /// Small reports and narrowed repaints stay dirty until a packed read.
+    /// While taking planes directly, a redraw against the same settled pixels
+    /// can add damage but cannot withdraw a change that is already due.
     fn still_damage(
         &self,
         direct: bool,
@@ -901,13 +901,10 @@ impl RawFrame {
         if self.changed.is_empty() {
             return &[];
         }
-        let small = !framebuffer::large_report(&self.changed);
-        let safe = *leading
-            || ((small || self.repaint.is_some())
-                && still.settled_at(i32::from(self.width), i32::from(self.height)));
-        *leading = safe && small;
+        *leading = (self.repaint.is_some() || !framebuffer::large_report(&self.changed))
+            && (*leading || still.settled_at(i32::from(self.width), i32::from(self.height)));
         match &self.repaint {
-            Some(rects) if safe => &rects[..rects.iter().take_while(|r| r.size.w != 0).count()],
+            Some(rects) if *leading => &rects[..rects.iter().take_while(|r| r.size.w != 0).count()],
             _ => &self.changed,
         }
     }
@@ -2441,25 +2438,33 @@ mod pool_tests {
         still.frame(256, 256, Some(damage), None, false, at);
         assert!(!still.settled_at(256, 256));
         frame.changed[0] = framebuffer::StillRect::new((0, 0).into(), (256, 256).into());
-        frame.repaint = Some([framebuffer::StillRect::new((0, 0).into(), (0, 0).into()); 2]);
+        let empty = framebuffer::StillRect::new((0, 0).into(), (0, 0).into());
+        let mark = framebuffer::StillRect::new((48, 35).into(), (16, 1).into());
+        frame.repaint = Some([mark, empty]);
+        let damage = frame.still_damage(true, &mut leading, &still);
+        assert_eq!(damage, [mark]);
+        still.frame(256, 256, Some(damage), None, false, at);
+        frame.repaint = Some([empty; 2]);
         let damage = frame.still_damage(true, &mut leading, &still);
         assert!(damage.is_empty());
         let next = at + Duration::from_secs(1);
+        still.frame(256, 256, Some(damage), None, false, at);
+        frame.changed.clear();
+        frame.repaint = None;
+        let damage = frame.still_damage(false, &mut leading, &still);
         still.frame(256, 256, Some(damage), read(), false, next);
         still.settle();
         let sent = still.frame(256, 256, Some(&[]), None, false, next);
         assert!(matches!(
             sent.as_slice(),
             [StillUpdate::Tile {
-                rect: [16, 32, 16, 16],
+                rect: [16, 32, 48, 16],
                 more: false,
                 ..
             }]
         ));
-        assert_eq!(
-            frame.still_damage(false, &mut leading, &still),
-            frame.changed
-        );
+        assert!(!leading);
+        assert!(still.settled_at(256, 256));
     }
 
     /// A full acquire -> publish -> take -> recycle round-trip returns the same surface, and

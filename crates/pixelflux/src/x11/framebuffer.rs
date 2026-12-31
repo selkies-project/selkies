@@ -812,6 +812,8 @@ pub(crate) struct FramebufferGrab {
     pub fb: SharedFramebuffer,
     /// The last packed surface whose pixels match the reported damage.
     rgb: Option<usize>,
+    /// A small difference earns one more comparison against the same packed pixels.
+    followup: bool,
     /// The drawing count of a successful conversion to planes.
     converted: Option<u64>,
     pending: Vec<Vec<u64>>,
@@ -833,6 +835,7 @@ impl FramebufferGrab {
         Self {
             fb,
             rgb: None,
+            followup: false,
             converted: None,
             pending: vec![vec![u64::MAX; words]; surfaces],
             drawn: vec![u64::MAX; words],
@@ -1049,6 +1052,7 @@ impl FramebufferGrab {
     /// damage and copying can already be in the pixels without having been
     /// reported to the encoder. Its pending bits rule the reference out.
     pub(super) fn remember_rgb(&mut self, idx: usize) {
+        self.followup = false;
         self.rgb = (!self.fb.drawn() && !self.fb.retired()).then_some(idx);
     }
 
@@ -1057,9 +1061,9 @@ impl FramebufferGrab {
         self.converted = None;
     }
 
-    /// After an idle still read, compare only the first substantial repaint.
-    /// Consume the reference even on equality so continuous redraws cannot
-    /// turn this into a full scan every frame. A race keeps the full report.
+    /// Compare a canvas repaint and, if it changed a small area, one redraw.
+    /// Both use the last packed still. Equality, a race, or the second comparison
+    /// spends the reference so continuous draws cannot scan it every frame.
     pub(super) fn still_damage(
         &mut self,
         surfaces: &[super::ShmSurface],
@@ -1090,6 +1094,10 @@ impl FramebufferGrab {
         fence(Ordering::Acquire);
         if self.fb.drawing_count() != seq || self.fb.retired() {
             return None;
+        }
+        if !self.followup && area[0].size.w != 0 {
+            self.rgb = Some(idx);
+            self.followup = true;
         }
         Some(area)
     }
@@ -1291,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn even_an_equal_repaint_spends_the_one_comparison_per_packed_read() {
+    fn an_equal_repaint_spends_the_reference() {
         repaint_fixture(|grab, surfaces, host| {
             repaint_mark_all(&grab.fb);
             assert!(grab.convert(1, host, REPAINT_REGION, 1));
@@ -1426,6 +1434,14 @@ mod tests {
             assert_eq!(
                 grab.still_damage(surfaces, REPAINT_REGION, &big),
                 Some([repaint_rect(0, 7, 16, 1), repaint_rect(224, 237, 16, 1)])
+            );
+            draw(&grab.fb, (31, 11, 1, 1), 9);
+            repaint_mark_all(&grab.fb);
+            assert!(grab.convert(1, host, REPAINT_REGION, 1));
+            let next = grab.changed(REPAINT_REGION);
+            assert_eq!(
+                grab.still_damage(surfaces, REPAINT_REGION, &next),
+                Some([repaint_rect(0, 7, 32, 1), repaint_rect(224, 237, 16, 1)])
             );
             assert_eq!(grab.rgb, None);
         });
