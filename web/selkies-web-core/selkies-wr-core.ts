@@ -3997,9 +3997,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * Pulls the server clipboard once on connect (cache-only; the server
 			 * drops a viewer's `cr`), then restores the session settings and
 			 * starts the client metrics loop. Input is bound for the page
-			 * lifetime, so a reopened channel needs no rebind. It runs again on
-			 * the same channel when what it sent went out before the browser's
-			 * end of the channel was open (`WebRTCClient._onPeerdDataChannel`).
+			 * lifetime, so a reopened channel needs no rebind. The first message
+			 * from the server starts this once per input channel.
 			 */
 			webrtc.ondatachannelopen = (): void => {
 				console.log("Data channel opened");
@@ -4023,7 +4022,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				loadLastSessionSettings();
 				void settleFullColorSupport().then(settleTenBitSupport).then(sendClientPersistedSettings);
 
-				// One loop per channel: a reopened channel restarts it.
+				// A new channel replaces the previous metrics loop.
 				if (metricsLoopId !== null) clearInterval(metricsLoopId);
 				metricsLoopId = setInterval(async (): Promise<void> => {
 					if (connectionStat.connectionFrameRate === Number.parseInt(String(connectionStat.connectionFrameRate), 10)) {
