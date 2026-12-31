@@ -9412,9 +9412,9 @@ pub(crate) mod gpu_tests {
     /// The VUI has to describe what the session actually emits, on a real GPU and through the
     /// same caps negotiation a session takes: BT.709 at limited range, which is what the kernel
     /// writes for 4:2:0 and what NVENC's own conversion follows for 4:4:4. Primaries and
-    /// transfer follow the source, which is sRGB desktop pixels and therefore BT.709 too. A
-    /// client that inverts the wrong matrix, or expands a limited-range frame as full-range,
-    /// shifts color visibly.
+    /// transfer follow the source, the desktop's sRGB pixels: BT.709's primaries and sRGB's own
+    /// transfer. A client that inverts the wrong matrix, or expands a limited-range frame as
+    /// full-range, shifts color visibly.
     #[test]
     #[ignore]
     fn gpu_vui_describes_the_conversion() {

@@ -460,6 +460,7 @@ mod x265 {
 
     use crate::encoders::convert::{samples_mut, word_bytes_mut};
 
+    use super::super::sps::SRGB_TRANSFER;
     use super::*;
 
     /// HEVC's filler data NAL unit type (FD_NUT).
@@ -687,7 +688,7 @@ mod x265 {
                 ("fps", format!("{}/{}", rate.fps.num, rate.fps.den)),
                 ("range", if i444 { "full" } else { "limited" }.into()),
                 ("colorprim", "bt709".into()),
-                ("transfer", "iec61966-2-1".into()),
+                ("transfer", SRGB_TRANSFER.to_string()),
                 ("colormatrix", "bt709".into()),
                 ("keyint", "-1".into()),
                 ("scenecut", "0".into()),

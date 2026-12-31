@@ -3222,7 +3222,7 @@ struct ColorDescription {
 
 impl ColorDescription {
     /// The sRGB desktop picture every session starts from, at full range, as the video processor
-    /// is told it ([`Self::signal`]).
+    /// is told it ([`Self::properties`]).
     const SRGB_SOURCE: Self = Self {
         primaries: 1,
         transfer: 1,
