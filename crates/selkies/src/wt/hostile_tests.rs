@@ -61,6 +61,8 @@ struct Relay {
     largest: Arc<AtomicUsize>,
     /// Every fifth of the server's packets comes a few milliseconds after those sent behind it.
     jumbled: Arc<AtomicBool>,
+    /// Of a hundred packets so many are lost at random, each way.
+    stray: Arc<AtomicUsize>,
 }
 
 /// Relay to `server`; past `most` datagrams of the client's nothing goes on.
@@ -81,11 +83,18 @@ async fn relay_late(server: SocketAddr, most: usize, late: Duration) -> Relay {
     let (left, most_back) = (holes.clone(), largest.clone());
     let jumbled = Arc::new(AtomicBool::new(false));
     let jumbling = jumbled.clone();
+    let stray = Arc::new(AtomicUsize::new(0));
+    let straying = stray.clone();
     tokio::spawn(async move {
         let mut up = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let mut client = None;
-        let send = |socket: &Arc<UdpSocket>, data: &[u8], to: SocketAddr, more: Duration| {
-            if night.load(Ordering::Relaxed) {
+        let mut dice = 7919u64;
+        let mut send = |socket: &Arc<UdpSocket>, data: &[u8], to: SocketAddr, more: Duration| {
+            dice = dice
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let strays = (dice >> 33) as usize % 100 < straying.load(Ordering::Relaxed);
+            if strays || night.load(Ordering::Relaxed) {
                 return;
             }
             let (socket, data) = (socket.clone(), data.to_vec());
@@ -135,6 +144,7 @@ async fn relay_late(server: SocketAddr, most: usize, late: Duration) -> Relay {
         holes,
         largest,
         jumbled,
+        stray,
     }
 }
 
@@ -861,6 +871,47 @@ async fn what_a_burst_of_losses_took_comes_again() {
         }
     });
     assert!(all.await.is_ok(), "all of it comes");
+}
+
+/// A path that loses one packet in seven at random, both ways, still brings a stream of 8 Mbit/s: its
+/// frames come whole, by their parity, about as soon as they do where nothing is lost.
+#[tokio::test]
+async fn a_path_that_loses_much_at_random_carries_the_picture() {
+    const FRAMES: u32 = 480;
+    const COUNTED: u32 = 180;
+    let served = served();
+    let offer = served.offered(Role::Viewer, "").await;
+    let relay = relay_late(served.addr, usize::MAX, Duration::from_millis(25)).await;
+    let quic = served.quic(&offer, relay.addr, transport()).await;
+    let (_, page) = served.ask_for_session(&offer, Some(ORIGIN), quic).await;
+    let mut page = page.unwrap();
+    page.text("server_settings").await;
+    relay.stray.store(15, Ordering::Relaxed);
+    let client = served.client();
+    let frame: Bytes = [4u8, 1, 0, 9].into_iter().chain([7; 16_600]).collect();
+    let mut joiner = selkies_wt::join::Joiner::default();
+    let mut soon = 0;
+    let began = Instant::now();
+    let due = |number: u32| began + Duration::from_micros(16_667) * number;
+    for number in 0..FRAMES + 12 {
+        if number < FRAMES {
+            client.fire(Out::Binary(frame.clone()));
+        }
+        let until = due(number + 1).into();
+        while let Ok(datagram) = tokio::time::timeout_at(until, page.conn.read_datagram()).await {
+            let body = datagram.unwrap().slice(1..);
+            let now = Instant::now();
+            if body[0] == OPCODE_SHARD
+                && let Ok(Some(whole)) = joiner.push(&body, now)
+                && whole.number >= COUNTED
+                && now < due(whole.number) + Duration::from_millis(100)
+            {
+                soon += 1;
+            }
+        }
+    }
+    let of = FRAMES - COUNTED;
+    assert!(soon * 100 >= of * 95, "{soon} of {of} frames came in time");
 }
 
 /// A path that delivers out of order loses nothing by it, so the server pays for no parity, which
