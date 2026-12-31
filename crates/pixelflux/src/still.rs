@@ -17,10 +17,10 @@
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
 //! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
 //! first time the whole frame, then only what changed. A refresh compressing past its byte limit is
-//! skipped. The smallest PNGs of the last such refresh are kept within one MiB. A later change
-//! can pay for the rest of the picture out of the same byte limit. Its tiles close their own
-//! group first, then the unchanged PNGs close a second group. Damage cancels a refresh
-//! and brings all its tiles back for another try. If that retry is too large, the worker tries
+//! skipped. The smallest PNGs of the last such refresh are kept within one MiB. The next change
+//! takes those with it that nothing changed since, as far as the same byte limit goes: its own
+//! tiles close their group first, then the unchanged ones close a second group. Damage cancels
+//! a refresh and brings all its tiles back for another try. If that retry is too large, the worker tries
 //! the change alone when it fits in one tile, using the pixels it already has. Where the GPU holds the
 //! frames, the rectangle is read back in bands, one a render tick that changed nothing
 //! ([`StillRead`]): the renderer draws the next frame only once the band before it crossed, so a
@@ -212,37 +212,23 @@ impl Drop for StillRead {
 /// A refresh's tiles: where each lies in the frame, and its PNG.
 type Encoded = Vec<(Rectangle<i32, Physical>, Vec<u8>)>;
 
-/// A page that followed a restart still needs clears for its old tiles. A new page
-/// only holds the blocks sent since that restart.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Coverage {
-    #[default]
-    Missing,
-    Previous,
-    Current,
-}
-
-/// The last rejected refresh. An empty buffer still names a region that needs fresh pixels.
+/// What was kept of the last rejected refresh, the smallest first.
 struct Pending {
     stamp: u32,
     tiles: Encoded,
 }
 
-/// Keep the smallest PNGs first, up to one MiB. Skip a plan with more than 512 records.
+/// The smallest of `tiles`, up to one MiB together. One that takes more than a byte a pixel is
+/// of a photograph: a few exact strips of it are megabytes for what nobody sees.
 fn keep(mut tiles: Encoded) -> Encoded {
-    if tiles.len() > 512 {
-        return Vec::new();
-    }
-    let mut left = 1 << 20;
-    tiles.sort_unstable_by_key(|(r, png)| (png.len(), r.loc.y, r.loc.x));
-    for (_, png) in &mut tiles {
-        if png.len() <= left {
-            left -= png.len();
-            png.shrink_to_fit();
-        } else {
-            *png = Vec::new();
-        }
-    }
+    tiles.retain(|(r, png)| png.len() as i64 <= i64::from(r.size.w) * i64::from(r.size.h));
+    tiles.sort_unstable_by_key(|(_, png)| png.len());
+    let mut kept = 0;
+    tiles.retain_mut(|(_, png)| {
+        kept += png.len();
+        png.shrink_to_fit();
+        kept <= 1 << 20
+    });
     tiles
 }
 
@@ -268,7 +254,7 @@ pub struct StillRefresh {
     height: i32,
     cols: usize,
     dirty: Vec<bool>,
-    covered: Vec<Coverage>,
+    covered: Vec<bool>,
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
     stamp: u32,
@@ -342,13 +328,6 @@ impl StillRefresh {
             if restart {
                 // A page that follows the screen still needs a clear where it changes.
                 self.dirty.fill(true);
-                // Old coverage still needs clearing, but cannot stand in for
-                // pixels a page joining at this restart has never received.
-                for block in &mut self.covered {
-                    if *block == Coverage::Current {
-                        *block = Coverage::Previous;
-                    }
-                }
                 self.abandon();
                 out.push(StillUpdate::Restart {
                     stamp: self.stamp,
@@ -366,7 +345,7 @@ impl StillRefresh {
                 any = true;
                 self.dirty[i] = true;
                 self.changed_at[i] = self.stamp;
-                cleared[i] |= std::mem::take(&mut self.covered[i]) != Coverage::Missing;
+                cleared[i] |= std::mem::take(&mut self.covered[i]);
             }
         }
         if any {
@@ -446,7 +425,7 @@ impl StillRefresh {
         self.cols = in_blocks(self.width) as usize;
         let n = self.cols * in_blocks(self.height) as usize;
         self.dirty = vec![true; n];
-        self.covered = vec![Coverage::Missing; n];
+        self.covered = vec![false; n];
         self.changed_at = vec![self.stamp; n];
         self.abandon();
     }
@@ -530,7 +509,7 @@ impl StillRefresh {
         }
         self.retry_since = None;
         if let Some(tiles) = done.rejected {
-            self.pending = (!tiles.is_empty()).then_some(Pending {
+            self.pending = Some(Pending {
                 stamp: done.stamp,
                 tiles,
             });
@@ -538,70 +517,32 @@ impl StillRefresh {
         let Some(tiles) = done.tiles else {
             return;
         };
-        let mut left = self.max_bytes;
-        if self.pending.is_some() {
-            left -= tiles.iter().map(|(_, png)| png.len()).sum::<usize>();
-        }
+        let sent: usize = tiles.iter().map(|(_, png)| png.len()).sum();
+        let before = out.len();
         self.publish(w, h, done.stamp, tiles, out);
-        if self.pending.is_some() && done.stamp != self.stamp {
-            self.recover(w, h, left, out);
+        if out.len() > before && done.stamp != self.stamp {
+            let saved = self.unchanged(self.max_bytes.saturating_sub(sent));
+            self.publish(w, h, self.stamp, saved, out);
         }
     }
 
-    /// Keep a change's own end marker. A second group in the same turn can complete
-    /// the picture if every missing tile is still valid and the combined bytes fit.
-    fn recover(&mut self, w: u16, h: u16, mut left: usize, out: &mut Vec<StillUpdate>) {
-        let Some(mut pending) = self.pending.take() else {
-            return;
+    /// The kept tiles that hold what the screen shows now, within `left` bytes. Planning another
+    /// read clears a dirty bit, so what counts is damage since theirs, across zero too.
+    fn unchanged(&mut self, mut left: usize) -> Encoded {
+        let Some(Pending { stamp, mut tiles }) = self.pending.take() else {
+            return Vec::new();
         };
-        // Planning another read may have cleared a dirty bit since this
-        // earlier read. Check for damage in (pending.stamp, now] across zero.
-        let age = self.stamp.wrapping_sub(pending.stamp);
-        let mut missing = 0;
-        // Check the largest (usually missing) tiles first.
-        let fits = pending.tiles.iter_mut().rev().all(|(rect, png)| {
-            let gaps = self
-                .blocks(*rect)
-                .filter(|&i| self.covered[i] != Coverage::Current)
-                .count();
-            if gaps == 0 {
-                *png = Vec::new();
-                return true;
-            }
-            if png.is_empty()
-                || png.len() > left
-                || self
-                    .blocks(*rect)
-                    .any(|i| self.stamp.wrapping_sub(self.changed_at[i]) < age)
-            {
-                return false;
-            }
-            missing += gaps;
-            left -= png.len();
-            true
+        let age = self.stamp.wrapping_sub(stamp);
+        tiles.retain(|(rect, png)| {
+            let room = left.checked_sub(png.len());
+            let mut blocks = self.blocks(*rect);
+            let still = blocks
+                .all(|i| !self.dirty[i] && self.stamp.wrapping_sub(self.changed_at[i]) >= age);
+            left = room.filter(|_| still).unwrap_or(left);
+            still && room.is_some()
         });
-        // The saved rectangles are disjoint. They must fill every hole, including
-        // any left outside this refresh by an earlier rejection.
-        if !fits
-            || self.dirty.contains(&true)
-            || self
-                .covered
-                .iter()
-                .filter(|&&c| c != Coverage::Current)
-                .count()
-                != missing
-        {
-            self.pending = Some(pending);
-            return;
-        }
-        pending.tiles.retain(|(_, png)| !png.is_empty());
-        if pending.tiles.is_empty() {
-            return;
-        }
-        pending
-            .tiles
-            .sort_unstable_by_key(|(r, _)| (r.loc.y, r.loc.x));
-        self.publish(w, h, self.stamp, pending.tiles, out);
+        tiles.sort_unstable_by_key(|(r, _)| (r.loc.y, r.loc.x));
+        tiles
     }
 
     fn publish(&mut self, w: u16, h: u16, stamp: u32, tiles: Encoded, out: &mut Vec<StillUpdate>) {
@@ -611,9 +552,7 @@ impl StillRefresh {
                 blocks.iter().for_each(|&i| self.dirty[i] = true);
                 continue;
             }
-            blocks
-                .iter()
-                .for_each(|&i| self.covered[i] = Coverage::Current);
+            blocks.iter().for_each(|&i| self.covered[i] = true);
             out.push(StillUpdate::Tile {
                 stamp,
                 width: w,
@@ -1618,27 +1557,44 @@ mod tests {
     }
 
     #[test]
-    fn a_second_rejection_must_account_for_gaps_the_first_one_left() {
-        let (mut s, mut frame, mut t) = rejected();
-        let mut change = |first: usize, last: usize, flat: usize| {
-            frame[flat * 4096..last * 4096].fill(0);
-            let damage = rect(0, first as i32, 1024, (last - first) as i32);
-            s.frame(1024, 512, Some(&[damage]), None, false, t);
-            t += REFRESH_EVERY;
-            s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
-            s.settle();
-            let updates = s.frame(1024, 512, Some(&[]), None, false, t);
-            tiles_of(&updates, &frame, 1024)
-        };
-
-        // Six noisy bands still exceed one MiB. The seventh can be saved,
-        // but the eighth was only in the first, now discarded, refresh.
-        assert!(change(0, 448, 384).is_empty());
-        assert_eq!(area(&change(0, 384, 0)), 1024 * 384);
+    fn a_window_that_closes_brings_back_what_it_left_of_the_screen() {
+        // A window of noise in a flat screen, across a part of every tile it touches.
+        let (noisy, mut frame) = (noise(1024, 768), vec![42; 1024 * 768 * 4]);
+        for row in 50..650 {
+            let at = (row * 1024 + 100) * 4;
+            frame[at..at + 800 * 4].copy_from_slice(&noisy[at..at + 800 * 4]);
+        }
+        let mut s = StillRefresh::with_max_mib(1);
+        let t = Instant::now();
+        s.frame(1024, 768, None, None, false, t);
+        let t = t + STILL_AFTER;
+        s.frame(1024, 768, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        assert!(s.frame(1024, 768, Some(&[]), None, false, t).is_empty());
+        frame.fill(42);
+        let window = rect(100, 50, 800, 600);
+        s.frame(1024, 768, Some(&[window]), None, false, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(1024, 768, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        let updates = s.frame(1024, 768, Some(&[]), None, false, t);
+        let end = |u: &StillUpdate| matches!(u, StillUpdate::Tile { more: false, .. });
+        let own = 1 + updates.iter().position(end).expect("the change ends");
+        assert_eq!(updates[own..].iter().filter(|u| end(u)).count(), 1);
+        // Only the rows of tiles below the window were whole when they were read.
         assert_eq!(
-            change(448, 512, 448),
-            [[0, 448, 1024, 64], [0, 384, 1024, 64]]
+            tiles_of(&updates[own..], &frame, 1024),
+            [[0, 704, 1024, 64]]
         );
+    }
+
+    #[test]
+    fn strips_of_a_photograph_are_not_kept() {
+        let tile = |y, bytes| (rect(0, y, 64, 16), vec![0; bytes]);
+        let kept = keep(vec![tile(0, 1025), tile(16, 1024), tile(32, 10)]);
+        assert_eq!(kept, [tile(32, 10), tile(16, 1024)]);
+        let kept = keep(vec![(rect(0, 0, 1024, 1024), vec![0; 1 << 20]), tile(0, 1)]);
+        assert_eq!(kept, [tile(0, 1)], "the smallest, within one MiB");
     }
 
     #[test]
@@ -1658,11 +1614,8 @@ mod tests {
                 stamp: read,
                 tiles: vec![(rect(0, 0, 16, 16), vec![42])],
             });
-            let mut out = Vec::new();
-            s.advance(read, 16, 16, &mut out);
-            s.recover(16, 16, 1, &mut out);
-            assert_eq!(out.len(), usize::from(valid));
-            assert_eq!(s.covered[0] == Coverage::Current, valid);
+            s.advance(read, 16, 16, &mut Vec::new());
+            assert_eq!(s.unchanged(1).len(), usize::from(valid));
         }
     }
 
