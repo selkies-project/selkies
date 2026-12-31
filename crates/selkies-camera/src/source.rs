@@ -13,6 +13,15 @@
 //! A panic would take the Frame Server down, and every camera of the machine with it, so nothing
 //! here indexes, unwraps, or divides by what comes from outside.
 
+/// Tell a debugger, or a program that listens for what others tell one, what became of a source. The
+/// service has no log of ours, and its account may write none. A line names no pipe, no account,
+/// and no link, and there are a few for each start of a camera, none for each picture.
+macro_rules! trace {
+    ($($what:tt)*) => {
+        $crate::source::tell(format_args!($($what)*))
+    };
+}
+
 mod activate;
 mod media;
 mod stream;
@@ -20,13 +29,15 @@ mod stream;
 pub use activate::Activate;
 pub use media::Source;
 
+use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
 };
-use windows::core::{GUID, Result};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+use windows::core::{GUID, HSTRING, Result};
 
 use crate::picture::Size;
 use crate::wire;
@@ -38,6 +49,20 @@ struct Free<T>(T);
 // SAFETY: this module puts nothing but Media Foundation's own event queues, attributes, descriptors,
 // and tokens in it, which are free-threaded by their documentation.
 unsafe impl<T> Send for Free<T> {}
+
+/// [`trace`]'s end, never called with a lock held that a caller of the source waits for.
+fn tell(what: fmt::Arguments) {
+    // SAFETY: the call reads the text, which ends with a zero.
+    unsafe { OutputDebugStringW(&HSTRING::from(format!("selkies-camera: {what}\n"))) };
+}
+
+/// What a call came to, for [`trace`].
+fn end<T>(result: &Result<T>) -> String {
+    match result {
+        Ok(_) => "done".to_string(),
+        Err(error) => format!("{:#010x}", error.code().0),
+    }
+}
 
 /// `mutex`, whatever became of who held it last.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

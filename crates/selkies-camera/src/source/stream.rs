@@ -10,7 +10,7 @@
 //! and once it is gone, the picture is black.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
 use super::media::queue;
-use super::{Free, Server, Settings, lock};
+use super::{Free, Server, Settings, end, lock};
 use crate::library::Library;
 use crate::picture::{self, Format, Size};
 use crate::wire;
@@ -75,7 +75,13 @@ struct Inner {
 
 /// What the stream and its source both reach.
 struct Shared {
+    /// The source's number, for the trace.
+    number: u32,
     settings: Settings,
+    /// The requests taken since the source was made.
+    asked: AtomicU32,
+    /// Whether the trace says that a request was refused.
+    refused: AtomicBool,
     inner: Mutex<Option<Free<Inner>>>,
 }
 
@@ -107,6 +113,7 @@ impl Shared {
                     waiting: inner.waiting.clone(),
                 });
                 let pump = Pump {
+                    number: self.number,
                     library: Library::get()?,
                     run: run.clone(),
                     events: Free(inner.events.clone()),
@@ -246,7 +253,7 @@ fn media_type(library: &Library, size: Size, format: Format) -> Result<IMFMediaT
 }
 
 impl Stream {
-    pub fn new(library: &Library, settings: Settings) -> Result<(Self, StreamParts)> {
+    pub fn new(library: &Library, settings: Settings, number: u32) -> Result<(Self, StreamParts)> {
         let kinds = Format::ALL.map(|format| media_type(library, settings.size, format));
         let kinds = kinds.into_iter().collect::<Result<Vec<_>>>()?;
         let descriptor = library.stream(&kinds)?;
@@ -269,7 +276,10 @@ impl Stream {
             }
         }
         let shared = Arc::new(Shared {
+            number,
             settings,
+            asked: AtomicU32::new(0),
+            refused: AtomicBool::new(false),
             inner: Mutex::new(Some(Free(Inner {
                 events: library.event_queue()?,
                 descriptor: descriptor.clone(),
@@ -339,7 +349,8 @@ impl IMFMediaStream_Impl for Stream_Impl {
     }
 
     fn RequestSample(&self, token: Ref<IUnknown>) -> Result<()> {
-        self.shared.with(|inner| {
+        let shared = &self.shared;
+        let taken = shared.with(|inner| {
             if inner.state != MF_STREAM_STATE_RUNNING {
                 return Err(MF_E_INVALIDREQUEST.into());
             }
@@ -349,13 +360,22 @@ impl IMFMediaStream_Impl for Stream_Impl {
             }
             waiting.push_back(token.as_ref().cloned().map(Free));
             Ok(())
-        })
+        });
+        let number = shared.number;
+        if taken.is_ok() {
+            if shared.asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                trace!("source {number}: the first request for a sample");
+            }
+        } else if !shared.refused.swap(true, Ordering::Relaxed) {
+            trace!("source {number}: a request is refused: {}", end(&taken));
+        }
+        taken
     }
 }
 
 impl IMFMediaStream2_Impl for Stream_Impl {
     fn SetStreamState(&self, state: MF_STREAM_STATE) -> Result<()> {
-        match state {
+        let set = match state {
             MF_STREAM_STATE_RUNNING => self.shared.start(None, None),
             MF_STREAM_STATE_STOPPED => self.shared.stop(None),
             MF_STREAM_STATE_PAUSED => self.shared.with(|inner| {
@@ -367,7 +387,14 @@ impl IMFMediaStream2_Impl for Stream_Impl {
                 Ok(())
             }),
             _ => Err(MF_E_INVALID_STATE_TRANSITION.into()),
-        }
+        };
+        let number = self.shared.number;
+        trace!(
+            "source {number}: SetStreamState({}): {}",
+            state.0,
+            end(&set)
+        );
+        set
     }
 
     fn GetStreamState(&self) -> Result<MF_STREAM_STATE> {
@@ -377,6 +404,7 @@ impl IMFMediaStream2_Impl for Stream_Impl {
 
 /// The thread of one run.
 struct Pump {
+    number: u32,
     library: &'static Library,
     run: Arc<Run>,
     events: Free<IMFMediaEventQueue>,
@@ -392,12 +420,22 @@ impl Pump {
         let mut shown = vec![0; wire::HEADER + size.bytes()];
         let mut next = shown.clone();
         let mut connection = None;
+        let number = self.number;
+        let (mut answered, mut pictures, mut failed) = (0u32, false, false);
+        trace!(
+            "source {number}: runs in {:?}, {} requests wait",
+            self.format,
+            lock(&self.run.waiting).len()
+        );
         while !self.run.stop.load(Ordering::Acquire) {
             let by = Instant::now() + TICK;
             if connection.is_none() {
                 connection = self.settings.server.as_ref().and_then(|s| connect(s, by));
                 // Nothing of the connection before is shown again
                 shown.fill(0);
+                if connection.is_some() {
+                    trace!("source {number}: connected to the server");
+                }
             }
             match &connection {
                 Some(server) => match server.read(&mut next, by) {
@@ -418,30 +456,47 @@ impl Pump {
                 },
                 None => thread::sleep(by.saturating_duration_since(Instant::now())),
             }
-            let picture = match &connection {
-                Some(_) => wire::read(&shown, size).unwrap_or(&black),
-                None => &black,
-            };
-            if !lock(&self.run.waiting).is_empty()
-                && let Ok(sample) = self.sample(picture)
-            {
-                self.answer(&sample);
+            let picture = connection.as_ref().and_then(|_| wire::read(&shown, size));
+            if !pictures && picture.is_some() {
+                pictures = true;
+                trace!("source {number}: the server's first picture");
+            }
+            if lock(&self.run.waiting).is_empty() {
+                continue;
+            }
+            match self.sample(picture.unwrap_or(&black)) {
+                Ok(sample) if self.answer(&sample) => {
+                    answered = answered.saturating_add(1);
+                    if answered == 1 {
+                        trace!("source {number}: the first sample is handed over");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if !failed => {
+                    failed = true;
+                    trace!("source {number}: no sample: {}", end::<()>(&Err(error)));
+                }
+                Err(_) => {}
             }
         }
+        trace!("source {number}: ran, {answered} samples handed over");
     }
 
     /// Hand `sample` to who asked first, where the stream has not stopped meanwhile. A request that
-    /// fails waits on for the next picture, since nobody would ask again for it.
-    fn answer(&self, sample: &IMFSample) {
+    /// fails waits on for the next picture, since nobody would ask again for it. Whether it was
+    /// answered.
+    fn answer(&self, sample: &IMFSample) -> bool {
         let mut waiting = lock(&self.run.waiting);
         if self.run.stop.load(Ordering::Acquire) {
-            return;
+            return false;
         }
-        if let Some(token) = waiting.front()
-            && self.hand_over(sample, token.as_ref()).is_ok()
-        {
+        let answered = waiting
+            .front()
+            .is_some_and(|token| self.hand_over(sample, token.as_ref()).is_ok());
+        if answered {
             waiting.pop_front();
         }
+        answered
     }
 
     fn hand_over(&self, sample: &IMFSample, token: Option<&Free<IUnknown>>) -> Result<()> {

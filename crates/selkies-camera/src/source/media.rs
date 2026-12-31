@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, ERROR_SET_NOT_FOUND};
 use windows::Win32::Media::KernelStreaming::{IKsControl, IKsControl_Impl, KSIDENTIFIER};
@@ -25,7 +26,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknownImpl, Ref, Result, implement};
 
 use super::stream::{Stream, StreamParts};
-use super::{Free, Settings, hand, lock};
+use super::{Free, Settings, end, hand, lock};
 use crate::library::{self, Library};
 
 /// What a source has until it is shut down.
@@ -43,12 +44,16 @@ struct Open {
 /// The camera as Media Foundation sees it: live, with one stream, and neither pause nor seeking.
 #[implement(IMFMediaSourceEx, IMFGetService, IKsControl, IMFSampleAllocatorControl)]
 pub struct Source {
+    /// Which of this process's sources it is, for the trace.
+    number: u32,
     open: Mutex<Option<Free<Open>>>,
 }
 
 impl Source {
     /// The source with what the camera's `attributes` say, read into `settings`.
     pub(super) fn new(attributes: &IMFAttributes, settings: Settings) -> Result<Self> {
+        static MADE: AtomicU32 = AtomicU32::new(1);
+        let number = MADE.fetch_add(1, Ordering::Relaxed);
         let library = Library::get()?;
         let own = library.attributes()?;
         // SAFETY: calls on objects of the system, whose references they take themselves.
@@ -59,11 +64,17 @@ impl Source {
                 own.SetUnknown(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION, &profiles)?;
             }
         }
-        let (stream, parts) = Stream::new(library, settings)?;
+        let told = match &settings.server {
+            Some(_) => "of a server",
+            None => "of no server",
+        };
+        trace!("source {number}: made, {:?}, {told}", settings.size);
+        let (stream, parts) = Stream::new(library, settings, number)?;
         let presentation = library.presentation(&parts.descriptor)?;
         // SAFETY: a call with a number; the one stream is there.
         unsafe { presentation.SelectStream(0)? };
         Ok(Source {
+            number,
             open: Mutex::new(Some(Free(Open {
                 events: library.event_queue()?,
                 attributes: own,
@@ -141,7 +152,7 @@ impl IMFMediaSource_Impl for Source_Impl {
         }
         let source: IMFMediaSourceEx = self.to_interface();
         let source = IMFMediaSource::from(source);
-        self.with(|open| {
+        let started = self.with(|open| {
             let (mut selected, mut descriptor) = (false.into(), None);
             // SAFETY: calls on the system's objects, which write what they are handed.
             unsafe {
@@ -179,11 +190,13 @@ impl IMFMediaSource_Impl for Source_Impl {
             }
             open.started = true;
             Ok(())
-        })
+        });
+        trace!("source {}: Start: {}", self.number, end(&started));
+        started
     }
 
     fn Stop(&self) -> Result<()> {
-        self.with(|open| {
+        let stopped = self.with(|open| {
             if !std::mem::take(&mut open.started) {
                 return Err(MF_E_INVALID_STATE_TRANSITION.into());
             }
@@ -193,7 +206,9 @@ impl IMFMediaSource_Impl for Source_Impl {
             // SAFETY: a call on the system's object.
             unsafe { open.presentation.DeselectStream(0)? };
             queue(&open.events, MESourceStopped.0, &now)
-        })
+        });
+        trace!("source {}: Stop: {}", self.number, end(&stopped));
+        stopped
     }
 
     fn Pause(&self) -> Result<()> {
@@ -206,7 +221,9 @@ impl IMFMediaSource_Impl for Source_Impl {
         };
         open.parts.shut_down();
         // SAFETY: a call on the system's queue.
-        unsafe { open.events.Shutdown() }
+        let shut = unsafe { open.events.Shutdown() };
+        trace!("source {}: Shutdown: {}", self.number, end(&shut));
+        shut
     }
 }
 
