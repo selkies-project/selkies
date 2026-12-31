@@ -100,6 +100,17 @@ impl Queued {
         }
     }
 
+    /// Supply every block of this tile that nothing else does.
+    fn supply(&mut self, held: &mut HashSet<[usize; 2]>) {
+        let [x0, y0, x1, y1] = self.at;
+        let at = (y0..y1).flat_map(|y| (x0..x1).map(move |x| [x, y]));
+        for (block, supply) in at.zip(&mut self.fresh) {
+            if held.insert(block) {
+                *supply = Supply::New;
+            }
+        }
+    }
+
     /// Give an admitted change the blocks it can supply in this saved tile.
     ///
     /// A later clear can drop the whole saved tile. Its unchanged overlap
@@ -363,12 +374,11 @@ impl StillTiles {
             queue.retain_tiles(|t| {
                 t.fresh.contains(&Supply::New) || !t.fresh.contains(&Supply::Margin)
             });
-            // The incoming tile can itself cover a released margin.
-            for (b, supply) in blocks(rect).zip(&mut tile.fresh) {
-                if queue.held.insert(b) {
-                    *supply = Supply::New;
-                }
-            }
+            // The incoming tile can itself cover a released margin, and a saved tile that waits
+            // still has the rest of it.
+            let Queue { saved, held, .. } = &mut *queue;
+            tile.supply(held);
+            saved.iter_mut().for_each(|saved| saved.supply(held));
             room = fits(&queue);
         }
         if !room {
@@ -912,6 +922,42 @@ mod tests {
         let queue = page.queue.lock();
         assert!(queue.follows);
         assert_eq!(queue.tiles.front().unwrap().stamp, 3);
+        assert_eq!(queue.saved.front().unwrap().stamp, 2);
+    }
+
+    #[test]
+    fn a_saved_tile_supplies_again_what_a_dropped_margin_took_from_it() {
+        let page = capable();
+        let saved = StillUpdate::Tile {
+            stamp: 2,
+            width: 64,
+            height: 48,
+            rect: [0, 16, 64, 32],
+            more: false,
+            png: vec![2; 100],
+        };
+        offer(&page, &[tile(1, 0, false), saved]);
+        assert!(page.part(200).is_some());
+        let change = StillUpdate::Tile {
+            stamp: 4,
+            width: 64,
+            height: 48,
+            rect: [0, 0, 64, 32],
+            more: false,
+            png: vec![4; 100],
+        };
+        taken(
+            &page,
+            &[damage(3, [0, 0, 16, 16]), change, damage(5, [0, 0, 64, 16])],
+        );
+        // No room for the margin beside this change, nor for one more tile.
+        let edit = Bytes::from(vec![0; QUEUED_MAX - 100]);
+        page.push(edit, 6, [0, 0, 64, 16], false);
+        taken(&page, &[restart(7), tile(8, 16, false)]);
+        let queue = page.queue.lock();
+        assert!(queue.follows, "the replay displaced the change");
+        assert_eq!(queue.tiles.len(), 1);
+        assert_eq!(queue.tiles.front().unwrap().stamp, 6);
         assert_eq!(queue.saved.front().unwrap().stamp, 2);
     }
 
