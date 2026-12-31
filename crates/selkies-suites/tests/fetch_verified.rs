@@ -55,6 +55,18 @@ XWvZkRT+u+yzH1s5yFYBqc2JTrrJvRU=
 =QnvN
 -----END PGP PUBLIC KEY BLOCK-----
 ";
+/// The packet of a version 4 public key and that of a secret one, each in a block of its own; no
+/// key of anybody's.
+const OTHER_KEY: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+xgYEAAAAABY=
+-----END PGP PUBLIC KEY BLOCK-----
+";
+const SECRET_KEY: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----
+
+xQYEAAAAABY=
+-----END PGP PRIVATE KEY BLOCK-----
+";
 const MOZILLA_FINGERPRINT: &str = "35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3";
 
 /// The hosts the proxy answers for.
@@ -403,9 +415,11 @@ fn a_download_is_the_one_its_source_names() {
     let url = "https://example.invalid/key.asc";
     let key = || HashMap::from([(url.to_owned(), MOZILLA_KEY.as_bytes().to_vec())]);
     let (err, _) = run(&network, key(), &["key", url, MOZILLA_FINGERPRINT, out_arg]);
+    // Armored anew, without the checksum line.
+    let kept = MOZILLA_KEY.replace("=QnvN\n", "");
     checks.check(
         "Mozilla's key parses to the fingerprint Mozilla publishes",
-        err.is_none() && read(&out) == MOZILLA_KEY.as_bytes(),
+        err.is_none() && read(&out) == kept.as_bytes(),
         err.unwrap_or_default(),
     );
     let spaced = MOZILLA_FINGERPRINT
@@ -440,6 +454,34 @@ fn a_download_is_the_one_its_source_names() {
     checks.check(
         "a page that is no key is refused",
         err.is_some() && !out.exists(),
+        err.unwrap_or_default(),
+    );
+    for (what, file) in [
+        ("another key", format!("{OTHER_KEY}{MOZILLA_KEY}")),
+        ("a secret key", format!("{MOZILLA_KEY}{SECRET_KEY}")),
+    ] {
+        let served = HashMap::from([(url.to_owned(), file.into_bytes())]);
+        let (err, _) = run(
+            &network,
+            served,
+            &["key", url, MOZILLA_FINGERPRINT, out_arg],
+        );
+        checks.check(
+            &format!("a file with {what} beside the one named fails and leaves no file"),
+            err.is_some() && !out.exists(),
+            err.unwrap_or_default(),
+        );
+    }
+    let file = format!("Read this first:\n {OTHER_KEY}{MOZILLA_KEY}");
+    let served = HashMap::from([(url.to_owned(), file.into_bytes())]);
+    let (err, _) = run(
+        &network,
+        served,
+        &["key", url, MOZILLA_FINGERPRINT, out_arg],
+    );
+    checks.check(
+        "the file holds the keys that were checked and nothing else that was sent",
+        err.is_none() && read(&out) == kept.as_bytes(),
         err.unwrap_or_default(),
     );
 

@@ -21,7 +21,8 @@
 #         Prints the commit.
 #     fetch-verified key URL FINGERPRINT[,FINGERPRINT...] OUT
 #         An OpenPGP public key file, armored or not, whose every primary key
-#         has to be one of the fingerprints listed.
+#         has to be one of the fingerprints listed. OUT is the packets that
+#         were checked, armored.
 #
 # A token in /run/secrets/github_token, GITHUB_TOKEN or GH_TOKEN is sent to
 # GitHub's API where present, whose anonymous rate is 60 requests an hour; it
@@ -232,7 +233,8 @@ be() {
 }
 
 # The fingerprints of every primary key in the OpenPGP key file FILE, one a
-# line, upper case. Fails on anything it cannot read as key packets.
+# line, upper case; the packets themselves are left in ${WORK}/key.bin. Fails on
+# anything it cannot read as the packets of public keys.
 fingerprints() {
     keys="${WORK}/key.bin"
     if grep -a -q -- '-----BEGIN PGP' "$1"; then
@@ -286,6 +288,9 @@ fingerprints() {
                     i += size
                 }
                 if (length_ < 1 || i + length_ > n) { print "error"; exit }
+                # Signature, public key, user ID, subkey, user attribute: all
+                # a public key file is made of.
+                if (tag != 2 && tag != 6 && tag != 13 && tag != 14 && tag != 17) { print "error"; exit }
                 if (tag == 6) print b[i], i, length_
                 i += length_
             }
@@ -331,7 +336,14 @@ key() {
         printf '%s\n' "${allowed}" | grep -qxF "${fingerprint}" \
             || fail "${out}" "${url} holds keys ${shown_found}, not only ${shown_allowed}"
     done
-    put "${WORK}/key" "${out}"
+    # What was checked is what is written: another reader of the download may
+    # take it apart differently.
+    {
+        printf '%s\n\n' '-----BEGIN PGP PUBLIC KEY BLOCK-----'
+        base64 -w 64 "${WORK}/key.bin"
+        printf '%s\n' '-----END PGP PUBLIC KEY BLOCK-----'
+    } > "${WORK}/key.asc"
+    put "${WORK}/key.asc" "${out}"
 }
 
 case "${1:-}" in
