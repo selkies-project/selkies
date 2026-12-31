@@ -22,7 +22,7 @@ selkies-sealskin = { path = "../selkies-sealskin" }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
-dirs = "6"
+dirs = "7"
 log = { version = "0.4", features = ["std"] }
 parking_lot = "0.12"
 # The pictures of a clipboard that are neither PNG nor JPEG, by what `arboard` brings along.
@@ -56,7 +56,7 @@ souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] 
 [target.'cfg(not(any(target_os = "ios", target_os = "macos", target_family = "wasm")))'.dependencies]
 glutin = "0.32.3"
 glutin-winit = "0.5.0"
-glow = "0.16"
+glow = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
@@ -65,7 +65,7 @@ rustix = { version = "1", features = ["fs"] }
 selkies-winsec = { path = "../selkies-winsec" }
 # The decoder's pictures on their way to OpenGL, in the types `selkies-client-core` has them in, and the
 # interfaces of the camera.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
@@ -73,7 +73,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
 ] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -159,10 +159,10 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11-dl = "2.21"
 # The version the screen readers' and the media keys' libraries have.
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies]
-x11rb = { version = "0.13", features = ["allow-unsafe-code", "dri3", "present", "screensaver", "shape", "xfixes", "xinput"] }
+x11rb = { version = "0.14", features = ["allow-unsafe-code", "dri3", "present", "screensaver", "shape", "xfixes", "xinput"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }
@@ -171,7 +171,7 @@ libc = "0.2"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 ndk = { version = "0.9.0", features = ["rwh_06", "audio", "api-level-28"] }
 ndk-sys = "0.6"
-rqrr = { version = "0.10", default-features = false }
+rqrr = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

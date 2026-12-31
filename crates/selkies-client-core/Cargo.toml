@@ -43,7 +43,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-websockets = { version = "0.13", default-features = false, features = ["client", "getrandom", "aws_lc_rs", "rustls-bring-your-own-connector", "rustls-tls12"] }
 # WebTransport (`wt`), over the QUIC and the HTTP/3 parts the server has it over.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-web-transport-proto = "0.7"
+web-transport-proto = "0.8"
 libloading = "0.9"
 openh264 = "0.9"
 yuv = { version = "0.8.9", features = ["fast_mode"] }
@@ -54,7 +54,7 @@ xkeysym = "0.2"
 
 # Media Foundation's decoders and the device they decode on; `mfplat.dll` is looked up at run time.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
