@@ -386,8 +386,9 @@ export class WebRTCSignaling {
         if (data.startsWith("ERROR")) {
             if (data === "ERROR peer server not found") {
                 this._setError("Server not found. Retrying...");
+                const socket = this._ws_conn;
                 setTimeout(() => {
-                    this._setupCall();
+                    if (this._ws_conn === socket && socket?.readyState === WebSocket.OPEN) this._setupCall();
                 }, 1000);
             }
             return;
