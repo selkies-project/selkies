@@ -569,6 +569,12 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         PreferredBackend::Wayland => {
             let cmd_tx = wl_tx.unwrap();
             let display_id = opts.display_id;
+            // A page may have started the display while the sound was waited for: its capture is
+            // recorded then, and not replaced by one of the recorder's own.
+            let own = own.filter(|_| {
+                let alive = crate::wayland::compositor::wayland_alive().lock().unwrap();
+                !alive.contains(&display_id)
+            });
             let registry = |entry: TapEntry, own: Option<(u32, CaptureSettings)>| WlRegistry {
                 shared: shared.clone(),
                 keyframe_interval_us: (opts.effective_keyframe_s() * 1e6) as u64,
