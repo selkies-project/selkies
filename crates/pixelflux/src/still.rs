@@ -987,7 +987,7 @@ fn damage_only(job: &Job, pngs: Encoded, max_bytes: usize) -> (Option<Encoded>, 
         return (Some(same), keep(rest));
     }
     same.extend(rest);
-    let saved = keep(same);
+    let mut saved = keep(same);
     if coincide {
         return (None, saved);
     }
@@ -995,6 +995,11 @@ fn damage_only(job: &Job, pngs: Encoded, max_bytes: usize) -> (Option<Encoded>, 
     let retry = compress(job, |n| {
         bytes.fetch_add(n, Ordering::Relaxed) + n <= max_bytes
     });
+    if retry.is_ok() {
+        // A shorter last strip can leave full strips in both plans. Count those only once.
+        let key = |r: &Rectangle<i32, Physical>| (r.loc.y, r.loc.x, r.size.h, r.size.w);
+        saved.retain(|(rect, _)| job.tiles.binary_search_by_key(&key(rect), key).is_err());
+    }
     (retry.ok(), saved)
 }
 
@@ -1953,6 +1958,22 @@ mod tests {
             );
             assert!(!s.wants_pixels(t + REFRESH_EVERY));
         }
+    }
+
+    #[test]
+    fn a_change_with_a_short_last_strip_leaves_its_full_strips_out_of_the_background() {
+        let (mut s, mut frame, t) = rejected();
+        frame[..64 * 4096].fill(42);
+        frame[64 * 4096] ^= 255;
+        s.frame(1024, 512, Some(&[rect(0, 0, 1024, 80)]), None, true, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        let updates = s.frame(1024, 512, Some(&[]), None, false, t);
+        assert_eq!(
+            tiles_of(&updates, &frame, 1024),
+            [[0, 0, 1024, 64], [0, 64, 1024, 16], [0, 448, 1024, 64]]
+        );
     }
 
     #[test]
