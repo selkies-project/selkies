@@ -241,8 +241,9 @@ fn keep(mut tiles: Encoded) -> Encoded {
 }
 
 /// A page following a restart still needs clears for its old tiles. A joining
-/// page can only have tiles published since that restart.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// page can only have tiles published since that restart. Saved tiles count as old ones: only
+/// some pages take them, the rest still wait for the next refresh there.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Coverage {
     #[default]
     Missing,
@@ -564,10 +565,10 @@ impl StillRefresh {
         };
         let sent: usize = tiles.iter().map(|(_, png)| png.len()).sum();
         let before = out.len();
-        self.publish(w, h, done.stamp, tiles, out);
+        self.publish((w, h), done.stamp, tiles, Coverage::Current, out);
         if out.len() > before && done.stamp != self.stamp {
             let saved = self.unchanged(self.max_bytes.saturating_sub(sent));
-            self.publish(w, h, self.stamp, saved, out);
+            self.publish((w, h), self.stamp, saved, Coverage::Previous, out);
         }
     }
 
@@ -590,7 +591,15 @@ impl StillRefresh {
         tiles
     }
 
-    fn publish(&mut self, w: u16, h: u16, stamp: u32, tiles: Encoded, out: &mut Vec<StillUpdate>) {
+    /// Hand over the `tiles` nothing changed since, as one group, their blocks `held` at least.
+    fn publish(
+        &mut self,
+        (width, height): (u16, u16),
+        stamp: u32,
+        tiles: Encoded,
+        held: Coverage,
+        out: &mut Vec<StillUpdate>,
+    ) {
         for (rect, png) in tiles {
             let blocks: Vec<usize> = self.blocks(rect).collect();
             if blocks.iter().any(|&i| self.dirty[i]) {
@@ -599,11 +608,11 @@ impl StillRefresh {
             }
             blocks
                 .iter()
-                .for_each(|&i| self.covered[i] = Coverage::Current);
+                .for_each(|&i| self.covered[i] = self.covered[i].max(held));
             out.push(StillUpdate::Tile {
                 stamp,
-                width: w,
-                height: h,
+                width,
+                height,
                 rect: [
                     wire(rect.loc.x),
                     wire(rect.loc.y),
@@ -1897,6 +1906,8 @@ mod tests {
             panic!("expected the change and its background to end separately");
         };
         assert!((1..(1 << 31)).contains(&last.wrapping_sub(first)));
+        #[cfg(target_os = "linux")]
+        assert!(!s.settled_at(1024, 512), "a page may have no saved tile");
         let t = t + REFRESH_EVERY;
         assert!(s.frame(1024, 512, Some(&[]), None, false, t).is_empty());
         assert!(!s.wants_pixels(t));
