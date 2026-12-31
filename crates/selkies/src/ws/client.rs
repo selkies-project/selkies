@@ -1942,6 +1942,9 @@ pub async fn run_writer<S>(
         } else {
             0
         };
+        if pieces.is_some() && counted != 0 {
+            client.flight.lock().interleaved(counted);
+        }
         let began = now();
         let message = client.ping_message(out.frame);
         let result =

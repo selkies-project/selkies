@@ -1049,6 +1049,22 @@ impl Flight {
         Some(rates[(rates.len() - 1) / 2])
     }
 
+    /// Move the end of the frame going out in pieces past a binary message between them.
+    /// The page counts that message at once, so reserve its place before the write can
+    /// race an ack. [`Self::wrote`] counts its bytes when the write completes.
+    pub(super) fn interleaved(&mut self, len: usize) {
+        let before = self.bulk_written;
+        self.bulk_written += len as u64;
+        if let Some(sent) = self.out.back_mut()
+            && sent.through == before
+        {
+            sent.through = self.bulk_written;
+        }
+        if matches!(self.numbering, Numbering::First(end) if end == before) {
+            self.numbering = Numbering::First(self.bulk_written);
+        }
+    }
+
     /// The newest bulk frame, told whole, goes out in pieces (`Client`'s `Pieces`).
     pub fn pieces_begun(&mut self) {
         if let Some(sent) = self.out.back_mut() {
@@ -2690,6 +2706,37 @@ mod tests {
         );
         assert!(!flight.names_an_earlier_frame(2800), "the new frame 1");
         assert!(!flight.names_an_earlier_frame(2800), "and for good");
+    }
+
+    #[test]
+    fn audio_between_pieces_does_not_count_the_first_frame_after_a_restart() {
+        let mut flight = Flight::default();
+        flight.open();
+        flight.wrote(1000, 10.0, true, Some(21), false, false);
+        assert!(stamp(&mut flight, 10.02, 1000, 21, 0.0));
+        flight.renumbered();
+        flight.opened(1304);
+        flight.wrote(1304, 10.04, true, Some(1), true, false);
+        flight.pieces_begun();
+
+        // The first piece and the audio add up to the whole frame. The ack beats the
+        // audio write back, and the same count comes again after the last piece went.
+        flight.interleaved(102);
+        let prefix = 1000 + 1202 + 102;
+        assert!(!stamp(&mut flight, 10.06, prefix, 21, 0.04));
+        assert!(flight.names_an_earlier_frame(prefix));
+        flight.wrote(102, 10.07, false, None, false, false);
+        flight.piece_done(10.08);
+        assert!(!stamp(&mut flight, 10.09, prefix, 21, 0.07));
+        let pacing = flight.bulk_pacing(10.09, 0.1, 500);
+        assert_eq!(pacing.counted, Some(21));
+        assert!(pacing.key_out && !pacing.empty);
+        assert_eq!(flight.in_flight(), 102);
+
+        assert!(stamp(&mut flight, 10.10, prefix + 102, 1, 0.0));
+        assert!(!flight.names_an_earlier_frame(prefix + 102));
+        assert_eq!(flight.counted_frame(), Some(1));
+        assert_eq!(flight.in_flight(), 0);
     }
 
     #[test]
