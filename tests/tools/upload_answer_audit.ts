@@ -73,6 +73,19 @@ check('a reason is shown up to a length', refusalOf(json(500, { message: 'x'.rep
   check('a server that is gone does, and is no success', end !== 'there' && asked.length === 6, `${end}, ${asked.length}`);
 }
 {
+  const { end } = await through(json(202, { status: 'delivering' }));
+  check('an accepted delivery without an id is not reported as complete', end === 'the server accepted the delivery without an id', end);
+}
+{
+  const { end, asked } = await through(goesOn, json(202, { status: 'delivering' }), there);
+  check('an incomplete answer is retried on the known delivery', end === 'there' && asked.join() === 'd1,d1', `${end}, ${asked.join()}`);
+}
+{
+  const incomplete = json(202, { status: 'delivering' });
+  const { end, asked } = await through(goesOn, incomplete, incomplete, incomplete, incomplete, incomplete, incomplete);
+  check('repeated incomplete answers do not report success', end !== 'there' && asked.length === 6, `${end}, ${asked.length}`);
+}
+{
   const { end, asked } = await through(proxy);
   check('nor is an upload a proxy did not pass on', end === 'the server answered 504' && asked.length === 0, end);
 }
