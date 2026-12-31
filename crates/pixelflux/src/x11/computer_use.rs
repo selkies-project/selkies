@@ -38,6 +38,7 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 
+pub use super::mpx_seat::set_agent_screen_rect;
 use crate::computer_use::{CuBackend, CuButton, encode_png_rgba};
 
 /// One wheel "click" of scroll per unit of CU `scroll_amount`, capped so a hostile amount
