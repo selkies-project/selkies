@@ -81,6 +81,29 @@ struct Queued {
     sent: usize,
 }
 
+impl Queued {
+    /// Give an admitted change the blocks it can supply in this saved tile.
+    ///
+    /// A later clear can drop the whole saved tile. Its unchanged overlap
+    /// must keep the change queued even if the edit itself is superseded.
+    /// Keep the saved tile only while it still adds blocks of its own.
+    fn yield_to(&mut self, change: &mut Self) -> bool {
+        let [l, t, r, b] = self.at;
+        let [x, y, right, bottom] = change.at;
+        if x >= r || right <= l || y >= b || bottom <= t {
+            return true;
+        }
+        for by in t.max(y)..b.min(bottom) {
+            for bx in l.max(x)..r.min(right) {
+                if std::mem::take(&mut self.fresh[(by - t) * (r - l) + bx - l]) {
+                    change.fresh[(by - y) * (right - x) + bx - x] = true;
+                }
+            }
+        }
+        self.fresh.contains(&true)
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     tiles: VecDeque<Queued>,
@@ -266,7 +289,7 @@ impl StillTiles {
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let mut queue = self.queue.lock();
         let ends = !more && queue.begun == Some(stamp);
-        let tile = queue.tile(message, stamp, rect, more);
+        let mut tile = queue.tile(message, stamp, rect, more);
         if !more {
             queue
                 .changed
@@ -286,6 +309,7 @@ impl StillTiles {
             queue.follows = false;
             return;
         }
+        queue.saved.retain_mut(|saved| saved.yield_to(&mut tile));
         queue.begun = more.then_some(stamp);
         queue.tiles.push_back(tile);
         drop(queue);
@@ -778,6 +802,45 @@ mod tests {
         taken(&page, &[damage(5, [0, 0, 16, 16]), tile(6, 0, false)]);
         let sent = [wire(6, 0, false), wire(2, 32, false)];
         assert_eq!(joined(&rest(&page, 200)), (sent.to_vec(), vec![]));
+    }
+
+    #[test]
+    fn dropping_a_saved_tile_keeps_the_unchanged_margin_of_a_change() {
+        let page = capable();
+        offer(&page, &[tile(1, 0, false), tile(2, 16, false)]);
+        assert_eq!(&page.part(200).unwrap()[3..], wire(1, 0, false));
+        taken(&page, &[damage(3, [0, 0, 16, 16])]);
+        let change = StillUpdate::Tile {
+            stamp: 4,
+            width: 64,
+            height: 48,
+            rect: [0, 0, 64, 32],
+            more: false,
+            png: vec![4; 100],
+        };
+        taken(&page, std::slice::from_ref(&change));
+        // The changed block changes again. Only the margin over the saved tile survives.
+        taken(&page, &[damage(5, [0, 0, 16, 32])]);
+        let expected = crate::ws::protocol::still_message(&change);
+        assert_eq!(joined(&rest(&page, 50)), (vec![expected], vec![]));
+    }
+
+    #[test]
+    fn a_replay_of_a_saved_tile_does_not_displace_a_queued_change() {
+        let page = capable();
+        offer(&page, &[tile(1, 0, false), tile(2, 16, false)]);
+        assert!(page.part(200).is_some());
+        page.push(
+            Bytes::from(vec![0; QUEUED_MAX - 100]),
+            3,
+            [0, 32, 64, 16],
+            false,
+        );
+        taken(&page, &[restart(4), tile(5, 16, false)]);
+        let queue = page.queue.lock();
+        assert!(queue.follows);
+        assert_eq!(queue.tiles.front().unwrap().stamp, 3);
+        assert_eq!(queue.saved.front().unwrap().stamp, 2);
     }
 
     #[test]
