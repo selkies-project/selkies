@@ -60,13 +60,14 @@ use log::{debug, info, warn};
 
 use crate::ws::client::PathKnown;
 use crate::ws::host::KeyFrameCause;
+use crate::ws::owed::{Answer, Before, OwedRate};
 use crate::ws::server::PACED_DEPTH_HOLD_S;
 use crate::ws::sounding::{self, SoundPhase, Sounding};
 use crate::ws::steer::{
     CongestionSteer, LinkAllowance, LinkProbeTick, PathProbe, RateHold, SteerTick,
     peak_ceiling_kbps,
 };
-use crate::ws::trains::{PathTrains, TrainRun, TrainTick};
+use crate::ws::trains::{PathTrains, TrainTick};
 use crate::ws::uplink::FloorHistory;
 
 /// How much stream may stand queued past the path's own round trip before the gate stops a
@@ -241,13 +242,7 @@ pub struct DisplayLink {
     held_cut: Option<HeldCut>,
     taken_back_at: Option<f64>,
     /// The steer before a queue cut the target, until the path said whether it carries that rate.
-    pub(super) owed: Option<Owed>,
-    /// The most a cut has read of the path since one was given back, that one's too, in kbps, until
-    /// a check without a queue delivers more: what the path answered for is unproven as long.
-    given_back: Option<f64>,
-    /// When the path may next be asked for a rate owed, and how long a run it spreads puts that off.
-    ask_at: f64,
-    ask_wait_s: f64,
+    pub(super) owed: OwedRate,
     /// What the writer's gauge read the path delivering at the last check, in bits a second,
     /// where it paces the path (`GateEffects::paced_bps`).
     paced_bps: Option<f64>,
@@ -343,7 +338,6 @@ impl DisplayLink {
         DisplayLink {
             acknowledged_frame_id: -1,
             backpressure_enabled: true,
-            ask_wait_s: Owed::WAIT_S,
             ..Default::default()
         }
     }
@@ -686,10 +680,7 @@ impl DisplayLink {
         self.link_acks_from = self.sent_bytes;
         self.link_steer = None;
         self.held_cut = None;
-        self.owed = None;
-        self.given_back = None;
-        self.ask_at = 0.0;
-        self.ask_wait_s = Owed::WAIT_S;
+        self.owed = OwedRate::default();
         self.link_delivered_bps = 0.0;
         self.link_carried = None;
         self.link_jitter_ms = None;
@@ -1394,18 +1385,8 @@ impl DisplayLink {
             kbps: current,
             peak_settled: self.peak_settled,
         });
-        if queue_s <= 0.0
-            && self
-                .given_back
-                .is_some_and(|read| delivered_bps / 1_000.0 * CongestionSteer::NEAR > read)
-        {
-            self.given_back = None;
-            self.ask_wait_s = Owed::WAIT_S;
-        }
-        if queue_s <= 0.0
-            && let Some(owed) = self.owed.as_mut()
-        {
-            owed.cleared = true;
+        if queue_s <= 0.0 {
+            self.owed.clean(delivered_bps / 1_000.0);
         }
         let uncut = (queue_s > 0.0 && !taken_back).then(|| steer.clone());
         // What a held segment lets go at once is no rate to climb to: the tick that takes a cut
@@ -1462,8 +1443,13 @@ impl DisplayLink {
         self.link_kbps = Some(rate);
         let cleanup_bps = path_now.filter(|bps| bps.is_infinite()).or(completed_bps);
         let settled = now >= steer.hold_until;
-        if taken_back || self.owed.as_ref().is_some_and(|owed| rate >= owed.kbps) {
-            self.forget_owed();
+        let ends = if taken_back {
+            self.owed.forget()
+        } else {
+            self.owed.reached(rate)
+        };
+        if ends {
+            self.drop_run();
         }
         if let Some(steer) = uncut.filter(|_| rate < current) {
             self.owe(steer, current, delivered_bps / 1_000.0, now);
@@ -1570,142 +1556,65 @@ struct HeldCut {
     peak_settled: bool,
 }
 
-/// The steer before a queue cut its target, whose path is asked whether it still carries that rate
-/// ([`TrainRun::asks`]).
-#[derive(Clone, Debug)]
-pub(super) struct Owed {
-    steer: CongestionSteer,
-    kbps: f64,
-    peak_settled: bool,
-    /// What the path delivered as it was cut, in kbps.
-    read_kbps: f64,
-    /// Whether the queue it was cut for has been gone since.
-    cleared: bool,
-    /// When the run on its way was sent.
-    asked_at: Option<f64>,
-}
-
-impl Owed {
-    /// How long after a run it spread, or answered for more than it carried, a path is asked again,
-    /// whatever cuts come meanwhile, doubling to `WAIT_MAX_S` until it carries more than a cut
-    /// read: a train stands in a narrow path ahead of the stream.
-    const WAIT_S: f64 = 1.0;
-    const WAIT_MAX_S: f64 = 30.0;
-    /// How many times the target in force a rate is worth asking for, and an answer taking: less
-    /// the climb wins back in a moment.
-    const GAIN: f64 = 1.25;
-    /// How long a run is waited for.
-    const LOST_S: f64 = 2.0;
-}
-
 impl DisplayLink {
-    /// Leave `kbps`, the target `steer` held until a queue cut it, owed.
-    ///
-    /// What came through behind a queue is the path's rate only where the stream made that queue.
-    /// Another flow's holds up as little as the stream sent meanwhile, and what it loses there
-    /// less, and none of the stream's own round trips tells the two apart. So the cut stands, and
-    /// the path is asked once the queue is gone. A cut that reads what the last one given back had
-    /// read, nothing more having come through between them, is the path's own: a hop that lets a
-    /// burst by at once would answer for a rate it does not carry.
+    /// Leave `kbps`, the target `steer` held until a queue cut it, owed (`OwedRate::cut`).
     pub(super) fn owe(&mut self, steer: CongestionSteer, kbps: f64, read_kbps: f64, now: f64) {
-        let again = self
-            .given_back
-            .is_some_and(|read| read_kbps >= read * (1.0 - CongestionSteer::MARK_BAND));
-        if let Some(read) = self.given_back.as_mut() {
-            *read = read.max(read_kbps);
-            self.put_off_asking(now);
-        }
-        if let Some(owed) = self.owed.as_mut().filter(|owed| owed.kbps >= kbps) {
-            if !owed.cleared || read_kbps < kbps * CongestionSteer::CARRIED_SHARE {
-                owed.read_kbps = read_kbps;
-                return;
-            }
-            // Under the lower target the stream filled the path, and queued on it again.
-            self.forget_owed();
-            return;
-        }
-        self.forget_owed();
-        if again || self.path_known.holds_to_bps.is_some() {
-            return;
-        }
-        self.owed = Some(Owed {
+        let before = Before {
             steer,
             kbps,
             peak_settled: self.peak_settled,
-            read_kbps,
-            cleared: false,
-            asked_at: None,
-        });
-    }
-
-    /// Ask no more until the wait is over, and wait twice as long the next time.
-    fn put_off_asking(&mut self, now: f64) {
-        self.ask_at = now + self.ask_wait_s;
-        self.ask_wait_s = (self.ask_wait_s * 2.0).min(Owed::WAIT_MAX_S);
-    }
-
-    /// Owe nothing any more, a run that asks on its way or not.
-    fn forget_owed(&mut self) {
-        if self.owed.take().is_some_and(|owed| owed.asked_at.is_some()) {
-            self.link_trains.run = None;
-            self.link_trains.ended = None;
+            audio_kbps: 0.0,
+        };
+        let known = self.path_known.holds_to_bps.is_some();
+        if self.owed.cut(before, read_kbps, known, now) {
+            self.drop_run();
         }
     }
 
-    /// The bytes of the first train to ask the path of a target at `rate` with, where enough more is
-    /// owed (`Owed::GAIN`) and it is time.
+    /// Have the run on its way ask for nothing.
+    fn drop_run(&mut self) {
+        self.link_trains.run = None;
+        self.link_trains.ended = None;
+    }
+
+    /// The bytes of the first train to ask the path of a target at `rate` for the one owed with.
     fn ask_owed(&mut self, rate: f64, now: f64) -> Option<usize> {
-        let owed = self.owed.as_mut()?;
-        if owed.asked_at.is_some()
-            || now < self.ask_at
-            || self.link_trains.run.is_some()
-            || rate * Owed::GAIN > owed.kbps
-        {
+        if self.link_trains.run.is_some() {
             return None;
         }
-        let run = TrainRun::asks(owed.kbps, TRAIN_MOST);
-        owed.asked_at = Some(now);
+        let run = self.owed.ask(rate, TRAIN_MOST, now)?;
         self.link_trains.ended = None;
         self.link_trains.run = Some(run);
         Some(run.bytes)
     }
 
-    /// Take the path's answer: the rate its trains crossed it at, less the steer's headroom, as
-    /// far as the one owed, with the steer as it was where that is all of it.
+    /// Take the path's answer for the rate owed, and the target it gives back.
     pub fn answer_owed(&mut self, now: f64) -> Option<f64> {
-        let asked_at = self.owed.as_ref()?.asked_at?;
+        if !self.owed.asked() {
+            return None;
+        }
         let late = self.link_trains.take_late();
         let ended = self.link_trains.ended.take();
-        if !late && ended.is_none() && now - asked_at < Owed::LOST_S {
-            return None;
+        let current = self.link_kbps.unwrap_or(f64::INFINITY);
+        let steer = self.link_steer.get_or_insert_default();
+        let answer = self.owed.answer(ended, late, steer, current, now);
+        if !matches!(answer, Answer::Awaited) {
+            self.link_trains.run = None;
         }
-        self.link_trains.run = None;
-        let mut owed = self.owed.take()?;
-        // An answer that gives little back is the path's as the cut read it.
-        let current = self.link_kbps.unwrap_or(owed.kbps);
-        let Some(kbps) = ended
-            .and_then(|end| end.crossed_kbps())
-            .filter(|kbps| kbps * CongestionSteer::HEADROOM >= current * Owed::GAIN)
+        let Answer::Carries {
+            kbps,
+            crossed_kbps,
+            before_kbps,
+            peak_settled,
+        } = answer
         else {
-            owed.asked_at = None;
-            self.owed = Some(owed);
-            self.put_off_asking(now);
             return None;
         };
-        let room = kbps * CongestionSteer::HEADROOM;
-        if room >= owed.kbps {
-            owed.steer.resume(now);
-            self.link_steer = Some(owed.steer);
-            self.peak_settled = owed.peak_settled;
-        } else if let Some(steer) = self.link_steer.as_mut() {
-            steer.widen(room, now);
-        }
-        let back = owed.kbps.min(room);
-        info!(target: "ws", "Congestion control: video bitrate {current:.0} -> {back:.0} kbps (the path carries {kbps:.0} kbps once its queue is gone; {:.0} before the cut)", owed.kbps);
-        self.given_back = Some(self.given_back.unwrap_or(0.0).max(owed.read_kbps));
+        info!(target: "ws", "Congestion control: video bitrate {current:.0} -> {kbps:.0} kbps (the path carries {crossed_kbps:.0} kbps once its queue is gone; {before_kbps:.0} before the cut)");
+        self.peak_settled = peak_settled.unwrap_or(self.peak_settled);
         self.held_cut = None;
-        self.link_kbps = Some(back);
-        Some(back)
+        self.link_kbps = Some(kbps);
+        Some(kbps)
     }
 }
 
@@ -1809,10 +1718,7 @@ impl DisplayLink {
         if pad.streaming && clear && bps <= 0.0 {
             train = self.ask_owed(rate, now);
         }
-        let asked = self
-            .owed
-            .as_ref()
-            .is_some_and(|owed| owed.asked_at.is_some());
+        let asked = self.owed.asked();
         if let Some(steer) = self
             .link_steer
             .as_mut()
@@ -3859,9 +3765,9 @@ mod tests {
             let was = s.current();
             s.state.answer_owed(t);
             if s.state.sounding.land_due || (t * 2.0).fract() < 1e-6 {
-                let owed = s.state.owed.as_ref().is_some_and(|o| o.asked_at.is_some());
+                let owed = s.state.owed.asked();
                 let outcome = s.steer(t);
-                let asks = s.state.owed.as_ref().is_some_and(|o| o.asked_at.is_some());
+                let asks = s.state.owed.asked();
                 steered.asked += usize::from(asks && !owed);
                 train = (outcome.train.map(|bytes| (t + rtt_ms / 1000.0, bytes))).or(train);
                 steered.targets.push(s.current());
@@ -3985,7 +3891,7 @@ mod tests {
                 s.rates()
             );
             s.run(&|_| 20.0, t, 1.0, plan(100.0, 100.0, 1));
-            let sent = s.state.owed.as_ref().is_some_and(|o| o.asked_at.is_some());
+            let sent = s.state.owed.asked();
             assert_eq!(sent, asked, "{back_s} {paced}");
         }
     }

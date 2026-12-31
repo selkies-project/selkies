@@ -35,7 +35,7 @@
 //! holds back.
 //!
 //! The rate a queue cut a target from is asked for apart from those runs, once the queue is gone
-//! (`DisplayLink::owe`): two segments first ([`TrainRun::asks`]), then what a transport sends at
+//! (`ws::owed`): two segments first ([`TrainRun::asks`]), then what a transport sends at
 //! once, which a path that carries the rate passes in a few milliseconds. That it carried it a
 //! moment ago stands in for the length a run of the others needs.
 //!
@@ -110,6 +110,11 @@ impl TrainRun {
             passed: (0, 0.0),
             asks: true,
         }
+    }
+
+    /// Whether the run asks for a rate (`asks`).
+    pub fn for_a_rate(&self) -> bool {
+        self.asks
     }
 
     pub const GROW_S: f64 = 0.04;
