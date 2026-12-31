@@ -21,7 +21,7 @@ driver = []
 client = ["dep:windows"]
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", optional = true, features = [
+windows = { version = "0.101", optional = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Security",
@@ -33,7 +33,7 @@ windows = { version = "0.62", optional = true, features = [
 # What tests/installed.rs, which runs on a Windows with the driver, asks Windows for besides
 [target.'cfg(windows)'.dev-dependencies]
 selkies-winsec = { path = "../selkies-winsec" }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
     "Win32_UI_Input_XboxController",
