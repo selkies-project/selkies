@@ -3,8 +3,8 @@ name: Release published
 # The Release workflow publishes the release and starts this on its tag, since
 # a release published with a run's token sends no `release` event; one a
 # maintainer publishes starts it too. The run's `latest` decision rides in the
-# release's notes as a marker; this applies it, whatever the release was
-# published with, then rebuilds the docs site, which lists the release and
+# release's notes, as their first line; this applies it, whatever the release
+# was published with, then rebuilds the docs site, which lists the release and
 # aliases `latest` to the release holding the badge. The run's `pypi` decision
 # rides beside it, and publishes the Selkies wheel and sdist and both native
 # wheel families through trusted publishers registered on each PyPI project for
@@ -34,7 +34,7 @@ jobs:
       latest: ${{ steps.release.outputs.latest }}
       pypi: ${{ steps.release.outputs.pypi }}
     steps:
-      - name: Read its tag, kind, and the run's markers
+      - name: Read its tag, kind, and the run's line
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,15 +46,14 @@ jobs:
             echo "::error::${TAG} is a draft"
             exit 1
           fi
-          body="$(jq -r .body release.json)"
-          case "${body}" in
-            *'<!-- selkies-release: latest=true -->'*) latest=true ;;
-            *'<!-- selkies-release: latest=false -->'*) latest=false ;;
-            *) latest= ;;
-          esac
-          case "${body}" in
-            *'<!-- selkies-release: pypi=true -->'*) pypi=true ;;
-            *) pypi=false ;;
+          # The run writes the first line; everything after it is the notes' text
+          first="$(jq -r '.body // "" | split("\n")[0] // "" | rtrimstr("\r")' release.json)"
+          case "${first}" in
+            '<!-- selkies-release: latest=true --><!-- selkies-release: pypi=true -->') latest=true pypi=true ;;
+            '<!-- selkies-release: latest=true --><!-- selkies-release: pypi=false -->') latest=true pypi=false ;;
+            '<!-- selkies-release: latest=false --><!-- selkies-release: pypi=true -->') latest=false pypi=true ;;
+            '<!-- selkies-release: latest=false --><!-- selkies-release: pypi=false -->') latest=false pypi=false ;;
+            *) latest='' pypi=false ;;
           esac
           {
             echo "tag=${TAG}"

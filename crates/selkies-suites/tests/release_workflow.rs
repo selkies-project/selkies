@@ -412,6 +412,11 @@ const SUMS: &str = "SHA256SUMS";
 
 /// The body the notes step writes for a release of `version`, with notes of 2.0.0 and no others.
 fn body(version: &str, prerelease: bool) -> String {
+    body_of(version, prerelease, !prerelease, false)
+}
+
+/// [`body`] of a run that decided `latest` and `pypi`.
+fn body_of(version: &str, prerelease: bool, latest: bool, pypi: bool) -> String {
     let step = step_script(
         &workflow("release.yaml"),
         "- name: Assemble the release notes",
@@ -429,8 +434,8 @@ fn body(version: &str, prerelease: bool) -> String {
         .args(["-e", "-c", &step])
         .current_dir(&work)
         .env("VERSION", version)
-        .env("LATEST", (!prerelease).to_string())
-        .env("PYPI", "false")
+        .env("LATEST", latest.to_string())
+        .env("PYPI", pypi.to_string())
         .env("PRERELEASE", prerelease.to_string())
         .env("WINDOWS", "success")
         .env("CLIENT", "")
@@ -466,6 +471,57 @@ fn a_pre_release_has_its_releases_notes_with_links_of_its_own() {
     );
     assert!(!early.contains("docs.selkies.io/2.0.0/"), "{early}");
     assert!(early.contains("docs.selkies.io/2.0.01/"), "{early}");
+}
+
+/// What the read step of release-published.yaml takes from a release with these notes, as
+/// `(latest, pypi)`, with a `gh` that answers with them.
+fn read_back(notes: &str) -> (String, String) {
+    let step = step_script(
+        &workflow("release-published.yaml"),
+        "- name: Read its tag, kind, and the run's line",
+    )
+    .expect("the read step");
+    let work = scratch("read");
+    let answer = serde_json::json!({"isDraft": false, "isPrerelease": false, "body": notes});
+    std::fs::write(work.join("answer.json"), answer.to_string()).expect("the answer");
+    std::fs::write(work.join("output"), "").expect("the output file");
+    let ran = Command::new("bash")
+        .args(["-e", "-c", &format!("gh() {{ cat answer.json; }}\n{step}")])
+        .current_dir(&work)
+        .env("TAG", "2.0.0")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("GITHUB_OUTPUT", work.join("output"))
+        .output()
+        .expect("bash");
+    let error = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{error}");
+    let output = std::fs::read_to_string(work.join("output")).expect("the output");
+    let _ = std::fs::remove_dir_all(&work);
+    let value = |name: &str| {
+        let line = output.lines().find_map(|line| line.strip_prefix(name));
+        line.expect("the output's line").to_owned()
+    };
+    (value("latest="), value("pypi="))
+}
+
+#[test]
+fn a_published_release_follows_the_line_its_run_wrote() {
+    let line = |latest: bool, pypi: bool| {
+        format!("<!-- selkies-release: latest={latest} --><!-- selkies-release: pypi={pypi} -->")
+    };
+    for (latest, pypi) in [(true, true), (true, false), (false, true), (false, false)] {
+        let decided = (latest.to_string(), pypi.to_string());
+        let notes = body_of("2.0.0", false, latest, pypi);
+        assert_eq!(read_back(&notes), decided);
+        // As the release page's form saves them.
+        assert_eq!(read_back(&notes.replace('\n', "\r\n")), decided);
+        let below = format!("{notes}\n* A line with {}", line(!latest, !pypi));
+        assert_eq!(read_back(&below), decided, "a line of the notes decides");
+    }
+    let undecided = (String::new(), "false".to_owned());
+    assert_eq!(read_back(""), undecided);
+    let below = format!("## What's Changed\n* {}", line(true, true));
+    assert_eq!(read_back(&below), undecided, "notes no run wrote");
 }
 
 /// The file names the collect step leaves for the release, given `names`, each file holding its

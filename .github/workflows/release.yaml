@@ -484,8 +484,9 @@ jobs:
           subject-path: release/*
       # The release's notes are release-notes/<version>.md, one file for Selkies,
       # pixelflux, and pcmflux (a pre-release takes its final release's), after
-      # the run's latest and PyPI decisions as the markers release-published.yaml
-      # reads, where they render as nothing; GitHub's generated notes follow
+      # the run's latest and PyPI decisions, which release-published.yaml reads
+      # from the first line and which render as nothing; GitHub's generated
+      # notes follow
       - name: Assemble the release notes
         env:
           VERSION: ${{ needs.check.outputs.version }}
