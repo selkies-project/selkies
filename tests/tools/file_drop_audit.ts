@@ -72,4 +72,18 @@ const continued = reports.some((r) => r.fileName === 'bad.txt' && r.status === '
     reports.some((r) => r.fileName === 'good.txt' && r.status === 'end');
 console.log(`${paths ? 'PASS' : 'FAIL'}  [file-drop] directory and fallback files uploaded in order: ${JSON.stringify(requests)}`);
 console.log(`${continued ? 'PASS' : 'FAIL'}  [file-drop] a refused fallback file reports error and the next finishes`);
-process.exit(paths && continued ? 0 : 1);
+requests.length = 0;
+reports.length = 0;
+const broken = standIn<FileSystemDirectoryEntry>({ name: 'broken', isFile: false, isDirectory: true,
+    createReader: () => standIn<FileSystemDirectoryReader>({ readEntries: (_success, failure) => { failure?.(new DOMException('cannot read')); } }) });
+const after = new File(['after'], 'after.txt');
+const nextItems = standIn<DataTransferItemList>([
+    standIn<DataTransferItem>({ kind: 'file', webkitGetAsEntry: () => broken }),
+    standIn<DataTransferItem>({ kind: 'file', getAsFile: () => after }),
+]);
+const nextEvent = standIn<DragEvent>({ preventDefault() {}, stopPropagation() {}, dataTransfer: standIn<DataTransfer>({ items: nextItems }) });
+await Reflect.apply(made.handleDrop, made, [nextEvent]);
+const directoryFailed = reports.some((r) => r.fileName === 'broken' && r.status === 'error');
+const afterUploaded = requests.includes('after.txt') && reports.some((r) => r.fileName === 'after.txt' && r.status === 'end');
+console.log(`${directoryFailed && afterUploaded ? 'PASS' : 'FAIL'}  [file-drop] an unreadable directory reports its name and does not prevent later files`);
+process.exit(paths && continued && directoryFailed && afterUploaded ? 0 : 1);

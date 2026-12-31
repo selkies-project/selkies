@@ -352,14 +352,19 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                 console.error(`Error uploading ${pathToSend}: ${messageOf(err) || String(err)}`);
             }
         } else if (isDirectoryEntry(entry)) {
-            const dirReader = entry.createReader();
-            let entries: FileSystemEntry[];
-            do {
-                entries = await new Promise<FileSystemEntry[]>((resolve, reject) => dirReader.readEntries(resolve, reject));
-                for (const subEntry of entries) {
-                    await handleDroppedEntry(subEntry, `${pathToSend}/${subEntry.name}`);
-                }
-            } while (entries.length > 0);
+            try {
+                const dirReader = entry.createReader();
+                let entries: FileSystemEntry[];
+                do {
+                    entries = await new Promise<FileSystemEntry[]>((resolve, reject) => dirReader.readEntries(resolve, reject));
+                    for (const subEntry of entries) {
+                        await handleDroppedEntry(subEntry, `${pathToSend}/${subEntry.name}`);
+                    }
+                } while (entries.length > 0);
+            } catch (err) {
+                console.error(`Error reading ${pathToSend}: ${String(err)}`);
+                post({ status: 'error', fileName: pathToSend, message: messageOf(err) || String(err) });
+            }
         }
     }
 
