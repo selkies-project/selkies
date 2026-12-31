@@ -261,6 +261,8 @@ fn band_span(band: Band, origin: i32, length: i32, start: i32, end: i32) -> (i32
 /// something to shrink and fade once the client's buffer is gone.
 pub struct Ghost {
     pub texture: GhostTexture,
+    /// What the copy the texture is takes, in bytes; 0 for the renderer's own.
+    pub copied: usize,
     /// The element id the ghost is drawn under, one for its life so damage tracking follows it.
     pub id: Id,
     /// Where the window's main surface was drawn, in layout coordinates.
@@ -285,6 +287,9 @@ pub enum GhostTexture {
 
 /// How long a ghost is kept waiting for the policy's effect before it is dropped unseen.
 const GHOST_UNCLAIMED: Duration = Duration::from_millis(250);
+/// The most that the copies of windows going away take together, in bytes: a few windows of the
+/// largest screens. One for which there is no room closes without its effect.
+const GHOST_BYTES: usize = 128 << 20;
 /// How long a ghost may live however the policy drives it.
 const GHOST_LIFETIME: Duration = Duration::from_secs(2);
 
@@ -1448,15 +1453,18 @@ pub fn snapshot(state: &mut AppState, window: &Window) {
         return;
     };
     let geometry = window.geometry();
-    let Some((view, texture)) = with_renderer_surface_state(&surface, |s| {
+    let held = |wm: &WmState| wm.ghosts.values().map(|ghost| ghost.copied).sum::<usize>();
+    let room = GHOST_BYTES.saturating_sub(state.wm.as_ref().map_or(0, held));
+    let Some((view, (texture, copied))) = with_renderer_surface_state(&surface, |s| {
         let view = s.view()?;
         let texture = if let Some(gles) = state.gles_renderer.as_ref() {
             s.texture(gles.context_id())
                 .cloned()
-                .map(|t| GhostTexture::Context(Box::new(t)))
+                .map(|t| (GhostTexture::Context(Box::new(t)), 0))
         } else {
             s.buffer()
-                .and_then(|buffer| copy_shm(buffer).map(GhostTexture::Memory))
+                .and_then(|buffer| copy_shm(buffer, room))
+                .map(|(copy, bytes)| (GhostTexture::Memory(copy), bytes))
         }?;
         Some((view, texture))
     })
@@ -1466,6 +1474,7 @@ pub fn snapshot(state: &mut AppState, window: &Window) {
     let surface_loc = location - geometry.loc + view.offset;
     let ghost = Ghost {
         texture,
+        copied,
         id: Id::new(),
         surface: Rect::new(surface_loc.x, surface_loc.y, view.dst.w, view.dst.h),
         geometry: Rect::new(location.x, location.y, geometry.size.w, geometry.size.h),
@@ -1478,11 +1487,13 @@ pub fn snapshot(state: &mut AppState, window: &Window) {
     crate::log::debug!("[Wayland] Window {id}: ghost kept for its close effect");
 }
 
-/// A copy of a shared-memory buffer's pixels as a render buffer, `None` for a buffer that is
-/// not shared memory or whose format the renderers do not take.
+/// A copy of a shared-memory buffer's pixels as a render buffer and what it takes in bytes, `None`
+/// for a buffer that is not shared memory, whose format the renderers do not take, or that takes
+/// more than `room`.
 fn copy_shm(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
-) -> Option<MemoryRenderBuffer> {
+    room: usize,
+) -> Option<(MemoryRenderBuffer, usize)> {
     use smithay::wayland::shm::{shm_format_to_fourcc, with_buffer_contents};
     with_buffer_contents(buffer, |ptr, len, data| {
         let format = shm_format_to_fourcc(data.format)?;
@@ -1499,22 +1510,27 @@ fn copy_shm(
         if width == 0 || height == 0 || offset + stride * height > len || width * bpp > stride {
             return None;
         }
+        let bytes = width * bpp * height;
+        if bytes > room {
+            return None;
+        }
         // SAFETY: the pool is mapped for `len` bytes, which with_buffer_contents holds for the
         // duration; the rows read lie within them, as checked above.
-        let bytes =
+        let rows =
             &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + stride * height];
-        let mut tight = Vec::with_capacity(width * bpp * height);
-        for row in bytes.chunks_exact(stride) {
+        let mut tight = Vec::with_capacity(bytes);
+        for row in rows.chunks_exact(stride) {
             tight.extend_from_slice(&row[..width * bpp]);
         }
-        Some(MemoryRenderBuffer::from_slice(
+        let copy = MemoryRenderBuffer::from_slice(
             &tight,
             format,
             (width as i32, height as i32),
             1,
             OutputTransform::Normal,
             None,
-        ))
+        );
+        Some((copy, bytes))
     })
     .ok()
     .flatten()
