@@ -148,6 +148,12 @@ pub struct SteerTick {
 /// wall takes it for the wall, a narrower path's. A restore after a stall, a landing, and a floor
 /// the transport moved (`forget_wall`) end the wall, and another flow's queue holds it off
 /// (`share_path`).
+///
+/// A path whose rate swings, a crowded Wi-Fi, gives cuts that agree on no wall, and a climb after
+/// each runs into the next swing. Two cuts within `SWING_S` whose deliveries lie more than
+/// `MARK_BAND` apart hold the climb ([`Swing`]) at `WALL_CAP` of the lesser, or of half the greater
+/// where that is more, so that one deep dip does not hold a wide path down, for `CAP_WAIT_S`,
+/// doubling to `CAP_WAIT_MAX_S` while the climbs past it keep ending in cuts.
 #[derive(Clone, Debug, Default)]
 pub struct CongestionSteer {
     pub strikes: u32,
@@ -220,6 +226,19 @@ pub struct CongestionSteer {
     /// Another flow's queue raising the path's own delay, and the climb back after it
     /// (`share_path`).
     shared: Option<Shared>,
+    /// What the last cuts read of a path whose rate swings.
+    swing: Option<Swing>,
+}
+
+/// The cuts of a path in one run, none more than `SWING_S` after the one before or its hold.
+#[derive(Clone, Copy, Debug)]
+struct Swing {
+    /// The least and the most a cut read the path delivering, in kbps.
+    low: f64,
+    high: f64,
+    /// Until when the climb is held, which the run is over `SWING_S` past, and for how long it was.
+    until: f64,
+    wait_s: f64,
 }
 
 /// What the stream carried before another flow's queue raised the path's own delay, in kbps,
@@ -307,6 +326,8 @@ impl CongestionSteer {
     /// How many times a raised ceiling the path's burst delivery holds before a stream takes it
     /// at once (`raised_kbps`).
     pub const RAISE_ROOM: f64 = 2.0;
+    /// How long after a cut, or the hold it began, another is of the same run of a swinging path.
+    pub const SWING_S: f64 = 30.0;
 
     /// Whether the stream is held to its target past what its encoder meets it by (over WebRTC
     /// the bridge's budget, `PipelineBridge::set_budget`): until the path has carried it
@@ -335,6 +356,58 @@ impl CongestionSteer {
 
     /// The next target in kbps for one tick.
     pub fn target(&mut self, tick: SteerTick) -> f64 {
+        let (current, now) = (tick.current, tick.now);
+        let sent_bps = tick.acked_offered_bps.or(tick.offered_bps);
+        let target = self.steer(tick);
+        if target < current {
+            // A stall's cut is restored, and a queue under a stream the path carried whole is
+            // another's: neither reads the path's rate.
+            let read = self
+                .capacity_kbps
+                .filter(|_| self.capacity_at == now && self.restore_kbps.is_none());
+            if let Some(kbps) = read.filter(|k| sent_bps.is_none_or(|sent| sent > k * 1_000.0)) {
+                self.note_cut(kbps, now);
+            }
+            return target;
+        }
+        match self.swing_kbps(now) {
+            Some(held) => target.min(held.max(current)),
+            None => target,
+        }
+    }
+
+    /// Take a cut that read the path delivering `kbps` into the run it is of.
+    fn note_cut(&mut self, kbps: f64, now: f64) {
+        let Some(swing) = self
+            .swing
+            .as_mut()
+            .filter(|s| now - s.until <= Self::SWING_S)
+        else {
+            self.swing = Some(Swing {
+                low: kbps,
+                high: kbps,
+                until: now,
+                wait_s: 0.0,
+            });
+            return;
+        };
+        swing.low = swing.low.min(kbps);
+        swing.high = swing.high.max(kbps);
+        // A cut within the hold is no climb that failed.
+        if swing.low < swing.high * (1.0 - Self::MARK_BAND) && now >= swing.until {
+            swing.wait_s = (swing.wait_s * 2.0).clamp(Self::CAP_WAIT_S, Self::CAP_WAIT_MAX_S);
+            swing.until = now + swing.wait_s;
+        }
+    }
+
+    /// The rate a swinging path holds the climb at, while it does.
+    pub fn swing_kbps(&self, now: f64) -> Option<f64> {
+        self.swing
+            .filter(|swing| now < swing.until)
+            .map(|swing| swing.low.max(swing.high / 2.0) * Self::WALL_CAP)
+    }
+
+    fn steer(&mut self, tick: SteerTick) -> f64 {
         let SteerTick {
             current,
             ceiling,
@@ -1880,6 +1953,37 @@ pub(crate) mod tests {
         );
         assert_eq!(steer.wall_kbps(), Some(4900.0), "two that agree are a wall");
         (steer, 5.0)
+    }
+
+    /// Cuts that read 5000 and then 2000 kbps hold the climb under half the greater, a cut after
+    /// the hold holds it twice as long, and one long after is a run of its own.
+    #[test]
+    fn cuts_that_disagree_hold_the_climb_of_a_swinging_path() {
+        let mut steer = CongestionSteer::default();
+        let cut = |steer: &mut CongestionSteer, current: f64, kbps: f64, now: f64| {
+            let sent = Some(current * 1_000.0);
+            tick(steer, current, kbps * 1_000.0, 0.0, now, Some(0.1), sent)
+        };
+        cut(&mut steer, 8000.0, 5000.0, 0.0);
+        assert_eq!(steer.swing_kbps(0.1), None, "one cut swings nothing");
+        let mut current = cut(&mut steer, 7000.0, 2000.0, 10.0);
+        let held = 2500.0 * CongestionSteer::WALL_CAP;
+        assert_eq!(steer.swing_kbps(10.1), Some(held));
+        let mut now = 10.0;
+        while now < 12.5 {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.0);
+            assert!(current <= held, "held at {now}: {current}");
+        }
+        while now < 20.0 {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.0);
+        }
+        assert!(current > held, "climbs again past the hold: {current}");
+        cut(&mut steer, 7000.0, 4000.0, 20.5);
+        assert!(steer.swing_kbps(26.0).is_some() && steer.swing_kbps(27.0).is_none());
+        cut(&mut steer, 7000.0, 2000.0, 80.0);
+        assert_eq!(steer.swing_kbps(80.1), None, "a run of its own");
     }
 
     /// Two cuts the stream forced (sending past what the path delivered) that agree within
