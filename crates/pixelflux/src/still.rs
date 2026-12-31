@@ -1909,6 +1909,42 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_joins_gets_the_edit_and_then_what_was_saved() {
+        let edit = rect(0, 0, 16, 16);
+        for reaches in [false, true] {
+            let (mut s, mut frame, t) = rejected();
+            frame[0] ^= 255;
+            let mut changes = vec![edit];
+            if reaches {
+                // The saved strip is stale from here on.
+                frame[1024 * 1024 * 2 - 4] ^= 255;
+                changes.push(rect(1023, 511, 1, 1));
+            }
+            s.frame(1024, 512, Some(&changes), None, false, t);
+            let joined = s.frame(1024, 512, Some(&[]), None, true, t);
+            assert!(matches!(joined[..], [StillUpdate::Restart { .. }]));
+            let t = t + REFRESH_EVERY;
+            s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+            s.settle();
+            let updates = s.frame(1024, 512, Some(&[]), None, false, t);
+            let end = |u: &StillUpdate| matches!(u, StillUpdate::Tile { more: false, .. });
+            let own = 1 + updates.iter().position(end).expect("the edit ends");
+            let sent = tiles_of(&updates[..own], &frame, 1024);
+            assert!(sent.iter().any(|r| r[..2] == [0, 0]), "{sent:?}");
+            let saved = tiles_of(&updates[own..], &frame, 1024);
+            assert!(
+                saved.iter().all(|r| !sent.contains(r)),
+                "sent twice: {saved:?}"
+            );
+            assert_eq!(
+                saved.contains(&[0, 448, 1024, 64]),
+                !reaches || !sent.contains(&[0, 448, 1024, 64])
+            );
+            assert!(!s.wants_pixels(t + REFRESH_EVERY));
+        }
+    }
+
+    #[test]
     fn a_window_that_closes_brings_back_what_it_left_of_the_screen() {
         // A window of noise in a flat screen, across a part of every tile it touches.
         let (noisy, mut frame) = (noise(1024, 768), vec![42; 1024 * 768 * 4]);
