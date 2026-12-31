@@ -17,7 +17,9 @@
 //! the interface, a frame is begun just before the turn instead, from the newest there is by then.
 //!
 //! What is left before a turn is enough for a slow frame. A picture that comes within it is drawn at
-//! once all the same where the server tells which turn each frame had: most are in time ([`Edge`]).
+//! once all the same where the server tells which turn each frame had: most are in time
+//! ([`Plan::edge`]). And where it tells of one that was late, those behind it are not left to be as late
+//! from there on ([`Plan::shown`]).
 //!
 //! The turns are heard over a connection of its own, which the window's thread knows nothing of, and
 //! asked for on a window of its own ([`Asker`]): an answer goes to everyone who listens to the window
@@ -26,6 +28,7 @@
 //!
 //! A screen that only exists in memory is read by nobody line by line, and has no turns to wait for.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rustix::time::{ClockId, clock_gettime};
@@ -63,6 +66,8 @@ const EDGE: u64 = 1_000;
 const EDGE_LEAST: u64 = 300;
 /// How long after a turn its frame is on the screen for sure.
 const SHOWN: u64 = 500;
+/// The most frames that are waited for to be shown. Drivers hold fewer.
+const LINE: usize = 8;
 /// What a picture weighs that comes when the next turn has one, against one that has its own turn;
 /// from which sum on pictures are held to come faster than the turns; and the most it can be.
 const CROWD: u32 = 4;
@@ -138,38 +143,29 @@ impl Turns {
     }
 }
 
-/// How close to a turn a frame may begin and be shown with it, as those before it were or not.
-#[derive(Debug, Default)]
-struct Edge {
-    /// In microseconds. None is tried before the server told of a frame.
-    is: Option<u64>,
-    /// The turn the last frame was drawn for, and how long before it that began where it was tried.
-    drawn: Option<(u64, Option<u64>)>,
-}
-
-impl Edge {
-    /// Hears that a frame was shown with turn `number`. Returns that where it is later than the one
-    /// the last frame was tried for, whose place it took.
-    fn shown(&mut self, number: u64) -> Option<u64> {
-        let edge = self.is.get_or_insert(EDGE);
-        // One of a frame before the last says nothing of it.
-        let (due, tried) = self.drawn.take_if(|(due, _)| number >= *due)?;
-        let left = tried?;
-        if number == due {
-            *edge -= (*edge - EDGE_LEAST) / 8;
-            return None;
-        }
-        // Not further than what a slow frame has.
-        *edge = (left + EDGE_LEAST).min(SPARE).max(*edge);
-        Some(number)
-    }
+/// A frame that is on its way to the screen: the turn it is for, and how long before that it was begun
+/// where it was tried close to it ([`Plan::edge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame {
+    due: u64,
+    tried: Option<u64>,
 }
 
 /// When frames are begun, by the turns and how the last ones went.
 #[derive(Debug, Default)]
 struct Plan {
     turns: Turns,
-    edge: Edge,
+    /// How close to a turn a frame may begin and be shown with it, as those before it were or not, in
+    /// microseconds. None is tried before the server told of a frame.
+    edge: Option<u64>,
+    /// The frame that is being drawn, and those that were and are not shown, the oldest first, each with
+    /// its number.
+    drawing: Option<Frame>,
+    line: VecDeque<(u32, Frame)>,
+    /// How many frames were handed over, planned or not, and the serial the server told of the first
+    /// with. Drivers count one up with each.
+    handed: u32,
+    first: Option<u32>,
     /// How long the drawing took lately, in microseconds.
     cost: u64,
     /// How often pictures shared a turn lately ([`CROWD`]).
@@ -180,6 +176,7 @@ impl Plan {
     /// When to begin the frame that is due at `now`, which has its turn then. None is known where the
     /// turns are not.
     fn begin(&mut self, now: u64, due: Due) -> Option<u64> {
+        self.drawing = None;
         if due.was_crowded {
             self.crowd += CROWD;
         }
@@ -187,8 +184,11 @@ impl Plan {
         let (turn, number) = self.turns.coming(now)?;
         let left = turn - now;
         let is_free = self.turns.taken < number;
-        if is_free && left < slow && self.edge.is.is_some_and(|edge| left >= edge) {
-            self.edge.drawn = Some((number, Some(left)));
+        if is_free && left < slow && self.edge.is_some_and(|edge| left >= edge) {
+            self.drawing = Some(Frame {
+                due: number,
+                tried: Some(left),
+            });
             self.turns.taken = number;
             return Some(now);
         }
@@ -201,7 +201,10 @@ impl Plan {
             u64::MAX
         };
         let (turn, number) = self.turns.next(now, slow)?;
-        self.edge.drawn = Some((number, None));
+        self.drawing = Some(Frame {
+            due: number,
+            tried: None,
+        });
         self.turns.taken = number;
         if due.is_picture {
             self.crowd = if begin == u64::MAX {
@@ -214,6 +217,70 @@ impl Plan {
         let late = (turn - slow).max(now);
         let is_early = due.is_picture && self.crowd < CROWDED;
         Some(if is_early { begin.min(late) } else { late })
+    }
+
+    /// A frame is handed over, the one that was begun last if it is `planned`.
+    fn drawn(&mut self, planned: bool) {
+        if let Some(frame) = self.drawing.take().filter(|_| planned) {
+            self.line.push_back((self.handed, frame));
+        }
+        self.handed = self.handed.wrapping_add(1);
+        if self.line.len() > LINE {
+            // Nothing is told of them.
+            self.line.clear();
+        }
+    }
+
+    /// Hears of a turn.
+    fn heard(&mut self, at: u64, number: u64) {
+        self.turns.heard(at, number);
+        if self.turns.taken == 0 {
+            // They are for another screen's.
+            self.line.clear();
+        }
+    }
+
+    /// Hears that the frame with `serial` was shown, with turn `seen` where that is known. Without one it
+    /// came to its end unseen, or is of the first, before the turns were heard.
+    ///
+    /// One that is late takes the turn of the next in line, and that one the turn after it, for as long
+    /// as each picture finds the one before it still waiting. So those in line count as shown one after
+    /// the other from there on, and the next to be begun is for a turn that has none: a turn passes
+    /// without a new frame, and the line is gone.
+    fn shown(&mut self, serial: u32, seen: Option<u64>) {
+        let told = serial.wrapping_sub(*self.first.get_or_insert(serial));
+        let edge = self.edge.get_or_insert(EDGE);
+        // Of one before it nothing is told any more.
+        let is_past = |handed: u32| handed != told && told.wrapping_sub(handed) < u32::MAX / 2;
+        while self
+            .line
+            .front()
+            .is_some_and(|(handed, _)| is_past(*handed))
+        {
+            self.line.pop_front();
+        }
+        if self.line.front().is_none_or(|(handed, _)| *handed != told) {
+            return;
+        }
+        let Some(((_, frame), number)) = self.line.pop_front().zip(seen) else {
+            return;
+        };
+        if number <= frame.due {
+            if frame.tried.is_some() {
+                *edge -= (*edge - EDGE_LEAST) / 8;
+            }
+            return;
+        }
+        if let Some(left) = frame.tried {
+            // Not further than what a slow frame has.
+            *edge = (left + EDGE_LEAST).min(SPARE).max(*edge);
+        }
+        let mut taken = number;
+        for (_, next) in &mut self.line {
+            taken += 1;
+            next.due = taken;
+        }
+        self.turns.taken = self.turns.taken.max(taken);
     }
 }
 
@@ -379,29 +446,30 @@ impl Screen {
         self.asked = Some(now());
     }
 
-    /// Takes in what the server told, and asks for a turn that is still to come: of one that has gone
-    /// by not every server says when it was.
-    fn hear(&mut self) {
+    /// Takes in what the server told. Returns the last turn it told of, when it was and its number.
+    fn take_in(&mut self) -> Option<(u64, u64)> {
         let mut told = None;
         while let Ok(Some(event)) = self.to.poll_for_event() {
             if let Event::PresentCompleteNotify(turn) = event {
                 if turn.kind == CompleteKind::PIXMAP {
-                    if turn.mode != CompleteMode::SKIP
-                        && let Some(number) = self.plan.turns.number_at(turn.ust)
-                        && let Some(number) = self.plan.edge.shown(number)
-                    {
-                        // The next one is for a turn that has none.
-                        self.plan.turns.taken = self.plan.turns.taken.max(number);
-                    }
+                    let number = self.plan.turns.number_at(turn.ust);
+                    let seen = number.filter(|_| turn.mode != CompleteMode::SKIP);
+                    self.plan.shown(turn.serial, seen);
                     continue;
                 }
                 if turn.serial == TURN {
-                    self.plan.turns.heard(turn.ust, turn.msc);
+                    self.plan.heard(turn.ust, turn.msc);
                 }
                 told = Some((turn.ust, turn.msc));
             }
         }
-        if let Some((at, number)) = told {
+        told
+    }
+
+    /// Takes in what the server told, and asks for a turn that is still to come: of one that has gone
+    /// by not every server says when it was.
+    fn hear(&mut self) {
+        if let Some((at, number)) = self.take_in() {
             let since = now().saturating_sub(at) as f64;
             let gone = since / self.plan.turns.length().unwrap_or(QUICK);
             self.ask(Some(number + gone as u64 + 2));
@@ -434,8 +502,14 @@ impl Screen {
         self.begun = Some(now());
     }
 
-    /// The frame is drawn.
-    pub fn drawn(&mut self) {
+    /// The frame is drawn. `whole` is whether it was for one of the turns.
+    pub fn drawn(&mut self, whole: bool) {
+        self.plan.drawn(whole);
+        if !whole {
+            // It tells of these frames as well, which would pile up.
+            self.take_in();
+            return;
+        }
         if let Some(begun) = self.begun.take() {
             // The longest of late, but no more than leaves the pictures new.
             let took = now().saturating_sub(begun).min(8_000);
@@ -493,26 +567,102 @@ mod tests {
 
     #[test]
     fn a_frame_is_tried_as_late_as_those_before_were_in_time() {
-        let mut edge = Edge {
-            is: None,
-            drawn: Some((7, None)),
+        let mut plan = Plan::default();
+        // The driver's serials begin somewhere.
+        let shown = |plan: &mut Plan, due, tried, turn| {
+            plan.drawing = Some(Frame { due, tried });
+            plan.drawn(true);
+            plan.shown(40 + plan.handed, Some(turn));
         };
-        assert_eq!(edge.shown(7), None);
-        assert_eq!(edge.is, Some(EDGE), "the server tells");
+        shown(&mut plan, 7, None, 7);
+        assert_eq!(plan.edge, Some(EDGE), "the server tells");
         for turn in 8..60 {
-            edge.drawn = Some((turn, Some(1_200)));
-            assert_eq!(edge.shown(turn - 1), None, "that was the one before");
-            assert_eq!(edge.shown(turn), None);
+            shown(&mut plan, turn, Some(1_200), turn);
         }
-        assert!(edge.is.is_some_and(|edge| edge < EDGE_LEAST + 10));
+        assert!(plan.edge.is_some_and(|edge| edge < EDGE_LEAST + 10));
 
-        edge.drawn = Some((60, Some(500)));
-        assert_eq!(edge.shown(61), Some(61), "too late, and in another's place");
-        assert_eq!(edge.is, Some(500 + EDGE_LEAST));
-        edge.drawn = Some((70, None));
-        assert_eq!(edge.shown(71), None, "that one was not tried");
-        assert_eq!(edge.shown(72), None);
-        assert_eq!(edge.is, Some(500 + EDGE_LEAST));
+        shown(&mut plan, 60, Some(500), 61);
+        assert_eq!(plan.turns.taken, 61, "too late, and in another's place");
+        assert_eq!(plan.edge, Some(500 + EDGE_LEAST));
+        shown(&mut plan, 70, None, 71);
+        assert_eq!(plan.edge, Some(500 + EDGE_LEAST), "that one was not tried");
+        assert!(plan.line.is_empty());
+    }
+
+    #[test]
+    fn a_frame_that_is_early_or_not_planned_is_not_taken_for_the_next() {
+        let mut plan = Plan::default();
+        let hand = |plan: &mut Plan, due: Option<u64>| {
+            let was = Frame {
+                due: 1,
+                tried: None,
+            };
+            plan.drawing = Some(due.map_or(was, |due| Frame { due, tried: None }));
+            plan.drawn(due.is_some());
+        };
+        for due in [Some(5), None, Some(7), Some(8)] {
+            hand(&mut plan, due);
+        }
+        plan.turns.taken = 8;
+        // The first is a turn early, the second was for none, and the third is in time.
+        for (serial, turn) in [(90, 4), (91, 6), (92, 7)] {
+            plan.shown(serial, Some(turn));
+        }
+        assert_eq!((plan.turns.taken, plan.line.len()), (8, 1));
+        plan.shown(93, Some(8));
+        assert_eq!((plan.turns.taken, plan.line.len()), (8, 0));
+        // One shown before the turns are known counts as well.
+        let mut begun = Plan::default();
+        hand(&mut begun, None);
+        begun.shown(5, None);
+        hand(&mut begun, Some(3));
+        begun.shown(6, Some(4));
+        assert_eq!(begun.turns.taken, 4, "that one was late");
+        // One that nothing was told of leaves nothing behind either.
+        hand(&mut plan, Some(9));
+        hand(&mut plan, Some(10));
+        plan.shown(95, Some(10));
+        assert!(plan.line.is_empty());
+    }
+
+    /// Pictures that come once a turn to a driver that shows one frame a turn, in the order they were
+    /// drawn in. One that is late once made all that followed as late.
+    #[test]
+    fn a_late_frame_does_not_leave_a_line_behind_it() {
+        let mut plan = plan();
+        let mut waiting = VecDeque::new();
+        let (mut picture, mut from, mut late) = (5.0, 0.0_f64, Vec::new());
+        for turn in 1_061..1_100_u64 {
+            let ends = f64::from(u32::try_from(turn - 1_060).unwrap()) * 16.667;
+            // What is drawn before this turn; a picture that comes meanwhile is in the frame.
+            while picture < ends - 0.5 {
+                let at = picture.max(from);
+                if at >= ends - 0.5 {
+                    break;
+                }
+                let begun = begins(&mut plan, PICTURE, &[at])[0].0;
+                while picture <= begun {
+                    picture += 16.667;
+                }
+                from = begun;
+                plan.drawn(true);
+                let (serial, frame) = plan.line.back().expect("one is drawn");
+                waiting.push_back((*serial, frame.due));
+            }
+            // The driver has a bad moment, and shows none.
+            if turn == 1_065 {
+                continue;
+            }
+            if let Some((serial, due)) = waiting.pop_front() {
+                plan.shown(serial, Some(turn));
+                late.push(turn - due.min(turn));
+            }
+        }
+        assert!(late.contains(&1), "{late:?}");
+        assert!(
+            late[late.len() - 20..].iter().all(|late| *late == 0),
+            "{late:?}"
+        );
     }
 
     /// A plan by the turns of [`turns`], and when it begins frames that are due at `at` ms of the

@@ -896,8 +896,8 @@ impl GlPresenter {
             self.window.request_redraw();
         }
         #[cfg(target_os = "linux")]
-        if let Some(screen) = self.screen.as_mut().filter(|_| self.whole) {
-            screen.drawn();
+        if let Some(screen) = &mut self.screen {
+            screen.drawn(self.whole);
         }
         Ok(())
     }
