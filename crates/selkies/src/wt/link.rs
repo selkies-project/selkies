@@ -13,8 +13,8 @@
 //! - text, still tiles, pings, and the close go on the control stream, which the page opened, and
 //!   no shard is queued until they have gone, so only audio is ahead of them. A message is marked
 //!   with the bulk messages sent before it, and the page keeps that order, as a WebSocket would,
-//!   but for the verbs of [`stands_alone`], which say nothing of the stream and would only wait
-//!   for a lost frame;
+//!   but for the verbs of [`stands_alone`], which say nothing of the stream: they would only wait
+//!   for a lost frame, and a frame for a lost packet of theirs;
 //! - bulk messages go in datagrams, cut into shards with parity (`wt::repair`), so that most lost
 //!   packets cost no round trip, and the page asks for what the parity does not cover. Where the
 //!   path's datagrams are too small for shards, a message has a stream to itself. Nothing lost
@@ -215,8 +215,8 @@ impl SocketLink for PathLink {
 }
 
 /// Whether a control text says nothing of the stream it is sent among, so the page takes it
-/// without waiting for the frames sent before it: the cursor, and the echo a page times its
-/// round trip by.
+/// without waiting for the frames sent before it, and those after it without waiting for it: the
+/// cursor, and the echo a page times its round trip by.
 fn stands_alone(text: &[u8]) -> bool {
     text.starts_with(b"cursor,") || text.starts_with(b"_sent,")
 }
@@ -588,6 +588,9 @@ struct Writer {
     /// The bulk and the control messages sent.
     bulks: u32,
     controls: u32,
+    /// The control messages sent up to the last that does not stand alone: those a bulk message
+    /// waits for at the page. A lost packet of the cursor's would hold up a frame that came whole.
+    ordered: u32,
 }
 
 impl Writer {
@@ -623,13 +626,13 @@ impl Writer {
             }
             _ => {}
         }
-        let mark = if kind == Kind::Text && stands_alone(&data) {
-            0
-        } else {
-            self.bulks
-        };
+        let alone = kind == Kind::Text && stands_alone(&data);
+        let mark = if alone { 0 } else { self.bulks };
         if matches!(kind, Kind::Text | Kind::Binary) {
             self.controls = self.controls.wrapping_add(1);
+            if !alone {
+                self.ordered = self.controls;
+            }
         }
         self.control.write(kind, mark, data).await
     }
@@ -637,7 +640,7 @@ impl Writer {
     fn bulk(&mut self, data: Bytes) -> Result<(), LinkError> {
         let bulk = Bulk {
             number: self.bulks,
-            controls: self.controls,
+            controls: self.ordered,
             data,
             at: Instant::now(),
         };
@@ -958,6 +961,7 @@ pub async fn open(
         closing: closing.clone(),
         bulks: 0,
         controls: 0,
+        ordered: 0,
     };
     let out = futures::sink::unfold(writer, |mut writer, message| async move {
         let sent = writer.send(message).await;

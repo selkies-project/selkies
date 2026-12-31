@@ -571,6 +571,39 @@ async fn each_kind_of_message_takes_its_own_way() {
     assert!(page.conn.close_reason().is_none());
 }
 
+/// A frame says after which control message it comes: the last that changes how it is read, and not
+/// the cursor's or an echo, whose lost packet would keep a frame that came whole from the screen.
+#[tokio::test]
+async fn a_frame_waits_for_no_message_that_stands_alone() {
+    let served = served();
+    let mut page = served.page(Role::Viewer, "").await;
+    page.text("server_settings").await;
+    let client = served.client();
+    let mut after = Vec::new();
+    for text in [
+        "",
+        "cursor,{}",
+        "_sent,7",
+        r#"{"type":"stream_resolution"}"#,
+        "cursor,{}",
+    ] {
+        if !text.is_empty() {
+            client.fire(Out::text(text.to_owned()));
+        }
+        client.fire(Out::Binary(Bytes::from_static(&[4, 1, 0, 9, 7])));
+        let shard = page.conn.read_datagram().await.unwrap().slice(1..);
+        assert_eq!(shard[0], OPCODE_SHARD);
+        after.push(u32::from_be_bytes(shard[5..9].try_into().unwrap()));
+    }
+    let first = after[0];
+    let waits: Vec<u32> = after.iter().map(|count| count - first).collect();
+    assert_eq!(
+        waits,
+        [0, 0, 0, 3, 3],
+        "control messages each frame waits for"
+    );
+}
+
 #[tokio::test]
 async fn a_message_over_the_limit_ends_the_session() {
     let served = served();
