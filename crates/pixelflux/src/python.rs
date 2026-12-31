@@ -207,6 +207,16 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .and_then(|v| v.extract::<u32>().ok())
             .unwrap_or(0),
         video_cbr_mode: settings.getattr("video_cbr_mode")?.extract()?,
+        video_cbr_cleanup: settings
+            .getattr("video_cbr_cleanup")
+            .ok()
+            .and_then(|v| v.extract::<bool>().ok())
+            .unwrap_or(true),
+        video_spatial_aq: settings
+            .getattr("video_spatial_aq")
+            .ok()
+            .and_then(|v| v.extract::<bool>().ok())
+            .unwrap_or(false),
         video_bitrate_kbps: settings.getattr("video_bitrate_kbps")?.extract()?,
         video_vbv_multiplier: settings
             .getattr("video_vbv_multiplier")
@@ -1066,6 +1076,10 @@ struct PyCaptureSettings {
     #[pyo3(get, set)]
     video_cbr_mode: bool,
     #[pyo3(get, set)]
+    video_cbr_cleanup: bool,
+    #[pyo3(get, set)]
+    video_spatial_aq: bool,
+    #[pyo3(get, set)]
     video_bitrate_kbps: i32,
     #[pyo3(get, set)]
     video_vbv_multiplier: f64,
@@ -1175,6 +1189,8 @@ impl PyCaptureSettings {
             cpu_encode_threading: true,
             debug_logging: false,
             video_cbr_mode: false,
+            video_cbr_cleanup: true,
+            video_spatial_aq: false,
             video_bitrate_kbps: 4000,
             video_vbv_multiplier: 0.0,
             keyframe_interval_s: 0.0,

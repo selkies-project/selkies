@@ -446,6 +446,20 @@ pub struct CaptureSettings {
     /// WPE) shows each that many frames later.
     pub video_reference_frames: u32,
     pub video_cbr_mode: bool,
+    /// Whether a constant-rate video stream runs desktop still-screen cleanup
+    /// (`pipeline::cleanup_due`: convergence bursts, band sweeps, reconstruction readbacks, and
+    /// per-frame cleanup caps) even when `use_paint_over_quality` is `false`. True by default for
+    /// desktop sessions; continuous-motion applications (such as games) may set this `false` and
+    /// pair it with `keyframe_interval_s` for light periodic IDR cleanup instead.
+    pub video_cbr_cleanup: bool,
+    /// Request spatial adaptive quantization where the encoder exposes it (NVENC, x264, and
+    /// OpenH264).
+    ///
+    /// Off by default to preserve desktop text PSNR; continuous-motion 3D scenes benefit from
+    /// smoother gradients and reduced shadow banding. Encoders whose APIs do not expose a spatial
+    /// AQ toggle (VA-API, V4L2 M2M, Tegra, Media Foundation, x265, kvazaar, SVT-AV1, and libvpx,
+    /// which already selects cyclic-refresh AQ under CBR) ignore this flag.
+    pub video_spatial_aq: bool,
     pub video_bitrate_kbps: i32,
     /// VBV size as a multiple of one frame's bit budget (bitrate/framerate), so it rescales with
     /// live bitrate/fps changes. Under CBR, `<= 0` selects the policy default: 1.5 on an
@@ -520,6 +534,7 @@ pub struct LiveTunables {
     pub jpeg_quality: i32,
     pub paint_over_jpeg_quality: i32,
     pub use_paint_over_quality: bool,
+    pub video_cbr_cleanup: bool,
     pub paint_over_trigger_frames: u32,
     pub video_crf: i32,
     pub video_paintover_crf: i32,
@@ -538,6 +553,7 @@ impl LiveTunables {
             jpeg_quality: s.jpeg_quality,
             paint_over_jpeg_quality: s.paint_over_jpeg_quality,
             use_paint_over_quality: s.use_paint_over_quality,
+            video_cbr_cleanup: s.video_cbr_cleanup,
             paint_over_trigger_frames: s.paint_over_trigger_frames,
             video_crf: s.video_crf,
             video_paintover_crf: s.video_paintover_crf,
@@ -555,6 +571,7 @@ impl LiveTunables {
         s.jpeg_quality = self.jpeg_quality;
         s.paint_over_jpeg_quality = self.paint_over_jpeg_quality;
         s.use_paint_over_quality = self.use_paint_over_quality;
+        s.video_cbr_cleanup = self.video_cbr_cleanup;
         s.paint_over_trigger_frames = self.paint_over_trigger_frames;
         s.video_crf = self.video_crf;
         s.video_paintover_crf = self.video_paintover_crf;
@@ -611,6 +628,8 @@ impl Default for CaptureSettings {
             acknowledge_references: false,
             video_reference_frames: 0,
             video_cbr_mode: false,
+            video_cbr_cleanup: true,
+            video_spatial_aq: false,
             video_bitrate_kbps: 4000,
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
@@ -659,12 +678,13 @@ impl CaptureSettings {
     }
 
     /// Whether a still screen is cleaned up (`pipeline::cleanup_due`): a constant-rate video
-    /// stream always, whose rate control alone stops short of a clean picture where the rate is
-    /// low for the frame rate, to the paint-over quality (`video_paintover_crf`), the finest a
-    /// still screen is refined to, as fast as its path carries; otherwise only with the
-    /// paint-over on.
+    /// stream with `video_cbr_cleanup` enabled always, whose rate control alone stops short of a
+    /// clean picture where the rate is low for the frame rate, to the paint-over quality
+    /// (`video_paintover_crf`), the finest a still screen is refined to, as fast as its path
+    /// carries; otherwise only with the paint-over on.
     pub fn cleans_up(&self) -> bool {
-        self.use_paint_over_quality || (self.video_cbr_mode && self.codec.is_video())
+        self.use_paint_over_quality
+            || (self.video_cbr_cleanup && self.video_cbr_mode && self.codec.is_video())
     }
 
     /// `paint_over_trigger_frames` at the session's frame rate: below `TRIGGER_FPS` the same
@@ -697,6 +717,42 @@ mod display_rate_tests {
             assert_eq!(settings.display_rate(), 60.0);
             assert!(!settings.thins_stream());
         }
+    }
+
+    #[test]
+    fn cleans_up_follows_paint_over_and_cbr_cleanup_flags() {
+        let base = CaptureSettings {
+            codec: Codec::H264,
+            video_cbr_mode: true,
+            use_paint_over_quality: false,
+            ..CaptureSettings::default()
+        };
+        assert!(base.video_cbr_cleanup);
+        assert!(!base.video_spatial_aq);
+        assert!(base.cleans_up());
+
+        let no_cbr_cleanup = CaptureSettings {
+            video_cbr_cleanup: false,
+            ..base.clone()
+        };
+        assert!(!no_cbr_cleanup.cleans_up());
+
+        let explicit_paint_over = CaptureSettings {
+            use_paint_over_quality: true,
+            ..no_cbr_cleanup.clone()
+        };
+        assert!(explicit_paint_over.cleans_up());
+
+        let jpeg = CaptureSettings {
+            codec: Codec::Jpeg,
+            ..base.clone()
+        };
+        assert!(!jpeg.cleans_up());
+
+        let mut target = base;
+        LiveTunables::from_settings(&no_cbr_cleanup).apply_to(&mut target);
+        assert!(!target.video_cbr_cleanup);
+        assert!(!target.cleans_up());
     }
 }
 

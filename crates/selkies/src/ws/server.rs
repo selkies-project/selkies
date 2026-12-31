@@ -190,6 +190,10 @@ pub struct WsService {
     /// Whether the pages' pick of the audio's coding is followed
     /// ([`WsService::follow_codec_picks`]).
     codec_picks_followed: AtomicBool,
+    /// Whether non-viewer clients sending `START_VIDEO` without `SETTINGS` claim `primary` as its
+    /// link owner so congestion control, RTT sounding, and backpressure run for embedded apps
+    /// ([`WsService::set_app_managed_primary`]).
+    app_managed_primary: AtomicBool,
     video_capture_lock: tokio::sync::Mutex<()>,
     settings_received: watch::Sender<bool>,
     runtime: Handle,
@@ -228,6 +232,7 @@ impl WsService {
             host_turn: tokio::sync::Mutex::new(()),
             reconfigure_pending: AtomicBool::new(false),
             codec_picks_followed: AtomicBool::new(true),
+            app_managed_primary: AtomicBool::new(false),
             video_capture_lock: tokio::sync::Mutex::new(()),
             settings_received,
             runtime: Handle::current(),
@@ -244,6 +249,26 @@ impl WsService {
     /// Attach the input stack, which is built over this service (`InputHost`).
     pub fn attach_input(&self, input: Arc<dyn Input>) {
         *self.input.write() = Some(input);
+    }
+
+    /// Enable or disable application-managed primary ownership for embedded hosts whose clients
+    /// open with `START_VIDEO` and `CLIENT_FRAME_ACK` without sending desktop `SETTINGS`.
+    ///
+    /// When enabled, the first non-viewer client to send `START_VIDEO` while `primary` has no live
+    /// owner claims `primary` with a `DisplayState` seeded from the server settings and a
+    /// `DisplayLink` so RTT floor seeding, path sounding, congestion steering, backpressure
+    /// gating, and `START_AUDIO` all run normally. Additional clients join as shared viewers
+    /// without rebuilding the capture.
+    pub fn set_app_managed_primary(&self, enabled: bool) {
+        self.app_managed_primary.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn app_managed_primary(&self) -> bool {
+        self.app_managed_primary.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_settings_received(&self) {
+        self.settings_received.send_replace(true);
     }
 
     pub(crate) fn input(&self) -> Option<Arc<dyn Input>> {

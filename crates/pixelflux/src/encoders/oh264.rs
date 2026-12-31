@@ -242,7 +242,7 @@ impl Openh264Encoder {
             .scene_change_detect(false)
             .complexity(Complexity::Low)
             .skip_frames(true)
-            .adaptive_quantization(false)
+            .adaptive_quantization(settings.video_spatial_aq)
             .background_detection(false)
             .debug(settings.debug_logging)
             .intra_frame_period(IntraFramePeriod::from_num_frames(INFINITE_INTRA_PERIOD))

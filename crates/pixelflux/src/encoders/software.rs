@@ -202,6 +202,7 @@ pub struct H264EncoderWrapper {
     threads: i32,
     min_qp: i32,
     max_qp: i32,
+    spatial_aq: bool,
     /// The frames the decoder holds, so a lost one can be left out of the predictions and
     /// each frame can name what it predicts from.
     references: ReferenceWindow,
@@ -393,6 +394,7 @@ impl H264EncoderWrapper {
             min_qp,
             max_qp,
             0,
+            false,
             None,
         )
     }
@@ -430,6 +432,7 @@ impl H264EncoderWrapper {
             min_qp,
             max_qp,
             reference_frames,
+            false,
             None,
         )
     }
@@ -464,6 +467,7 @@ impl H264EncoderWrapper {
         min_qp: i32,
         max_qp: i32,
         reference_frames: u32,
+        spatial_aq: bool,
         key: Option<(i32, i32, u32)>,
     ) -> Option<Self> {
         unsafe {
@@ -562,10 +566,15 @@ impl H264EncoderWrapper {
             {
                 param.rc.b_qp_offsets = 1;
             }
-            #[cfg(not(x264_qp_offsets))]
-            {
+            if spatial_aq {
                 param.rc.i_aq_mode = codec_sys::x264::X264_AQ_VARIANCE as i32;
-                param.rc.f_aq_strength = 1e-3;
+                param.rc.f_aq_strength = 1.0;
+            } else {
+                #[cfg(not(x264_qp_offsets))]
+                {
+                    param.rc.i_aq_mode = codec_sys::x264::X264_AQ_VARIANCE as i32;
+                    param.rc.f_aq_strength = 1e-3;
+                }
             }
             param.analyse.b_mb_info = 1;
             param.analyse.i_me_method = codec_sys::x264::X264_ME_UMH as i32;
@@ -602,6 +611,7 @@ impl H264EncoderWrapper {
                     threads,
                     min_qp,
                     max_qp,
+                    spatial_aq,
                     references: ReferenceWindow::new(dpb),
                     reference_frames,
                     last_reference: Reference::Untracked,
@@ -754,7 +764,7 @@ impl H264EncoderWrapper {
             None
         };
         let Some(told) = told else {
-            if let Some(fresh) = H264EncoderWrapper::with_depth(
+            if let Some(fresh) = H264EncoderWrapper::open(
                 self.width,
                 self.height,
                 self.current_crf,
@@ -768,6 +778,8 @@ impl H264EncoderWrapper {
                 self.min_qp,
                 self.max_qp,
                 self.reference_frames,
+                self.spatial_aq,
+                None,
             ) {
                 // The bucket carries over to the key frame that opens it.
                 let peak = self.peak;
@@ -981,6 +993,7 @@ impl H264EncoderWrapper {
             self.min_qp,
             self.max_qp,
             self.reference_frames,
+            self.spatial_aq,
             Some((budget, running.i_level_idc, running.i_dpb_size as u32)),
         );
         let Some(mut fresh) = fresh else { return false };
@@ -2114,7 +2127,7 @@ pub fn encode_cpu_from(
     // A constant-rate stripe is cleaned up through its rate control: x264 refines a still screen
     // within its buffer, and OpenH264, which moves its quantizer only by a rebuild, past its frame
     // skip, a skipped frame telling nothing of the picture (`rc_bytes` 0).
-    let converges = codec.is_video() && settings.video_cbr_mode;
+    let converges = codec.is_video() && settings.video_cbr_mode && settings.cleans_up();
     #[cfg(feature = "gpl")]
     let motion_floor = if settings.video_min_qp > 0 || !converges {
         settings.video_min_qp
@@ -2123,7 +2136,7 @@ pub fn encode_cpu_from(
     };
     // x264's rate control reaches the paint-over quantizer within frames of motion ending, on frames
     // that skip most of the picture: a picture coded coarser before them is owed its cleanup.
-    let cleanup_owed = |st: &StripeState| converges && settings.cleans_up() && st.left_coarse;
+    let cleanup_owed = |st: &StripeState| converges && st.left_coarse;
     let paint_over_armed = |st: &StripeState| {
         if !codec.is_video() {
             return settings.use_paint_over_quality
@@ -2633,6 +2646,7 @@ pub fn encode_cpu_from(
                         || enc.height != actual_height as i32
                         || enc.is_i444 != video_fullcolor
                         || enc.bit_depth != bit_depth
+                        || enc.spatial_aq != settings.video_spatial_aq
                         || (enc.reference_frames != depth && !waits)
                         || taken_back
                 } else {
@@ -2643,7 +2657,7 @@ pub fn encode_cpu_from(
                 // constant quality codes it at that rate factor.
                 let x264_crf = if video_cbr { quality_or_crf } else { hold.unwrap_or(quality_or_crf) };
                 if needs_reinit {
-                    stripe_state.h264_encoder = H264EncoderWrapper::with_depth(
+                    stripe_state.h264_encoder = H264EncoderWrapper::open(
                         width_usize as i32,
                         actual_height as i32,
                         x264_crf,
@@ -2657,6 +2671,8 @@ pub fn encode_cpu_from(
                         settings.video_min_qp,
                         settings.video_max_qp,
                         settings.video_reference_frames,
+                        settings.video_spatial_aq,
+                        None,
                     );
                     force_idr = true;
                 } else if let Some(ref mut enc) = stripe_state.h264_encoder {

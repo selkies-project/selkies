@@ -45,6 +45,133 @@ const VIDEO_CHANNEL_DEPTH: usize = 64;
 /// Audio packets a subscriber may fall behind by before it skips ahead.
 const AUDIO_CHANNEL_DEPTH: usize = 128;
 
+/// Application-owned encoder overrides layered onto the [`CaptureSettings`] Selkies hands to
+/// [`AppCaptureHost::start`].
+///
+/// Any field left `None` keeps what Selkies' control plane computed, including transport hooks
+/// (`acknowledge_references`, `video_reference_frames`, `cleanup_room`, `frame_room`), live
+/// congestion-steered `video_bitrate_kbps`, `target_fps`, dimensions, and capped-CRF
+/// `video_vbv_multiplier`. Fields set to `Some(_)` override the corresponding encoder parameter on
+/// every start and whenever [`AppCaptureHost::set_knobs`] updates them live.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppEncoderKnobs {
+    /// Video or image codec to encode with.
+    pub codec: Option<pixelflux::encoders::Codec>,
+    /// Rate-control mode (`true` for CBR, `false` for CRF/CQP).
+    pub cbr: Option<bool>,
+    /// Constant quality index (CRF/CQP) used when `cbr` is `false`.
+    pub crf: Option<i32>,
+    /// VBV buffer multiplier in frame budgets. Applied under CBR and, under CRF, whenever Selkies
+    /// opened the session capped (`video_vbv_multiplier > 0.0`).
+    pub vbv_multiplier: Option<f64>,
+    /// Seconds between scheduled recovery keyframes (`<= 0.0` keeps an infinite GOP).
+    pub keyframe_interval_s: Option<f64>,
+    /// Whether CBR runs desktop still-screen cleanup when `paint_over` is `false`.
+    pub cbr_cleanup: Option<bool>,
+    /// Whether still-screen paint-over quality refinement is enabled.
+    pub paint_over: Option<bool>,
+    /// Still frames (at 60 fps) before paint-over triggers.
+    pub paint_over_trigger_frames: Option<u32>,
+    /// Post-IDR / post-cleanup settle burst frame count.
+    pub paint_over_burst_frames: Option<i32>,
+    /// Continuous-send streaming mode (Turbo: encodes every frame even when unchanged).
+    pub streaming_mode: Option<bool>,
+    /// Request 4:4:4 chroma subsampling where the encoder supports it.
+    pub fullcolor: Option<bool>,
+    /// Request spatial adaptive quantization where the encoder supports it (NVENC, x264, OpenH264).
+    pub spatial_aq: Option<bool>,
+    /// Optional CBR minimum quantizer (`0` leaves the encoder default).
+    pub min_qp: Option<i32>,
+    /// Optional CBR maximum quantizer (`0` leaves the encoder default).
+    pub max_qp: Option<i32>,
+    /// Force CPU software encoding (`true`) or allow GPU hardware encoding (`false`).
+    pub use_cpu: Option<bool>,
+    /// Enable multi-threaded CPU software encoding.
+    pub cpu_encode_threading: Option<bool>,
+    /// DRM render node index (`-1` for CPU, `0+` for `/dev/dri/renderD{128 + n}`).
+    pub encode_node_index: Option<i32>,
+}
+
+impl AppEncoderKnobs {
+    /// Preset tuned for continuous-motion application framebuffers (such as games or 3D
+    /// viewports) rather than desktop text.
+    ///
+    /// Disables aggressive desktop CBR still-screen convergence sweeps, reconstruction PSNR
+    /// readbacks, and per-frame cleanup caps on transient repeated frames; pairs that with a
+    /// light periodic motion-gated IDR cadence (`4.0` s) so long streams do not accumulate smear,
+    /// a `4.0`-frame hardware CBR VBV buffer for scene cuts and flashes, a brief 2-frame settle
+    /// burst after an IDR, and spatial AQ where supported.
+    #[must_use]
+    pub fn continuous_motion() -> Self {
+        Self {
+            cbr_cleanup: Some(false),
+            paint_over: Some(false),
+            paint_over_burst_frames: Some(2),
+            keyframe_interval_s: Some(4.0),
+            vbv_multiplier: Some(4.0),
+            spatial_aq: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// Overlay every `Some(_)` knob onto `settings`, leaving all `None` fields untouched.
+    pub fn apply_to(&self, settings: &mut CaptureSettings) {
+        if let Some(codec) = self.codec {
+            settings.codec = codec;
+        }
+        if let Some(cbr) = self.cbr {
+            settings.video_cbr_mode = cbr;
+        }
+        if let Some(crf) = self.crf {
+            settings.video_crf = crf;
+        }
+        if let Some(vbv) = self.vbv_multiplier
+            && (settings.video_cbr_mode || settings.video_vbv_multiplier > 0.0)
+        {
+            settings.video_vbv_multiplier = vbv;
+        }
+        if let Some(interval) = self.keyframe_interval_s {
+            settings.keyframe_interval_s = interval;
+        }
+        if let Some(cbr_cleanup) = self.cbr_cleanup {
+            settings.video_cbr_cleanup = cbr_cleanup;
+        }
+        if let Some(paint_over) = self.paint_over {
+            settings.use_paint_over_quality = paint_over;
+        }
+        if let Some(trigger) = self.paint_over_trigger_frames {
+            settings.paint_over_trigger_frames = trigger;
+        }
+        if let Some(burst) = self.paint_over_burst_frames {
+            settings.video_paintover_burst_frames = burst;
+        }
+        if let Some(streaming) = self.streaming_mode {
+            settings.video_streaming_mode = streaming;
+        }
+        if let Some(fullcolor) = self.fullcolor {
+            settings.video_fullcolor = fullcolor;
+        }
+        if let Some(spatial_aq) = self.spatial_aq {
+            settings.video_spatial_aq = spatial_aq;
+        }
+        if let Some(min_qp) = self.min_qp {
+            settings.video_min_qp = min_qp;
+        }
+        if let Some(max_qp) = self.max_qp {
+            settings.video_max_qp = max_qp;
+        }
+        if let Some(use_cpu) = self.use_cpu {
+            settings.use_cpu = use_cpu;
+        }
+        if let Some(threading) = self.cpu_encode_threading {
+            settings.cpu_encode_threading = threading;
+        }
+        if let Some(node) = self.encode_node_index {
+            settings.encode_node_index = node;
+        }
+    }
+}
+
 /// Push-driven video capture implementing [`CaptureHandle`] over [`pixelflux::AppPipeline`].
 ///
 /// The application calls [`Self::push_dmabuf`] (a GPU frame, zero-copy) or [`Self::push_host`]
@@ -59,6 +186,12 @@ const AUDIO_CHANNEL_DEPTH: usize = 128;
 pub struct AppCaptureHost {
     pipeline: Mutex<Option<AppPipeline>>,
     pending: Mutex<Pending>,
+    /// Application-owned encoder overrides applied on every [`CaptureHandle::start`] and live
+    /// via [`Self::set_knobs`].
+    knobs: Mutex<AppEncoderKnobs>,
+    /// Most recent raw [`CaptureSettings`] handed to [`CaptureHandle::start`] (with live bitrate
+    /// and fps updates tracked) so [`Self::set_knobs`] preserves Selkies' transport hooks.
+    last_start: Mutex<Option<CaptureSettings>>,
     prefer_dmabuf: AtomicBool,
     capturing: AtomicBool,
     tx: broadcast::Sender<Arc<FrameBatch>>,
@@ -98,6 +231,8 @@ impl AppCaptureHost {
         Arc::new(Self {
             pipeline: Mutex::new(None),
             pending: Mutex::new(Pending::default()),
+            knobs: Mutex::new(AppEncoderKnobs::default()),
+            last_start: Mutex::new(None),
             prefer_dmabuf: AtomicBool::new(prefer_dmabuf),
             capturing: AtomicBool::new(false),
             tx,
@@ -106,6 +241,26 @@ impl AppCaptureHost {
             codec: Mutex::new(None),
             report: Mutex::new(None),
         })
+    }
+
+    /// Set application-owned encoder overrides layered onto Selkies' [`CaptureSettings`].
+    ///
+    /// If capture has already been started, the updated knobs take effect on the next pushed frame
+    /// while preserving all Selkies-managed transport fields (reference acknowledgement, pacing
+    /// rooms, live congestion-steered bitrate, and frame rate).
+    pub fn set_knobs(&self, knobs: AppEncoderKnobs) {
+        *self.knobs.lock() = knobs.clone();
+        if let Some(base) = self.last_start.lock().clone() {
+            let mut merged = base;
+            knobs.apply_to(&mut merged);
+            self.ask(|p| p.restart = Some(merged));
+        }
+    }
+
+    /// Snapshot of the current application-owned encoder overrides.
+    #[must_use]
+    pub fn knobs(&self) -> AppEncoderKnobs {
+        self.knobs.lock().clone()
     }
 
     /// Whether the pipeline takes a zero-copy GPU dmabuf; before its first frame, whether it
@@ -297,7 +452,9 @@ impl CaptureHandle for AppCaptureHost {
     /// (Re)start the pipeline with `settings` from its next frame. A restart keeps the size it
     /// runs at rather than the control plane's idea of the display's, since the application
     /// sizes the frames it pushes.
-    fn start(&self, settings: CaptureSettings) -> Result<(), String> {
+    fn start(&self, mut settings: CaptureSettings) -> Result<(), String> {
+        *self.last_start.lock() = Some(settings.clone());
+        self.knobs.lock().apply_to(&mut settings);
         self.ask(|p| p.restart = Some(settings));
         self.capturing.store(true, Ordering::Release);
         Ok(())
@@ -339,16 +496,25 @@ impl CaptureHandle for AppCaptureHost {
     }
 
     fn update_video_bitrate(&self, kbps: i32) -> Result<(), String> {
+        if let Some(last) = self.last_start.lock().as_mut() {
+            last.video_bitrate_kbps = kbps;
+        }
         self.ask(|p| p.bitrate_kbps = Some(kbps));
         Ok(())
     }
 
     fn update_link_rate(&self, kbps: i32) -> Result<(), String> {
+        if let Some(last) = self.last_start.lock().as_mut() {
+            last.video_link_kbps = kbps;
+        }
         self.ask(|p| p.link_kbps = Some(kbps));
         Ok(())
     }
 
     fn update_framerate(&self, fps: f64) -> Result<(), String> {
+        if let Some(last) = self.last_start.lock().as_mut() {
+            last.target_fps = fps;
+        }
         self.ask(|p| p.fps = Some(fps));
         Ok(())
     }
@@ -358,7 +524,13 @@ impl CaptureHandle for AppCaptureHost {
     }
 
     fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), String> {
-        let tunables = LiveTunables::from_settings(settings);
+        let incoming = LiveTunables::from_settings(settings);
+        if let Some(last) = self.last_start.lock().as_mut() {
+            incoming.apply_to(last);
+        }
+        let mut merged = settings.clone();
+        self.knobs.lock().apply_to(&mut merged);
+        let tunables = LiveTunables::from_settings(&merged);
         self.ask(|p| p.tunables = Some(tunables));
         Ok(())
     }
@@ -962,6 +1134,87 @@ impl Input for NoopInput {
     }
 }
 
+/// Direct-app control helpers on [`crate::ws::WsService`] that keep embedded application updates
+/// isolated from the desktop WebSocket opcode handlers.
+impl crate::ws::WsService {
+    /// Update the application-owned video bitrate ceiling (in kbps) for `display_id`.
+    ///
+    /// When congestion control is running cleanly at the previous ceiling and the application
+    /// raises it (for example after learning the viewer's viewport size), clears the steer's
+    /// landed cap at the old ceiling so the stream climbs smoothly to the new ceiling without
+    /// altering desktop `vb` opcode behavior.
+    pub async fn set_app_video_bitrate(&self, kbps: f64, display_id: &str) {
+        let old = self
+            .st
+            .lock()
+            .displays
+            .get(display_id)
+            .map(|d| d.video_bitrate);
+        self.handle_opcode_video_bitrate(kbps, display_id).await;
+        let known = self.st.lock().displays.get(display_id).cloned();
+        if let (Some(d), Some(old)) = (known, old)
+            && d.video_bitrate > old
+            && !d.capped(true)
+            && self.steers(display_id, &d)
+            && let Some(link) = self.link(display_id)
+        {
+            let retarget = {
+                let mut link = link.lock();
+                if link.video_bitrate_kbps(old).round() >= old.round() {
+                    if let Some(steer) = link.link_steer.as_mut() {
+                        steer.raise_ceiling(crate::ws::now());
+                    }
+                    let before = link.link_kbps;
+                    if link.link_kbps.is_some_and(|cur| cur < d.video_bitrate) {
+                        link.link_kbps =
+                            Some(old.max(crate::ws::steer::START_KBPS).min(d.video_bitrate));
+                    }
+                    link.link_kbps != before
+                } else {
+                    false
+                }
+            };
+            if retarget {
+                self.retarget_capture(display_id);
+            }
+        }
+    }
+
+    /// Update the application-owned rate-control mode (`"cbr"` or `"crf"`) for `display_id`,
+    /// keeping primary seeds current even before the first client joins.
+    pub async fn set_app_rate_control(&self, mode: &str, display_id: &str) {
+        let normalized = mode.rsplit('.').next().unwrap_or(mode).to_lowercase();
+        if display_id == crate::core::PRIMARY_DISPLAY
+            && crate::settings::settings().enable_rate_control().on
+            && let Some(sanitized) = crate::settings::settings()
+                .sanitize_client_setting(
+                    "rate_control_mode",
+                    Some(&serde_json::json!(normalized)),
+                    "ws",
+                )
+                .and_then(|v| v.as_str().map(str::to_string))
+            && (sanitized == "cbr" || sanitized == "crf")
+        {
+            self.st.lock().seeds.rc_mode = sanitized;
+        }
+        self.handle_opcode_rate_control(mode, display_id).await;
+    }
+
+    /// Update the application-owned CRF value for `display_id`, keeping primary seeds current even
+    /// before the first client joins.
+    pub async fn set_app_crf(&self, crf: i64, display_id: &str) {
+        if display_id == crate::core::PRIMARY_DISPLAY
+            && let Some(sanitized) = crate::settings::settings()
+                .sanitize_client_setting("video_crf", Some(&serde_json::json!(crf)), "ws")
+                .as_ref()
+                .and_then(crate::ws::state::json_i64)
+        {
+            self.st.lock().seeds.video_crf = sanitized;
+        }
+        self.handle_opcode_crf(crf, display_id).await;
+    }
+}
+
 /// Axum WebSocket upgrade handler for an embedding application that mounts
 /// [`crate::ws::WsService`] on its own router, with none of this server's HTTP gate in front.
 ///
@@ -1113,6 +1366,121 @@ mod tests {
         assert_eq!(host.dimensions(), Some((64, 64)));
         assert!(host.stream_info().is_some());
         assert_eq!(host.active_codec().as_deref(), Some("h264"));
+    }
+
+    #[test]
+    fn encoder_knobs_override_app_fields_and_preserve_transport_hooks() {
+        let host = AppCaptureHost::new(false);
+        let initial = AppEncoderKnobs {
+            codec: Some(Codec::H264),
+            use_cpu: Some(true),
+            ..AppEncoderKnobs::continuous_motion()
+        };
+        host.set_knobs(initial.clone());
+        assert_eq!(host.knobs(), initial);
+        host.start(CaptureSettings {
+            width: 64,
+            height: 64,
+            target_fps: 60.0,
+            codec: Codec::Jpeg,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 12_000,
+            acknowledge_references: true,
+            video_reference_frames: 1,
+            ..Default::default()
+        })
+        .expect("started");
+        let frame = vec![64u8; 64 * 64 * 4];
+        assert!(host.push_host(&frame, 64 * 4, 64, 64, true, Damage::Area(1.0)));
+
+        // Live rate, link, and tunable updates preserve both transport hooks and app knobs.
+        host.update_video_bitrate(9_500).expect("rate updated");
+        host.update_link_rate(14_000).expect("link updated");
+        host.update_framerate(50.0).expect("fps updated");
+        host.update_tunables(&CaptureSettings {
+            video_cbr_cleanup: true,
+            use_paint_over_quality: true,
+            video_paintover_burst_frames: 9,
+            keyframe_interval_s: 0.0,
+            video_reference_frames: 4,
+            ..Default::default()
+        })
+        .expect("tunables updated");
+        let queued_tunables = host.pending.lock().tunables.expect("queued tunables");
+        assert!(!queued_tunables.video_cbr_cleanup);
+        assert!(!queued_tunables.use_paint_over_quality);
+        assert_eq!(queued_tunables.video_paintover_burst_frames, 2);
+        assert_eq!(queued_tunables.keyframe_interval_s, 4.0);
+        assert_eq!(queued_tunables.video_reference_frames, 4);
+
+        host.set_knobs(AppEncoderKnobs {
+            codec: Some(Codec::H264),
+            use_cpu: Some(true),
+            keyframe_interval_s: Some(2.0),
+            ..AppEncoderKnobs::continuous_motion()
+        });
+        let queued = host.pending.lock().restart.clone().expect("queued restart");
+        assert!(queued.acknowledge_references);
+        assert_eq!(queued.video_reference_frames, 4);
+        assert_eq!(queued.video_bitrate_kbps, 9_500);
+        assert_eq!(queued.video_link_kbps, 14_000);
+        assert_eq!(queued.target_fps, 50.0);
+        assert!(!queued.video_cbr_cleanup);
+        assert_eq!(queued.keyframe_interval_s, 2.0);
+        assert_eq!(queued.video_vbv_multiplier, 4.0);
+        assert!(queued.video_spatial_aq);
+    }
+
+    #[test]
+    fn encoder_knobs_apply_to_covers_every_override_and_vbv_gate() {
+        let all = AppEncoderKnobs {
+            codec: Some(Codec::H265),
+            cbr: Some(false),
+            crf: Some(19),
+            vbv_multiplier: Some(5.0),
+            keyframe_interval_s: Some(3.0),
+            cbr_cleanup: Some(false),
+            paint_over: Some(true),
+            paint_over_trigger_frames: Some(24),
+            paint_over_burst_frames: Some(3),
+            streaming_mode: Some(true),
+            fullcolor: Some(true),
+            spatial_aq: Some(true),
+            min_qp: Some(12),
+            max_qp: Some(38),
+            use_cpu: Some(true),
+            cpu_encode_threading: Some(false),
+            encode_node_index: Some(1),
+        };
+
+        // Uncapped CRF keeps video_vbv_multiplier at 0.0 so applying knobs does not cap it.
+        let mut uncapped_crf = CaptureSettings::default();
+        all.apply_to(&mut uncapped_crf);
+        assert_eq!(uncapped_crf.codec, Codec::H265);
+        assert!(!uncapped_crf.video_cbr_mode);
+        assert_eq!(uncapped_crf.video_crf, 19);
+        assert_eq!(uncapped_crf.video_vbv_multiplier, 0.0);
+        assert_eq!(uncapped_crf.keyframe_interval_s, 3.0);
+        assert!(!uncapped_crf.video_cbr_cleanup);
+        assert!(uncapped_crf.use_paint_over_quality);
+        assert_eq!(uncapped_crf.paint_over_trigger_frames, 24);
+        assert_eq!(uncapped_crf.video_paintover_burst_frames, 3);
+        assert!(uncapped_crf.video_streaming_mode);
+        assert!(uncapped_crf.video_fullcolor);
+        assert!(uncapped_crf.video_spatial_aq);
+        assert_eq!(uncapped_crf.video_min_qp, 12);
+        assert_eq!(uncapped_crf.video_max_qp, 38);
+        assert!(uncapped_crf.use_cpu);
+        assert!(!uncapped_crf.cpu_encode_threading);
+        assert_eq!(uncapped_crf.encode_node_index, 1);
+
+        // Capped CRF (video_vbv_multiplier > 0.0) accepts vbv_multiplier override.
+        let mut capped_crf = CaptureSettings {
+            video_vbv_multiplier: 1.5,
+            ..Default::default()
+        };
+        all.apply_to(&mut capped_crf);
+        assert_eq!(capped_crf.video_vbv_multiplier, 5.0);
     }
 
     fn audio_host(gate: bool, red_distance: i32) -> Arc<PushAudioHost> {

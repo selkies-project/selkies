@@ -6388,3 +6388,198 @@ async fn a_viewer_left_behind_that_stops_its_video_puts_the_host_back() {
     settle().await;
     assert!(!*rig.display.arranged.lock(), "nobody watches");
 }
+
+#[tokio::test]
+async fn app_managed_primary_seats_settingsless_client_and_processes_acks() {
+    let rig = Rig::new();
+    rig.service.set_app_managed_primary(true);
+
+    let mut host = rig.controller().await;
+    host.say("_ping,1").await;
+    host.say("_pad,1").await;
+    host.say("START_VIDEO").await;
+    host.say("START_AUDIO").await;
+    settle().await;
+
+    let texts = host.texts().await;
+    assert!(
+        texts.iter().any(|t| t == "VIDEO_STARTED"),
+        "owner receives VIDEO_STARTED: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "AUDIO_STARTED"),
+        "START_AUDIO unblocked without SETTINGS: {texts:?}"
+    );
+    assert!(
+        rig.service.reg.lock().owns(host.id(), PRIMARY_DISPLAY),
+        "first controller owns primary"
+    );
+    assert!(
+        rig.service.link(PRIMARY_DISPLAY).is_some(),
+        "primary display link is live"
+    );
+
+    host.say("CLIENT_FRAME_ACK 7 12 1000.0 4096").await;
+    settle().await;
+    let acked = rig
+        .service
+        .link(PRIMARY_DISPLAY)
+        .expect("link")
+        .lock()
+        .acknowledged_frame_id;
+    assert_eq!(acked, 7, "CLIENT_FRAME_ACK feeds the primary DisplayLink");
+
+    // A second controller joining without SETTINGS shares the stream without stealing ownership.
+    let mut guest = rig.controller().await;
+    guest.say("START_VIDEO").await;
+    settle().await;
+    assert!(
+        rig.service.reg.lock().owns(host.id(), PRIMARY_DISPLAY),
+        "existing owner keeps primary"
+    );
+    assert!(
+        guest.has("PIPELINE_RESETTING primary").await,
+        "shared joiner gets reset + IDR"
+    );
+}
+
+#[tokio::test]
+async fn app_managed_primary_ignores_viewers_and_disabled_mode() {
+    let rig = Rig::new();
+    // Default (disabled): a settingsless controller does not claim primary.
+    let mut ctrl = rig.controller().await;
+    ctrl.say("START_VIDEO").await;
+    settle().await;
+    assert!(
+        !rig.service.reg.lock().owns(ctrl.id(), PRIMARY_DISPLAY),
+        "disabled app_managed_primary leaves ownership unclaimed"
+    );
+
+    // Enabled: a viewer sending START_VIDEO still cannot claim primary ownership.
+    rig.service.set_app_managed_primary(true);
+    let mut viewer = rig.viewer().await;
+    viewer.say("START_VIDEO").await;
+    settle().await;
+    assert!(
+        !rig.service.reg.lock().owns(viewer.id(), PRIMARY_DISPLAY),
+        "viewers never claim primary"
+    );
+}
+
+#[tokio::test]
+async fn app_managed_primary_warm_takeover_reuses_link_during_reconnect_grace() {
+    let rig = Rig::new();
+    rig.service.set_app_managed_primary(true);
+
+    let mut first = rig.controller().await;
+    first.say("START_VIDEO").await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(first.id(), PRIMARY_DISPLAY));
+    let original_link = rig.service.link(PRIMARY_DISPLAY).expect("primary link");
+
+    first.say("CLIENT_FRAME_ACK 11 10 1000.0 4096").await;
+    settle().await;
+    assert_eq!(original_link.lock().acknowledged_frame_id, 11);
+
+    // Disconnect the first owner; within reconnect grace, a second settingsless controller
+    // takes over primary in place without discarding the DisplayLink.
+    first.conn.teardown().await;
+    let mut second = rig.controller().await;
+    second.say("START_VIDEO").await;
+    settle().await;
+
+    assert!(
+        rig.service.reg.lock().owns(second.id(), PRIMARY_DISPLAY),
+        "reconnecting controller claims primary"
+    );
+    let current_link = rig.service.link(PRIMARY_DISPLAY).expect("primary link");
+    assert!(
+        Arc::ptr_eq(&original_link, &current_link),
+        "warm takeover keeps the existing DisplayLink"
+    );
+    assert!(
+        second.has("VIDEO_STARTED").await,
+        "new owner receives VIDEO_STARTED"
+    );
+}
+
+#[tokio::test]
+async fn app_control_helpers_update_seeds_and_raise_congestion_ceiling() {
+    let rig = Rig::new();
+    rig.service.set_app_managed_primary(true);
+
+    // Pre-connection updates seed primary even before any client joins.
+    rig.service
+        .set_app_rate_control("rate.cbr", PRIMARY_DISPLAY)
+        .await;
+    rig.service.set_app_crf(21, PRIMARY_DISPLAY).await;
+    rig.service
+        .set_app_video_bitrate(5_000.0, PRIMARY_DISPLAY)
+        .await;
+    {
+        let st = rig.service.st.lock();
+        assert_eq!(st.seeds.rc_mode, "cbr");
+        assert_eq!(st.seeds.video_crf, 21);
+        assert_eq!(st.seeds.video_bitrate, 5_000.0);
+    }
+
+    let mut host = rig.controller().await;
+    host.say("START_VIDEO").await;
+    settle().await;
+    {
+        let st = rig.service.st.lock();
+        let primary = st.displays.get(PRIMARY_DISPLAY).expect("primary display");
+        assert_eq!(primary.rate_control_mode, "cbr");
+        assert_eq!(primary.video_crf, 21);
+        assert_eq!(primary.video_bitrate, 5_000.0);
+    }
+
+    // When congestion control is holding strictly below the old ceiling, raising the ceiling
+    // keeps the active congestion cap intact.
+    let link = rig.service.link(PRIMARY_DISPLAY).expect("primary link");
+    {
+        let mut l = link.lock();
+        l.link_kbps = Some(2_000.0);
+        let mut steer = crate::ws::steer::CongestionSteer::default();
+        steer.widen(2_000.0, crate::ws::now());
+        l.link_steer = Some(steer);
+    }
+    rig.service
+        .set_app_video_bitrate(8_000.0, PRIMARY_DISPLAY)
+        .await;
+    assert_eq!(
+        link.lock().link_kbps,
+        Some(2_000.0),
+        "active congestion hold below old ceiling is preserved"
+    );
+
+    // When running cleanly at the old ceiling (below START_KBPS), raising the ceiling clears
+    // the landed cap and advances link_kbps toward the new ceiling.
+    rig.service
+        .set_app_video_bitrate(1_500.0, PRIMARY_DISPLAY)
+        .await;
+    {
+        let mut l = link.lock();
+        l.link_kbps = Some(1_500.0);
+    }
+    rig.service
+        .set_app_video_bitrate(10_000.0, PRIMARY_DISPLAY)
+        .await;
+    assert!(
+        link.lock()
+            .link_kbps
+            .is_some_and(|kbps| kbps >= crate::ws::steer::START_KBPS),
+        "raising from a clean ceiling unlocks the climb: {:?}",
+        link.lock().link_kbps
+    );
+
+    // Live CRF and rate-control helpers update the active display.
+    rig.service.set_app_crf(24, PRIMARY_DISPLAY).await;
+    rig.service
+        .set_app_rate_control("crf", PRIMARY_DISPLAY)
+        .await;
+    let st = rig.service.st.lock();
+    let primary = st.displays.get(PRIMARY_DISPLAY).expect("primary display");
+    assert_eq!(primary.video_crf, 24);
+    assert_eq!(primary.rate_control_mode, "crf");
+}

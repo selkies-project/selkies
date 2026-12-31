@@ -1388,6 +1388,7 @@ pub fn decide_hw_fullframe(
     // A frame of a cleanup through the rate control the path has no room for waits for it, the
     // cleanup standing where it was.
     if settings.video_cbr_mode
+        && settings.cleans_up()
         && encoder.converges()
         && !damage.is_dirty()
         && !recovery_idr
@@ -1439,8 +1440,8 @@ fn decide_constant_rate(
     let paint_qp = settings.video_paintover_crf as u32;
     let burst = settings.video_paintover_burst_frames;
     let improves = paint_over_improves(settings, encoder);
-    let converges = encoder.converges();
-    let holds = encoder.holds && !converges;
+    let converges = encoder.converges() && settings.cleans_up();
+    let holds = encoder.holds && !converges && settings.cleans_up();
     // A session that holds its refresh and a band of a frame (libvpx's VP8) sweeps the refresh
     // a band a frame, as a converging one's fallback does, rather than holding it whole.
     let sweeps = holds && encoder.band.is_some();
@@ -8224,5 +8225,112 @@ mod vbv_tests {
             vbv_bits(8_000_000, 60.0, 0.0, 1.0),
             (2.0 * frame).round() as u32
         );
+    }
+
+    #[test]
+    fn disabling_cbr_cleanup_skips_desktop_refinement_and_keeps_periodic_idrs() {
+        use crate::CaptureSettings;
+        use crate::encoders::Codec;
+        use crate::encoders::software::StripeState;
+        use crate::pipeline::{Damage, EncoderQuality, decide_hw_fullframe};
+
+        let settings = CaptureSettings {
+            codec: Codec::H264,
+            target_fps: 60.0,
+            video_cbr_mode: true,
+            video_cbr_cleanup: false,
+            use_paint_over_quality: false,
+            video_paintover_burst_frames: 2,
+            keyframe_interval_s: 1.0,
+            ..Default::default()
+        };
+        assert!(!settings.cleans_up());
+        let encoder = EncoderQuality {
+            last: Some(30),
+            bytes: Some(12_000),
+            holds: false,
+            reopens: false,
+            keys: false,
+            band: None,
+            coarse_pass: 0,
+            measures: true,
+            psnr: Some(35.0),
+            refit: None,
+            follows_cap: true,
+            finer: 0,
+            ends_on_key: true,
+            fine: None,
+        };
+        let mut st = StripeState::default();
+
+        // Moving frame at counter 1: normal delta frame, no IDR.
+        let d = decide_hw_fullframe(
+            &mut st,
+            &settings,
+            1,
+            Damage::Area(1.0),
+            false,
+            false,
+            encoder,
+        );
+        assert!(d.send && !d.force_idr && d.cap.is_none() && !d.measure);
+
+        // Immediately following repeated frame (e.g. 30 fps game in a 60 Hz host): must not
+        // trigger a desktop CBR cleanup burst, cap, or reconstruction PSNR readback.
+        let d = decide_hw_fullframe(&mut st, &settings, 2, Damage::None, false, false, encoder);
+        assert!(!d.send && !d.force_idr && d.cap.is_none() && !d.measure);
+
+        // Requested IDR on a still frame uses only the short settle burst, never a long
+        // convergence loop or PSNR readbacks.
+        let d = decide_hw_fullframe(&mut st, &settings, 3, Damage::None, false, true, encoder);
+        assert!(d.send && d.force_idr && d.cap.is_none() && !d.measure);
+        assert_eq!(st.h264_burst_frames_remaining, 2);
+        for fc in 4..=5 {
+            let d =
+                decide_hw_fullframe(&mut st, &settings, fc, Damage::None, false, false, encoder);
+            assert!(d.send && !d.force_idr && d.cap.is_none() && !d.measure);
+        }
+        let d = decide_hw_fullframe(&mut st, &settings, 6, Damage::None, false, false, encoder);
+        assert!(!d.send);
+
+        // Scheduled periodic IDR still fires on motion at the configured interval (60 frames).
+        let d = decide_hw_fullframe(
+            &mut st,
+            &settings,
+            60,
+            Damage::Area(1.0),
+            false,
+            false,
+            encoder,
+        );
+        assert!(d.send && d.force_idr && d.cap.is_none() && !d.measure);
+
+        // A quantizer-holding CBR encoder also skips desktop cleanup when video_cbr_cleanup is off.
+        let held_encoder = EncoderQuality {
+            holds: true,
+            measures: false,
+            ..encoder
+        };
+        let mut held_st = StripeState::default();
+        let d = decide_hw_fullframe(
+            &mut held_st,
+            &settings,
+            1,
+            Damage::Area(1.0),
+            false,
+            false,
+            held_encoder,
+        );
+        assert!(d.send && !d.force_idr && d.hold_qp.is_none());
+        let d = decide_hw_fullframe(
+            &mut held_st,
+            &settings,
+            2,
+            Damage::None,
+            false,
+            false,
+            held_encoder,
+        );
+        assert!(!d.send && d.hold_qp.is_none());
     }
 }

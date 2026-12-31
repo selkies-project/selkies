@@ -2031,4 +2031,42 @@ mod tests {
         }
         assert_eq!(pipe.frame_counter, 0);
     }
+
+    /// CBR encoding with desktop cleanup disabled and spatial AQ enabled encodes motion frames
+    /// cleanly on the software encoder and stays quiet on repeated identical frames.
+    #[test]
+    fn cbr_without_cleanup_and_spatial_aq_encodes_and_skips_still_frames() {
+        let settings = CaptureSettings {
+            width: 64,
+            height: 64,
+            codec: Codec::H264,
+            use_cpu: true,
+            video_cbr_mode: true,
+            video_cbr_cleanup: false,
+            use_paint_over_quality: false,
+            video_spatial_aq: true,
+            video_bitrate_kbps: 2000,
+            ..Default::default()
+        };
+        let mut pipe = AppPipeline::new(settings, false);
+        let frame = test_rgba(64, 64, 9);
+        assert!(
+            !pipe
+                .push_host(&frame, 64 * 4, 64, 64, true, Damage::Area(1.0))
+                .is_empty()
+        );
+        // Repeated unchanged frames must not trigger desktop CBR cleanup bursts.
+        for _ in 0..20 {
+            assert!(
+                pipe.push_host(&frame, 64 * 4, 64, 64, true, Damage::None)
+                    .is_empty()
+            );
+        }
+        let next = test_rgba(64, 64, 17);
+        assert!(
+            !pipe
+                .push_host(&next, 64 * 4, 64, 64, true, Damage::Area(1.0))
+                .is_empty()
+        );
+    }
 }

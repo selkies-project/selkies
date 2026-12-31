@@ -1497,6 +1497,13 @@ impl Connection {
             service.reg.lock().video_paused.remove(&id);
             info!(target: "ws", "START_VIDEO from resuming client ({}): rejoining its video feed.", self.client.remote);
         }
+        if service.app_managed_primary()
+            && self.display_id.is_none()
+            && !self.client.is_viewer()
+            && !beside
+        {
+            self.claim_app_primary().await;
+        }
         let entry = self
             .display_id
             .clone()
@@ -1549,6 +1556,98 @@ impl Connection {
         } else {
             warn!(target: "ws", "Reconfigure did not start a live capture for '{display_id}'; not acking VIDEO_STARTED.");
         }
+    }
+
+    /// Seat a `SETTINGS`-less controller as the `primary` display owner when
+    /// [`WsService::set_app_managed_primary`] is enabled and `primary` has no live owner.
+    ///
+    /// Re-checks ownership atomically after querying the root size so concurrent controllers
+    /// racing on `START_VIDEO` cannot overwrite each other. When a warm `primary` entry is still
+    /// present during reconnect grace, takes it over in place rather than replacing its
+    /// `DisplayState` or `DisplayLink`; otherwise seeds both from the application's current
+    /// settings so congestion steering, RTT floor tracking, backpressure gating, and `START_AUDIO`
+    /// all run for embedded app clients.
+    async fn claim_app_primary(&mut self) {
+        let service = self.service.clone();
+        let id = self.client.id;
+        let has_live_owner = |reg: &crate::ws::state::Registry| {
+            reg.owners
+                .get(PRIMARY_DISPLAY)
+                .is_some_and(|owner| *owner != id && reg.clients.contains_key(owner))
+        };
+        if has_live_owner(&service.reg.lock()) {
+            return;
+        }
+        let root_size = service.deps.display.current_root_size().await;
+        if self.client.closed() {
+            return;
+        }
+        let warm_link = {
+            let mut reg = service.reg.lock();
+            if has_live_owner(&reg) {
+                return;
+            }
+            reg.owners.insert(PRIMARY_DISPLAY.to_string(), id);
+            reg.links.get(PRIMARY_DISPLAY).cloned()
+        };
+        let warm_display = {
+            let mut st = service.st.lock();
+            if let Some(entry) = st.displays.get_mut(PRIMARY_DISPLAY) {
+                entry.tab_id.clone_from(&self.tab_id);
+                entry.video_active = true;
+                let (w, h) = (entry.width.max(2), entry.height.max(2));
+                st.layouts
+                    .entry(PRIMARY_DISPLAY.to_string())
+                    .or_insert_with(|| crate::display::Layout::new(0, 0, w, h));
+                true
+            } else {
+                false
+            }
+        };
+        if let (true, Some(link)) = (warm_display, warm_link) {
+            service.apply_decode_pace(PRIMARY_DISPLAY, None);
+            {
+                let mut link = link.lock();
+                link.seat(now());
+                link.forget_path();
+            }
+        } else {
+            let mut link = crate::ws::link::DisplayLink::new();
+            link.expect_key_frame(now());
+            {
+                let mut st = service.st.lock();
+                let seeds = st.seeds.clone();
+                let (w, h) = root_size.unwrap_or((seeds.display_width, seeds.display_height));
+                let mut entry = DisplayState::new(&seeds, self.tab_id.clone(), true, None);
+                entry.width = w.max(2);
+                entry.height = h.max(2);
+                if settings().congestion_control().on {
+                    let (lo, hi) = settings().video_bitrate();
+                    let ceiling = entry.rate_ceiling(true, hi.as_f64());
+                    let seeded = crate::ws::steer::start_kbps(None, lo.as_f64(), hi.as_f64());
+                    if seeded < ceiling {
+                        link.link_kbps = Some(seeded);
+                        info!(
+                            target: "ws",
+                            "Congestion control[primary]: starting at {seeded:.0} kbps, climbing to its target"
+                        );
+                    }
+                }
+                st.displays.insert(PRIMARY_DISPLAY.to_string(), entry);
+                st.layouts.insert(
+                    PRIMARY_DISPLAY.to_string(),
+                    crate::display::Layout::new(0, 0, w.max(2), h.max(2)),
+                );
+            }
+            service.reg.lock().links.insert(
+                PRIMARY_DISPLAY.to_string(),
+                Arc::new(parking_lot::Mutex::new(link)),
+            );
+        }
+        self.display_id = Some(PRIMARY_DISPLAY.to_string());
+        self.client.open_flight();
+        service.seed_floor(&self.client);
+        service.mark_settings_received();
     }
 
     /// A shared client's `START_VIDEO`. A page sends it `again` where it has heard no frame for

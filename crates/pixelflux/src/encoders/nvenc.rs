@@ -2885,7 +2885,9 @@ impl NvencSession {
             config.rcParams.constQP.qpInterB = q;
             config.rcParams.constQP.qpIntra = q;
         }
-        config.rcParams.set_enableAQ(u32::from(tuning.spatial_aq));
+        config
+            .rcParams
+            .set_enableAQ(u32::from(tuning.spatial_aq || settings.video_spatial_aq));
         config
             .rcParams
             .set_enableTemporalAQ(u32::from(tuning.temporal_aq));
