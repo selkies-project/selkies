@@ -289,6 +289,19 @@ pub fn is_function_keysym(keysym: u32) -> bool {
     (0xFF00..=0xFFFF).contains(&keysym) || (0x1008_0000..=0x1008_FFFF).contains(&keysym)
 }
 
+/// Whether the X server acts on a key with this keysym by itself, whatever has the focus: it locks
+/// or latches a level or a group, turns an accessibility feature on, moves the pointer, or ends the
+/// server (`Terminate_Server`). A layout may have such a key; a spare keycode is given none.
+pub fn acts_on_the_server(keysym: u32) -> bool {
+    matches!(keysym,
+        // ISO_Lock to ISO_Last_Group_Lock and the locks of level 5, but for the two level shifts.
+        0xFE01..=0xFE02 | 0xFE04..=0xFE10 | 0xFE12..=0xFE13
+        // The accessibility features, the screens and Terminate_Server, the pointer's keys.
+        | 0xFE70..=0xFE7A | 0xFED0..=0xFED5 | 0xFEE0..=0xFEFF
+        // The console switches and the grab breakers of XFree86.
+        | 0x1008_FE00..=0x1008_FEFF)
+}
+
 /// The keysym value an overlay slot carries for `keysym`: Latin-1 and Unicode-plane keysyms
 /// as they are, any other keysym spelling one character in the Unicode plane, and charless
 /// keysyms (XF86, F-keys) at their semantic value (module docstring).

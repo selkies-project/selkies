@@ -182,6 +182,16 @@ fn refused_bind(error: &x11rb::errors::ReplyError) -> String {
     }
 }
 
+/// Whether the X server acts on a key with this keysym by itself, whatever has the focus: it locks
+/// a level or a group, turns an accessibility feature on, moves the pointer, breaks a grab, or ends
+/// the server (`Terminate_Server`). None is bound to a spare keycode.
+fn acts_on_the_server(keysym: u32) -> bool {
+    matches!(keysym,
+        0xFE01..=0xFE02 | 0xFE04..=0xFE10 | 0xFE12..=0xFE13
+        | 0xFE70..=0xFE7A | 0xFED0..=0xFED5 | 0xFEE0..=0xFEFF
+        | 0x1008_FE00..=0x1008_FEFF)
+}
+
 impl CuX11Backend {
     /// Connect to the X server named by `DISPLAY` and negotiate XTEST (required for any
     /// injection). XFixes is optional and only gates cursor compositing in screenshots.
@@ -622,7 +632,7 @@ impl CuBackend for CuX11Backend {
         // Dedup defensively; a duplicate would burn a spare keycode for nothing.
         let mut unique: Vec<u32> = Vec::with_capacity(keysyms.len());
         for &s in keysyms {
-            if s != 0 && !unique.contains(&s) {
+            if s != 0 && !acts_on_the_server(s) && !unique.contains(&s) {
                 unique.push(s);
             }
         }

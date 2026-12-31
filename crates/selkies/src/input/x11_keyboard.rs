@@ -28,7 +28,7 @@ use log::debug;
 
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_LEFT_ARROW, KEYSYM_MODE_SWITCH, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R,
-    is_unicode_plane, keysym_to_character, kind, overlay_bind_keysym,
+    acts_on_the_server, is_unicode_plane, keysym_to_character, kind, overlay_bind_keysym,
 };
 use super::wayland_keymap::TEXT_SPARES;
 use super::x11_link::{XLink, XkbPlacement};
@@ -328,8 +328,12 @@ impl<L: XLink> XTestKeyboard<L> {
     }
 
     /// Bind an unmapped keysym to a spare keycode (recycling the least recently used) and
-    /// return it, or None if no spare keycode exists.
+    /// return it, or None if no spare keycode exists, or where the X server would act on the key
+    /// by itself ([`acts_on_the_server`]).
     pub fn overlay_keycode(&mut self, keysym: u32) -> Option<u8> {
+        if acts_on_the_server(keysym) {
+            return None;
+        }
         if let Some(kc) = self.overlay.get(&keysym).copied() {
             // Freshly used, so it goes to the back of the recycle queue: a pool this small (tens
             // of slots against a CJK composition's few keysyms per syllable) would otherwise
@@ -1384,6 +1388,21 @@ mod tests {
 
     fn keyboard(bound: HashMap<u8, Vec<u32>>) -> XTestKeyboard<FakeLink> {
         XTestKeyboard::new(FakeLink::new(bound, pc105_modmap()))
+    }
+
+    /// A keysym the server acts on is bound to no spare, where one press would end the session.
+    #[test]
+    fn no_spare_is_bound_to_a_key_the_server_acts_on() {
+        let mut kb = keyboard(evdev());
+        // Terminate_Server, SlowKeys_Enable, ISO_Level3_Lock, ISO_Next_Group, Pointer_Button1,
+        // XF86ClearGrab.
+        for keysym in [0xFED5, 0xFE73, 0xFE05, 0xFE08, 0xFEE9, 0x1008_FE21] {
+            assert_eq!(kb.overlay_keycode(keysym), None, "{keysym:#x}");
+        }
+        // ISO_Level3_Shift, dead_acute, F13, XF86AudioPlay, and a character are bound.
+        for keysym in [0xFE03, 0xFE51, 0xFFCA, 0x1008_FF14, 0x0100_0416] {
+            assert!(kb.overlay_keycode(keysym).is_some(), "{keysym:#x}");
+        }
     }
 
     /// The pool's order on both keycode sets.
