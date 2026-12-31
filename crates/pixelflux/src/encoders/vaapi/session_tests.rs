@@ -1091,8 +1091,9 @@ fn hevc_lists_the_kept_frames_in_its_reference_picture_set() {
 
 /// Every HEVC slice filters across its edges, in the driver's slice parameters and in its
 /// packed header alike, where `slice_loop_filter_across_slices_enabled_flag` is the last bit
-/// before the stop bit: iHD filters across them in its reconstruction whatever a slice says,
-/// so a header that turns it off leaves every decoder a picture apart from the encoder's.
+/// before the stop bit: Gen11+ iHD filters across them in its reconstruction according to the
+/// PPS flag whatever a slice says, so a header that turns it off leaves every decoder a picture
+/// apart from the encoder's.
 #[test]
 fn hevc_slices_filter_across_their_edges_in_header_and_parameters() {
     mock::reset(Driver::generous());
@@ -1127,6 +1128,153 @@ fn hevc_slices_filter_across_their_edges_in_header_and_parameters() {
                 assert_eq!(flag, 1, "frame {t}: the slice header");
             }
         });
+    }
+}
+
+/// Gen9 iHD (`VAEntrypointEncSlice` reporting no block sizes) hardcodes
+/// `SliceLoopFilterAcrossSlicesEnabledFlag = 0` in its PAK slice state, so the PPS and slice
+/// parameters must advertise 0 and the packed slice headers must omit
+/// `slice_loop_filter_across_slices_enabled_flag` so the decoder's DPB matches; Gen11+ iHD
+/// (`EncSliceLP` and `EncSlice` with block sizes), `i965`, and `radeonsi` keep it enabled.
+#[test]
+fn hevc_on_gen9_ihd_disables_cross_slice_loop_filtering() {
+    let ihd = Some(c"Intel iHD driver for Intel(R) Gen Graphics - 26.1.2 ()");
+    let i965 = Some(c"Intel i965 driver for Intel(R) Kaby Lake - 2.4.1");
+    let radeonsi = Some(c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)");
+    for (vendor, entrypoint, block_sizes, expected) in [
+        (ihd, VAEntrypointEncSlice, false, false),
+        (ihd, VAEntrypointEncSlice, true, true),
+        (ihd, VAEntrypointEncSliceLP, false, true),
+        (i965, VAEntrypointEncSlice, false, true),
+        (radeonsi, VAEntrypointEncSlice, false, true),
+    ] {
+        let mut driver = Driver::generous();
+        driver.vendor = vendor;
+        driver.entrypoints = vec![entrypoint];
+        if !block_sizes {
+            driver.attributes.retain(|a| {
+                a.0 != VAConfigAttribEncHEVCBlockSizes && a.0 != VAConfigAttribEncHEVCFeatures
+            });
+        }
+        mock::reset(driver);
+        let mut enc = session(Codec::H265, true);
+        let case = format!("{vendor:?} {entrypoint} block_sizes={block_sizes}");
+        for t in 0..3u64 {
+            encode(&mut enc, t, t == 0);
+            mock::with(|d| {
+                if t == 0 {
+                    let seq_hdr = d
+                        .last_packed()
+                        .into_iter()
+                        .find(|p| p.0 == VAEncPackedHeaderSequence)
+                        .unwrap()
+                        .1;
+                    let pps = nal(&seq_hdr, 34, true);
+                    let mut r = Reader {
+                        bytes: &pps,
+                        pos: 0,
+                    };
+                    assert_eq!(r.ue(), 0, "{case}: pps id");
+                    assert_eq!(r.ue(), 0, "{case}: sps id");
+                    r.u(1 + 1 + 3 + 1 + 1);
+                    r.ue();
+                    r.ue();
+                    r.se();
+                    r.u(1 + 1);
+                    if r.u(1) == 1 {
+                        r.ue();
+                    }
+                    r.se();
+                    r.se();
+                    r.u(6);
+                    assert_eq!(
+                        r.u(1),
+                        u32::from(expected),
+                        "{case}: pps_loop_filter_across_slices_enabled_flag"
+                    );
+                }
+                let pic: VAEncPictureParameterBufferHEVC =
+                    d.last_param(VAEncPictureParameterBufferType).unwrap();
+                assert_eq!(
+                    unsafe {
+                        pic.pic_fields
+                            .bits
+                            .pps_loop_filter_across_slices_enabled_flag()
+                    },
+                    u32::from(expected),
+                    "{case} frame {t}: pic params"
+                );
+                for buffer in d.last_buffers(VAEncSliceParameterBufferType) {
+                    let slice: VAEncSliceParameterBufferHEVC =
+                        unsafe { ptr::read_unaligned(buffer.as_ptr() as *const _) };
+                    assert_eq!(
+                        unsafe {
+                            slice
+                                .slice_fields
+                                .bits
+                                .slice_loop_filter_across_slices_enabled_flag()
+                        },
+                        u32::from(expected),
+                        "{case} frame {t}: slice params"
+                    );
+                }
+                let headers: Vec<Vec<u8>> = d
+                    .last_packed()
+                    .into_iter()
+                    .filter(|p| p.0 == VAEncPackedHeaderSlice)
+                    .map(|p| nal(&p.1, if t == 0 { 19 } else { 1 }, true))
+                    .collect();
+                assert_eq!(headers.len(), SLICES as usize, "{case} frame {t}");
+                let ctu = 32u32;
+                let ctbs = (W as u32).div_ceil(ctu) * (H as u32).div_ceil(ctu);
+                let addr_bits = 32 - (ctbs - 1).leading_zeros();
+                for (i, rbsp) in headers.iter().enumerate() {
+                    let stop = rbsp.len() * 8 - 1 - rbsp.last().unwrap().trailing_zeros() as usize;
+                    let mut r = Reader {
+                        bytes: rbsp,
+                        pos: 0,
+                    };
+                    assert_eq!(r.u(1), u32::from(i == 0), "{case} frame {t} slice {i}");
+                    if t == 0 {
+                        r.u(1);
+                    }
+                    assert_eq!(r.ue(), 0, "{case} slice pps id");
+                    if i != 0 {
+                        r.u(addr_bits);
+                    }
+                    r.ue();
+                    if t > 0 {
+                        r.u(12);
+                        assert_eq!(r.u(1), 0);
+                        let neg = r.ue();
+                        assert_eq!(r.ue(), 0);
+                        for _ in 0..neg {
+                            r.ue();
+                            r.u(1);
+                        }
+                    }
+                    if block_sizes {
+                        r.u(2);
+                    }
+                    if t > 0 {
+                        r.u(1);
+                        r.ue();
+                    }
+                    r.se();
+                    if expected {
+                        assert_eq!(
+                            r.u(1),
+                            1,
+                            "{case} frame {t} slice {i}: slice_loop_filter_across_slices_enabled_flag"
+                        );
+                    }
+                    assert_eq!(
+                        r.pos, stop,
+                        "{case} frame {t} slice {i}: slice header trailing bits"
+                    );
+                }
+            });
+        }
     }
 }
 
