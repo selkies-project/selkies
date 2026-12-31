@@ -72,8 +72,10 @@ pub struct SteerTick {
 /// climbs `START_STEP` a second. A clean tick outside a hold raises by `STEP` a second, returning a target a stall
 /// or a slower moment cut to the configured one in seconds, but no further than the last
 /// capacity while it stands under `NEAR` of it, and by `STEP_NEAR` a second from there, where
-/// the climb probes the path's own rate rather than overshooting it; a path delivering clear past the capacity forgets
-/// it; a tick that offered under `APP_LIMITED`, or measured no offer, stops its step at the
+/// the climb probes the path's own rate rather than overshooting it; a path delivering clear past
+/// the capacity forgets it, and the climb goes on to the most a backoff of the last `KNOWN_S`
+/// measured, which it nears the same way: a dip's own capacity says nothing of the path once the
+/// dip is over; a tick that offered under `APP_LIMITED`, or measured no offer, stops its step at the
 /// capacity (or the current target where none is known), and so does a tick the transport's
 /// pacer dropped video in (`pacer_dropped`): the path was not asked to carry what the pacer
 /// dropped, so a clean reading of the rest shows no room for more. A second such tick within
@@ -166,6 +168,9 @@ pub struct CongestionSteer {
     pub limited: bool,
     /// Whether the still screen's probe after a landing's reading is still to be skipped.
     probe_owed: bool,
+    /// The most a queue backoff measured the path delivering, and when: what a climb out of a
+    /// dip nears with care (`KNOWN_S`).
+    known_kbps: Option<(f64, f64)>,
     cruise_kbps: Option<f64>,
     drain_until: f64,
     tick_at: Option<f64>,
@@ -267,6 +272,7 @@ impl CongestionSteer {
     pub const DRAIN_FLOOR: f64 = 0.5;
     pub const SETTLE_S: f64 = 0.5;
     pub const NARROWED: f64 = 0.6;
+    pub const KNOWN_S: f64 = 60.0;
     pub const APP_LIMITED: f64 = 0.5;
     pub const APP_LIMITED_DELIVERED: f64 = 0.8;
     pub const PROBE_STEP: f64 = 1.3;
@@ -386,6 +392,7 @@ impl CongestionSteer {
             self.cruise_kbps = None;
             self.capacity_kbps = None;
             self.forget_wall();
+            self.known_kbps = None;
             self.hold_until = now;
             self.drain_until = now;
             self.strikes = 0;
@@ -535,7 +542,14 @@ impl CongestionSteer {
         {
             self.capacity_kbps = None;
         }
-        let mut raised = match self.capacity_kbps {
+        if self
+            .known_kbps
+            .is_some_and(|(known, at)| delivered * Self::NEAR > known || now - at > Self::KNOWN_S)
+        {
+            self.known_kbps = None;
+        }
+        let known = self.known_kbps.map(|(known, _)| known);
+        let mut raised = match self.capacity_kbps.or(known) {
             Some(capacity) if current < capacity * Self::NEAR => {
                 let step = if self.widened {
                     Self::START_STEP
@@ -795,6 +809,7 @@ impl CongestionSteer {
     /// carries past it.
     pub fn raise_ceiling(&mut self, now: f64) {
         self.forget_wall();
+        self.known_kbps = None;
         self.capacity_kbps = None;
         self.cruise_kbps = None;
         self.restore_kbps = None;
@@ -815,6 +830,7 @@ impl CongestionSteer {
     /// the climb to it, and a still screen's padding, ask the path to sustain it.
     pub fn widen(&mut self, kbps: f64, now: f64) {
         self.forget_wall();
+        self.known_kbps = None;
         self.landed_until = 0.0;
         self.landed_cap = None;
         self.cap_probing = false;
@@ -1090,6 +1106,10 @@ impl CongestionSteer {
         }
         self.capacity_kbps = Some(delivered_kbps);
         self.capacity_at = now;
+        self.known_kbps = self
+            .known_kbps
+            .filter(|(known, at)| *known > delivered_kbps && now - at <= Self::KNOWN_S)
+            .or(Some((delivered_kbps, now)));
         let backlog = (queue_s - Self::BACKLOG_S).max(0.0);
         let fraction = Self::DRAIN_FLOOR.max(Self::HEADROOM - backlog / Self::DRAIN_S);
         self.drain_until = now + (queue_s / (1.0 - fraction)).min(Self::DRAIN_MAX_S);
@@ -3572,6 +3592,64 @@ pub(crate) mod tests {
         assert!(
             got.round() == 5000.0 && steer.restored,
             "the rate it carried: {got}"
+        );
+    }
+
+    /// Clean ticks a second apart from `t` over a path of `path` kbps, the target after each.
+    fn climb(
+        steer: &mut CongestionSteer,
+        ticks: u32,
+        mut current: f64,
+        t: f64,
+        path: f64,
+    ) -> Vec<f64> {
+        (0..ticks)
+            .map(|i| {
+                let delivered = current.min(path) * 1000.0;
+                current = at(
+                    steer,
+                    [current, 50_000.0, delivered, 0.0, t + f64::from(i)],
+                    Some(0.0),
+                    Some(delivered),
+                    false,
+                );
+                current
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_climb_out_of_a_dip_nears_what_the_path_carried_before_it() {
+        let backoff = |steer: &mut CongestionSteer, current: f64, delivered: f64, now: f64| {
+            at(
+                steer,
+                [current, 50_000.0, delivered, 0.0, now],
+                Some(0.3),
+                Some(current * 1000.0),
+                false,
+            )
+        };
+        let mut steer = CongestionSteer::default();
+        backoff(&mut steer, 9_500.0, 9_000_000.0, 0.0);
+        let cut = backoff(&mut steer, 7_500.0, 2_000_000.0, 10.0);
+        assert!(cut < 2_000.0);
+        let targets = climb(&mut steer.clone(), 12, cut, 14.0, 9_300.0);
+        assert!(
+            targets
+                .iter()
+                .all(|t| *t <= 9_300.0 * CongestionSteer::STEP_NEAR.powi(6)),
+            "no overshoot of a path that came back as it was: {targets:?}"
+        );
+        assert!(targets[8] >= 8_000.0, "nor a slow climb to it: {targets:?}");
+        let targets = climb(&mut steer.clone(), 18, cut, 14.0, 50_000.0);
+        assert!(
+            *targets.last().unwrap() > 20_000.0,
+            "a path that grew is found: {targets:?}"
+        );
+        let targets = climb(&mut steer, 12, cut, 100.0, 50_000.0);
+        assert!(
+            targets[8] > 10_000.0,
+            "an old reading is dropped: {targets:?}"
         );
     }
 
