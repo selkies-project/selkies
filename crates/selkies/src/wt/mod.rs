@@ -30,6 +30,7 @@ mod handshakes;
 pub mod line;
 pub mod link;
 pub mod session;
+mod threads;
 pub mod ticket;
 
 pub use selkies_wt::{frame, repair};
@@ -60,6 +61,7 @@ use crate::wt::congestion::{Path, WindowFactory};
 use crate::wt::handshakes::{Answer, Handshakes, Place};
 use crate::wt::link::AUDIO_WAITING;
 use crate::wt::session::{NO_ERROR, Request};
+use crate::wt::threads::{EndpointThreads, QuicThreads, Seat};
 use crate::wt::ticket::{Claim, Tickets};
 
 /// The ALPN of HTTP/3.
@@ -103,6 +105,7 @@ struct Serving {
     port: u16,
     endpoints: Vec<quinn::Endpoint>,
     tasks: Vec<JoinHandle<()>>,
+    _threads: QuicThreads,
 }
 
 /// Why WebTransport could not be served.
@@ -114,6 +117,8 @@ pub enum ServeError {
     Tls(#[from] TlsError),
     #[error("{0}")]
     Config(String),
+    #[error("cannot start WebTransport's threads: {0}")]
+    Threads(std::io::Error),
     #[error("cannot bind UDP {0}: {1}")]
     Bind(SocketAddr, std::io::Error),
 }
@@ -286,6 +291,7 @@ impl WebTransport {
         let crypto =
             QuicServerConfig::try_from(tls).map_err(|e| ServeError::Config(e.to_string()))?;
         let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let threads = QuicThreads::start().map_err(ServeError::Threads)?;
         let mut endpoints = Vec::new();
         let mut served = Vec::new();
         let beside = localhost_beside(addrs);
@@ -300,26 +306,28 @@ impl WebTransport {
                 }
                 bound => bound.map_err(|e| ServeError::Bind(*addr, e))?,
             };
+            let runtime = threads.runtime();
             let endpoint = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 Some(config.clone()),
                 socket,
-                Arc::new(quinn::TokioRuntime),
+                runtime.clone(),
             )
             .map_err(|e| ServeError::Bind(*addr, e))?;
-            endpoints.push(endpoint);
+            endpoints.push((endpoint, runtime));
             served.push(addr.to_string());
         }
         let port = addrs.first().ok_or(ServeError::Nowhere)?.port();
         let handshakes = Arc::new(Handshakes::default());
         let tasks = endpoints
             .iter()
-            .map(|endpoint| {
+            .map(|(endpoint, runtime)| {
                 tokio::spawn(accept(
                     self.clone(),
                     endpoint.clone(),
                     config.clone(),
                     handshakes.clone(),
+                    runtime.clone(),
                 ))
             })
             .collect();
@@ -327,8 +335,12 @@ impl WebTransport {
         *self.serving.lock() = Some(Serving {
             certificates,
             port,
-            endpoints,
+            endpoints: endpoints
+                .into_iter()
+                .map(|(endpoint, _)| endpoint)
+                .collect(),
             tasks,
+            _threads: threads,
         });
         Ok(())
     }
@@ -351,6 +363,7 @@ impl WebTransport {
         connecting: quinn::Connecting,
         path: Arc<Path>,
         handshake: Place,
+        seat: Seat,
     ) {
         let remote = connecting.remote_address();
         let opened = tokio::time::timeout(HANDSHAKE_TIME, async {
@@ -388,7 +401,9 @@ impl WebTransport {
             let conn = session.conn.clone();
             let ping = link::ping(&session);
             conn.set_receive_window(PAGE_WINDOW.into());
-            let ends = link::open(session, path, line.clone()).await.ok()?;
+            let ends = link::open(session, path, line.clone(), seat.handle())
+                .await
+                .ok()?;
             Some((conn, ping, ends))
         });
         let Ok(Some((conn, ping, (sink, stream, path, tried)))) = opening.await else {
@@ -458,6 +473,7 @@ async fn accept(
     endpoint: quinn::Endpoint,
     config: quinn::ServerConfig,
     handshakes: Arc<Handshakes>,
+    threads: Arc<EndpointThreads>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         let from = incoming.remote_address().ip();
@@ -475,8 +491,9 @@ async fn accept(
         let path = Arc::new(Path::default());
         let mut config = config.clone();
         config.transport_config(Arc::new(transport(path.clone())));
+        let seat = threads.seat();
         if let Ok(connecting) = incoming.accept_with(Arc::new(config)) {
-            tokio::spawn(wt.clone().connection(connecting, path, place));
+            tokio::spawn(wt.clone().connection(connecting, path, place, seat));
         }
     }
 }

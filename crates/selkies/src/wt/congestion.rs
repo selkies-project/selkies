@@ -177,6 +177,8 @@ pub struct Path {
     others: AtomicU64,
     /// Woken when acknowledgments made room.
     pub room: Notify,
+    /// Woken as QUIC takes what waited into packets.
+    pub sent: Notify,
 }
 
 impl Path {
@@ -981,6 +983,10 @@ impl Window {
 }
 
 impl Controller for Window {
+    fn on_sent(&mut self, _now: Instant, _bytes: u64, _last: u64) {
+        self.path.sent.notify_waiters();
+    }
+
     fn on_ack(
         &mut self,
         now: Instant,

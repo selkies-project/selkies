@@ -22,7 +22,7 @@
 //! - audio goes in datagrams of its own, behind few shards and never sent again.
 //!
 //! One bulk message is written at a time, and is done once QUIC holds all of it: it takes
-//! [`SHARDS_WAITING`] of shards past what the path may have in flight, and [`UNSENT`] of a
+//! [`shards_waiting`] of shards past what the path may have in flight, and [`UNSENT`] of a
 //! stream (`Connection::set_send_window`). A few more wait here ([`HELD`], [`WAITS`]), as a
 //! WebSocket's do in its socket: the page's acks then tell of a path the stream outruns, on which
 //! the display's rate and the relay's choice of frames depend. Past that the link has no room
@@ -42,6 +42,7 @@ use futures::{Sink, Stream};
 use log::debug;
 use parking_lot::Mutex;
 use quinn::{Connection, RecvStream, SendStream};
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_websockets::Message;
 
@@ -71,12 +72,21 @@ const WAITS: Duration = Duration::from_millis((2.0 * FLIGHT_LATE_S * 1000.0) as 
 /// be taken, as a WebSocket's next message waits in its socket.
 const READ_AHEAD: usize = 32;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
-/// The datagram bytes QUIC may hold before the oldest is let go, and how many of them may be
-/// shards of video: audio waits behind those.
+/// The datagram bytes QUIC may hold before the oldest is let go.
 pub const AUDIO_WAITING: usize = 64 * 1024;
+/// How many of them may be shards of video ([`shards_waiting`]): on any path, on one that takes
+/// them in no time, where they fill two of the kernel's sends, and what such a time is.
 const SHARDS_WAITING: usize = 6 * 1024;
-/// How often a full queue is looked at between acknowledgments.
-const SHARD_TICK: Duration = Duration::from_millis(1);
+const SHARDS_WAITING_MOST: usize = 24 * 1024;
+const NO_TIME: Duration = Duration::from_millis(2);
+/// How late a timer may be.
+const TICK: Duration = Duration::from_millis(1);
+/// What a receiver's socket is sure to hold until it reads, and the bytes a second it reads at
+/// least: Linux gives a socket room for some 90 packets, and a frame of 60 Mbit/s has 110.
+const SOCKET_HOLDS: usize = 64 * 1024;
+const SOCKET_READS: u64 = 80_000_000;
+/// How often a full queue is looked at though QUIC neither sent nor heard anything.
+const FULL_LOOK: Duration = Duration::from_millis(20);
 /// How long the lane sends nothing before the page is told what it sent last: more than a frame's
 /// interval, so a moving picture never is.
 const QUIET: Duration = Duration::from_millis(40);
@@ -291,12 +301,19 @@ async fn write(
     }
 }
 
-/// When a shard of `len` bytes goes at `pace` bytes a second, `next` the time the one after may. A
-/// timer is a tick late at times, so what was left unused of two is made up for, or one shard's
-/// time where that is longer.
-fn after(next: &mut Instant, now: Instant, len: usize, pace: u64) -> Instant {
+/// The bytes of shards that may wait in QUIC on a path of `window` and `round_trip`. Audio waits
+/// behind them, so they are few; but each time QUIC runs out of them costs the lane a turn, QUIC
+/// another, and the kernel a send, so they are as many as leave within [`NO_TIME`].
+fn shards_waiting(window: u64, round_trip: Duration) -> usize {
+    let leave = window as f64 * NO_TIME.as_secs_f64() / round_trip.as_secs_f64().max(1e-6);
+    (leave as usize).clamp(SHARDS_WAITING, SHARDS_WAITING_MOST)
+}
+
+/// When a shard of `len` bytes goes at `pace` bytes a second, `next` the time the one after may.
+/// What was left unused of `saved` is made up for, or one shard's time where that is longer.
+fn after(next: &mut Instant, now: Instant, len: usize, pace: u64, saved: Duration) -> Instant {
     let takes = Duration::from_secs_f64(len as f64 / pace as f64);
-    let earliest = now.checked_sub(takes.max(2 * SHARD_TICK)).unwrap_or(now);
+    let earliest = now.checked_sub(takes.max(saved)).unwrap_or(now);
     let at = (*next).max(earliest);
     *next = at + takes;
     at
@@ -314,6 +331,11 @@ struct LaneWriter {
     spare: Spare,
     /// When the next shard may go on a path that wants them evenly.
     even_at: Instant,
+    /// Whether the path ever lost anything: from then on no more leaves at once than any
+    /// receiver's socket holds ([`SOCKET_HOLDS`]).
+    lost: bool,
+    /// [`shards_waiting`] as the last message began.
+    waiting: usize,
     control: Control,
 }
 
@@ -380,12 +402,15 @@ impl LaneWriter {
         let Some(room) = room.checked_sub(around).filter(|room| *room >= SHARD_LEAST) else {
             return self.on_a_stream(bulk).await;
         };
+        let round_trip = self.conn.rtt();
+        self.waiting = shards_waiting(self.path.window(), round_trip);
+        self.lost |= self.path.loss() > 0.0;
         let shards = shards(
             &self.prefixes.datagram,
             Head {
                 number: bulk.number,
                 controls: bulk.controls,
-                round_trip: self.conn.rtt(),
+                round_trip,
             },
             &bulk.data,
             room,
@@ -430,11 +455,23 @@ impl LaneWriter {
     }
 
     /// Wait until a shard of `len` bytes may go on a path that wants them evenly ([`Path::pace`]).
-    /// QUIC's own pacing lets ten packets go at once, which such a path drops most of.
+    /// QUIC's own pacing lets ten packets go at once, which such a path drops most of. A timer is a
+    /// tick late at times, so two of them are made up for.
+    ///
+    /// On any other that lost something, a large frame leaves in portions a receiver's socket holds.
+    /// A network of a gigabit a second or less spreads it as much by itself, and a quicker one does
+    /// not: there the socket is full before the receiver runs, and what it drops looks like the
+    /// path's loss, is made up for with parity, and makes the next frame larger still.
     async fn evenly(&mut self, len: usize) {
-        let Some(pace) = self.path.pace() else { return };
         let now = Instant::now();
-        let at = after(&mut self.even_at, now, len, pace);
+        let at = match self.path.pace() {
+            Some(pace) => after(&mut self.even_at, now, len, pace, 2 * TICK),
+            None if self.lost => {
+                let held = Duration::from_secs_f64(SOCKET_HOLDS as f64 / SOCKET_READS as f64);
+                after(&mut self.even_at, now, len, SOCKET_READS, held)
+            }
+            None => return,
+        };
         if at > now {
             self.path.hold(true);
             tokio::time::sleep_until(at.into()).await;
@@ -447,10 +484,13 @@ impl LaneWriter {
     /// so on a full path the shards would keep it back, and the frames after it wait for it.
     async fn shard(&mut self, shard: Bytes) -> Result<(), LinkError> {
         self.evenly(shard.len()).await;
-        let mut looks = 0;
+        let waiting = self.waiting;
         loop {
-            let room = self.path.room.notified();
-            if self.conn.datagram_send_buffer_space() + SHARDS_WAITING >= AUDIO_WAITING
+            // QUIC tells of both from its own turn, which on a path with room comes next, on this
+            // thread. Yielding to it instead would cost a look at every socket and mostly a wake of
+            // another thread.
+            let (sent, room) = (self.path.sent.notified(), self.path.room.notified());
+            if self.conn.datagram_send_buffer_space() + waiting >= AUDIO_WAITING
                 && self.control.gone()
             {
                 return match self.conn.send_datagram(shard) {
@@ -462,15 +502,10 @@ impl LaneWriter {
             if let Some(reason) = self.conn.close_reason() {
                 return Err(reason.into());
             }
-            // With room in flight QUIC empties its queue as soon as it runs.
-            looks += 1;
-            if looks <= 2 {
-                tokio::task::yield_now().await;
-                continue;
-            }
             tokio::select! {
+                _ = sent => {}
                 _ = room => {}
-                _ = tokio::time::sleep(SHARD_TICK) => {}
+                _ = tokio::time::sleep(FULL_LOOK) => {}
             }
         }
     }
@@ -840,6 +875,8 @@ async fn run_reader(
                 }
                 got = conn.read_datagram() => {
                     let Ok(mut got) = got else { break Ok(0) };
+                    // They may come without end, and other pages' turns are on this thread.
+                    tokio::task::coop::consume_budget().await;
                     // Behind the session's quarter stream id, one connection having one session.
                     let id = got.first().map_or(1, |b| 1usize << (b >> 6));
                     match got.get(id) {
@@ -894,11 +931,12 @@ pub fn ping(session: &Session) -> Bytes {
 }
 
 /// The data plane's ends of `session`, once the page opened its control stream, and whether it
-/// tried the path before that.
+/// tried the path before that. The lane and the reader run on `thread`, where QUIC's side is.
 pub async fn open(
     session: Session,
     path: Arc<Path>,
     line: Arc<Line>,
+    thread: &Handle,
 ) -> Result<(Out, In, PathLink, bool), LinkError> {
     let conn = session.conn.clone();
     let here = ping(&session);
@@ -940,10 +978,12 @@ pub async fn open(
         requests: asked,
         spare: Spare::new(Instant::now()),
         even_at: Instant::now(),
+        lost: false,
+        waiting: SHARDS_WAITING,
         control: control.clone(),
     };
     let lane_conn = conn.clone();
-    tokio::spawn(async move {
+    thread.spawn(async move {
         // Without the lane the session shows nothing more, and the page opens another.
         if let Err(e) = writer.run(lane_rx).await {
             debug!(target: "ws", "WebTransport session of {} ends: {e}", lane_conn.remote_address());
@@ -985,7 +1025,7 @@ pub async fn open(
         closing,
         path.clone(),
     );
-    tokio::spawn(reader);
+    thread.spawn(reader);
     let messages = futures::stream::poll_fn(move |cx| {
         rx.poll_recv(cx).map(|got| got.map(|(message, _)| message))
     });
@@ -1080,7 +1120,7 @@ mod tests {
             let (mut now, mut next) = (start, start);
             let mut left: Vec<Instant> = Vec::new();
             for _ in 0..1000 {
-                let at = after(&mut next, now, len, pace);
+                let at = after(&mut next, now, len, pace, 2 * TICK);
                 if at > now {
                     now = at + Duration::from_millis(late);
                 }
@@ -1098,6 +1138,58 @@ mod tests {
                 (0.97..1.03).contains(&(rate / pace as f64)),
                 "{rate:.0} B/s"
             );
+        }
+    }
+
+    /// Of a large frame what a socket holds leaves at once, and the rest as it is read; one that
+    /// fits is not held back, and neither is the next.
+    #[test]
+    fn a_frame_leaves_in_what_a_socket_holds() {
+        let held = Duration::from_secs_f64(SOCKET_HOLDS as f64 / SOCKET_READS as f64);
+        let (start, len) = (Instant::now(), 1149);
+        let mut next = start;
+        let mut frame = |began: Instant, bytes: usize| {
+            let mut now = began;
+            let mut at_once = 0;
+            for _ in 0..bytes / len {
+                let at = after(&mut next, now, len, SOCKET_READS, held);
+                now = now.max(at);
+                at_once += usize::from(now == began) * len;
+            }
+            (at_once, now - began)
+        };
+        let interval = Duration::from_micros(16_667);
+        for turn in 0..3 {
+            let began = start + interval * (2 * turn + 1);
+            let (at_once, took) = frame(began, 125_000);
+            assert!(at_once.abs_diff(SOCKET_HOLDS) <= 2 * len, "{at_once}");
+            assert!(took < Duration::from_millis(1), "{took:?}");
+            assert_eq!(
+                frame(began + interval, 40_000),
+                (40_000 / len * len, Duration::ZERO)
+            );
+        }
+    }
+
+    /// Shards fill the kernel's larger sends only where they are gone at once: the sound behind
+    /// them waits no longer for it than [`NO_TIME`] on any path, and on a narrow one not at all.
+    #[test]
+    fn more_shards_wait_only_where_they_leave_at_once() {
+        let ms = Duration::from_millis;
+        for (window, round_trip, waiting) in [
+            // The window a session opens at, over a home's network and across an ocean.
+            (38_400, Duration::from_micros(400), SHARDS_WAITING_MOST),
+            (38_400, ms(100), SHARDS_WAITING),
+            // 2 and 60 Mbit/s over 50 ms.
+            (12_500, ms(50), SHARDS_WAITING),
+            (375_000, ms(50), 15_000),
+            (38_400, Duration::ZERO, SHARDS_WAITING_MOST),
+        ] {
+            let got = shards_waiting(window, round_trip);
+            assert_eq!(got, waiting, "{window} bytes over {round_trip:?}");
+            let rate = window as f64 / round_trip.as_secs_f64();
+            let longer = (got - SHARDS_WAITING) as f64 / rate;
+            assert!(longer <= NO_TIME.as_secs_f64());
         }
     }
 

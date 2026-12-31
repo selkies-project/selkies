@@ -85,10 +85,11 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
     }
 }
 
-/// What a browser's connection allows the server.
+/// What a browser's connection allows the server, and as many datagrams kept as the page asks of it:
+/// the server runs beside the test, and sends a frame before the test reads.
 pub fn transport() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(64 * 1024));
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport
 }
 
