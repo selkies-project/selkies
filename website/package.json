@@ -15,19 +15,19 @@
     "generate:api": "node scripts/generate-reference.ts"
   },
   "dependencies": {
-    "@fontsource-variable/roboto": "5.3.1",
-    "@fontsource-variable/roboto-mono": "5.3.1",
+    "@fontsource-variable/roboto": "6.0.1",
+    "@fontsource-variable/roboto-mono": "6.0.1",
     "@mdx-js/mdx": "^3.1.1",
     "fumadocs-core": "16.17.9",
     "fumadocs-mdx": "15.4.10",
     "fumadocs-python": "^1.0.7",
     "fumadocs-ui": "npm:@fumadocs/base-ui@16.17.9",
-    "lucide-react": "^1.94.0",
+    "lucide-react": "^1.96.0",
     "next": "16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "rehype-raw": "^7.0.0",
-    "shiki": "^4.7.0"
+    "shiki": "^4.8.2"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
@@ -39,7 +39,7 @@
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.3",
     "typedoc": "^0.28.20",
-    "typedoc-plugin-markdown": "^4.14.1",
+    "typedoc-plugin-markdown": "^4.14.2",
     "typescript": "^6.0.3"
   },
   "overrides": {
