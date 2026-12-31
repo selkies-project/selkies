@@ -964,7 +964,9 @@ impl Connection {
             let earlier =
                 stamp.is_some_and(|(_, received)| self.client.names_an_earlier_frame(received));
             let (land, kept, owed) = {
+                let round_trip = self.client.round_trip();
                 let mut state = link.lock();
+                state.note_kernel_rtt(round_trip, now());
                 if earlier {
                     state.note_earlier_ack(frame_id);
                 } else {

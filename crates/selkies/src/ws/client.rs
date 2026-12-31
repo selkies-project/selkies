@@ -237,6 +237,15 @@ pub struct PathKnown {
     pub others_ms: f64,
 }
 
+/// What the kernel measured of a socket's round trip (`SocketLink::round_trip`), in ms: as it
+/// stands, smoothed, and the least it was. No segment that was sent again counts, so what waits
+/// behind a lost one does not raise it, and a queue on the path does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundTrip {
+    pub ms: f64,
+    pub least_ms: f64,
+}
+
 /// The kernel's view of one socket, for the liveness watch and the bulk admission.
 pub trait SocketLink: Send + Sync {
     /// Bytes the socket has accepted but not yet sent (`SIOCOUTQNSD`), or `None` where
@@ -271,6 +280,11 @@ pub trait SocketLink: Send + Sync {
         PathKnown::default()
     }
 
+    /// What the kernel measured of its round trip, or `None` where it tells nothing.
+    fn round_trip(&self) -> Option<RoundTrip> {
+        None
+    }
+
     /// Resolves as the link may take a bulk frame again, for one that ever does not.
     fn bulk_taken(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
@@ -295,11 +309,34 @@ impl TcpLink {
     pub fn new(fd: RawFd) -> TcpLink {
         TcpLink { fd }
     }
+
+    /// The first `N` bytes of the socket's `struct tcp_info`, or `None` where its kernel's ends
+    /// before them.
+    fn info<const N: usize>(&self) -> Option<[u8; N]> {
+        let mut info = [0u8; N];
+        let mut len = N as libc::socklen_t;
+        // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        (rc == 0 && len as usize >= N).then_some(info)
+    }
 }
 
-/// Offset of `tcpi_bytes_acked` in Linux's `struct tcp_info`.
+/// Offsets in Linux's `struct tcp_info`: the smoothed round trip in microseconds, the bytes
+/// acknowledged, and the least round trip in microseconds, all ones before any.
+#[cfg(target_os = "linux")]
+const TCPI_RTT: usize = 68;
 #[cfg(target_os = "linux")]
 const TCPI_BYTES_ACKED: usize = 120;
+#[cfg(target_os = "linux")]
+const TCPI_MIN_RTT: usize = 148;
 /// Hold a WebSocket's kernel send buffer to `NOTSENT_LOWAT_BYTES` unsent; a socket that refuses
 /// keeps the kernel's default, which only moves where a backlog waits.
 #[cfg(target_os = "linux")]
@@ -334,24 +371,24 @@ impl SocketLink for TcpLink {
     }
 
     fn bytes_acked(&self) -> Option<i64> {
-        let mut info = [0u8; TCPI_BYTES_ACKED + 8];
-        let mut len = info.len() as libc::socklen_t;
-        // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
-        let rc = unsafe {
-            libc::getsockopt(
-                self.fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_INFO,
-                info.as_mut_ptr() as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        if rc != 0 || (len as usize) < info.len() {
-            return None;
-        }
+        let info = self.info::<{ TCPI_BYTES_ACKED + 8 }>()?;
         let mut acked = [0u8; 8];
-        acked.copy_from_slice(&info[TCPI_BYTES_ACKED..TCPI_BYTES_ACKED + 8]);
+        acked.copy_from_slice(&info[TCPI_BYTES_ACKED..]);
         Some(u64::from_ne_bytes(acked) as i64)
+    }
+
+    fn round_trip(&self) -> Option<RoundTrip> {
+        let info = self.info::<{ TCPI_MIN_RTT + 4 }>()?;
+        let us = |at: usize| {
+            let mut field = [0u8; 4];
+            field.copy_from_slice(&info[at..at + 4]);
+            u32::from_ne_bytes(field)
+        };
+        let least = us(TCPI_MIN_RTT);
+        (least != u32::MAX).then(|| RoundTrip {
+            ms: f64::from(us(TCPI_RTT)) / 1_000.0,
+            least_ms: f64::from(least) / 1_000.0,
+        })
     }
 }
 
@@ -978,6 +1015,11 @@ impl Client {
     /// What the link knows of its path ([`SocketLink::path_known`]).
     pub fn path_known(&self) -> PathKnown {
         self.link.path_known()
+    }
+
+    /// What the kernel measured of the link's round trip ([`SocketLink::round_trip`]).
+    pub fn round_trip(&self) -> Option<RoundTrip> {
+        self.link.round_trip()
     }
 
     /// The steer of the display this page owns holds its video at `kbps`, or at its ceiling
@@ -2333,6 +2375,7 @@ mod tests {
             others_ms: 0.0,
         };
         assert_eq!(TcpLink::new(-1).path_known(), nothing);
+        assert_eq!(TcpLink::new(-1).round_trip(), None);
         assert_eq!(NoLink.path_known(), nothing);
     }
 

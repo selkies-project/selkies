@@ -46,7 +46,9 @@
 //! stream carries again what it did before, the steer learns no wall
 //! (`CongestionSteer::share_path`). A link that controls its own sending knows sooner what stands
 //! on its path (`SocketLink::path_known`): another flow's queue is taken off the round trips at
-//! once, and the target is the rate the link holds itself to.
+//! once, and the target is the rate the link holds itself to. The kernel tells of a
+//! socket of its own whether a queue stood on the path as the target was cut
+//! (`DisplayLink::queued`), and only the rate a queue cut is owed.
 //!
 //! Once a queue has cut the target, a still screen's trickle tests nothing of the path, so a
 //! page that sent `_pad,1` is padded by its relay up to the target while the display's
@@ -58,7 +60,7 @@ use std::collections::VecDeque;
 
 use log::{debug, info, warn};
 
-use crate::ws::client::PathKnown;
+use crate::ws::client::{PathKnown, RoundTrip};
 use crate::ws::host::KeyFrameCause;
 use crate::ws::owed::{Answer, Before, OwedRate};
 use crate::ws::server::PACED_DEPTH_HOLD_S;
@@ -93,6 +95,10 @@ pub const PATH_HOLD_MAX_S: f64 = 1.5;
 /// How far past its floor, beyond half the path's jitter, a round trip stands before the
 /// steer reads a queue.
 pub const LINK_QUEUE_MS: f64 = 40.0;
+/// How long the kernel's round trips to a page count (`DisplayLink::queued`), and how far past the
+/// least one they stand where no queue is on the path, in ms.
+const KERNEL_RTT_S: f64 = 2.0;
+const UNQUEUED_MS: f64 = 20.0;
 /// Frames that go unanswered for this many of the path's least round trips, and at least
 /// `LINK_UNANSWERED_MIN_S`, with no ack in a tick, are a queue the steer cuts for though no round
 /// trip reads it (`DisplayLink::unanswered_s`). The least is a frame's longest train of pieces
@@ -248,6 +254,8 @@ pub struct DisplayLink {
     paced_bps: Option<f64>,
     /// What the page's link knows of its path (`GateEffects::path_known`).
     path_known: PathKnown,
+    /// The kernel's round trips to the page over the last `KERNEL_RTT_S`, with when.
+    kernel_rtts: VecDeque<(f64, RoundTrip)>,
     hold_ping: Option<u64>,
     fps_sample: Option<(i64, f64)>,
     measured_client_fps: Option<f64>,
@@ -681,6 +689,7 @@ impl DisplayLink {
         self.link_steer = None;
         self.held_cut = None;
         self.owed = OwedRate::default();
+        self.kernel_rtts.clear();
         self.link_delivered_bps = 0.0;
         self.link_carried = None;
         self.link_jitter_ms = None;
@@ -1557,8 +1566,38 @@ struct HeldCut {
 }
 
 impl DisplayLink {
-    /// Leave `kbps`, the target `steer` held until a queue cut it, owed (`OwedRate::cut`).
+    /// Take in what the kernel measured of the page's round trip.
+    pub fn note_kernel_rtt(&mut self, round_trip: Option<RoundTrip>, now: f64) {
+        self.kernel_rtts.extend(round_trip.map(|rtt| (now, rtt)));
+        while (self.kernel_rtts.front()).is_some_and(|(at, _)| now - at > KERNEL_RTT_S) {
+            self.kernel_rtts.pop_front();
+        }
+    }
+
+    /// Whether a queue stood on the path of late, where the kernel can tell.
+    ///
+    /// Frames come late behind a lost segment as they do behind a queue. A hop that holds the
+    /// stream to a rate by dropping what is past it queues nothing, and what came through is what
+    /// it carries, however fast a train within its allowance crosses it. Of a path past a proxy the
+    /// kernel tells nothing: its round trip is far shorter than the page's. So is that of a path
+    /// too short to tell the two apart.
+    fn queued(&self) -> Option<bool> {
+        let least_ms = self.kernel_rtts.back()?.1.least_ms;
+        let over_ms = (self.kernel_rtts.iter())
+            .map(|(_, rtt)| rtt.ms - rtt.least_ms)
+            .fold(0.0, f64::max);
+        debug!(target: "ws", "Congestion control: the kernel's round trip stood {over_ms:.0} ms at most over its least of {least_ms:.0} ms");
+        let floor_ms = self.rtt_floor_ms?;
+        let the_pages = floor_ms <= (2.0 * least_ms).min(least_ms + UNQUEUED_MS);
+        the_pages.then_some(over_ms > UNQUEUED_MS)
+    }
+
+    /// Leave `kbps`, the target `steer` held until a queue cut it, owed (`OwedRate::cut`), but
+    /// where no queue stood.
     pub(super) fn owe(&mut self, steer: CongestionSteer, kbps: f64, read_kbps: f64, now: f64) {
+        if self.queued() == Some(false) {
+            return;
+        }
         let before = Before {
             steer,
             kbps,
@@ -1799,6 +1838,10 @@ pub trait GateEffects {
     fn path_known(&self) -> PathKnown {
         PathKnown::default()
     }
+    /// What the kernel measured of the page's round trip (`SocketLink::round_trip`).
+    fn round_trip(&self) -> Option<RoundTrip> {
+        None
+    }
     /// How long the page's acks are held on their way back, past the least any took, in
     /// seconds: the least of the last few stamps, where they tell (`ws::flight`), an upload
     /// filling its uplink.
@@ -1928,6 +1971,7 @@ impl DisplayLink {
             effects.left_out_bytes() as f64 * 8.0 / (2.0 * input.interval_s.max(f64::EPSILON));
         self.paced_bps = effects.paced_bps();
         self.path_known = effects.path_known();
+        self.note_kernel_rtt(effects.round_trip(), now);
         self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
         let allowed_desync_frames = input.allowed_desync_ms / 1000.0 * client_fps;
@@ -3717,6 +3761,8 @@ mod tests {
         others_ms: &'a dyn Fn(f64) -> f64,
         /// What the desktop's screen asks for, in kbps.
         content_kbps: &'a dyn Fn(f64) -> f64,
+        /// Whether the kernel tells of its round trip.
+        told: bool,
     }
 
     /// What the steer made of a line: the target each half second, how many trains asked the line,
@@ -3762,6 +3808,13 @@ mod tests {
                 );
                 train = next.map(|bytes| (t + rtt_ms / 1000.0, bytes));
             }
+            // A hop that lets a burst by drops what is past its rate, and queues none of it.
+            let drops = line.crosses_kbps > line.carries_kbps;
+            let round_trip = RoundTrip {
+                ms: if drops { 20.0 + others_ms } else { rtt_ms },
+                least_ms: 20.0,
+            };
+            s.state.note_kernel_rtt(line.told.then_some(round_trip), t);
             let was = s.current();
             s.state.answer_owed(t);
             if s.state.sounding.land_due || (t * 2.0).fract() < 1e-6 {
@@ -3787,6 +3840,7 @@ mod tests {
         crosses_kbps: 50_000.0,
         others_ms: &|_| 0.0,
         content_kbps: &pages,
+        told: false,
     };
 
     #[test]
@@ -3797,24 +3851,27 @@ mod tests {
             into if into < 0.9 => into * 250.0,
             _ => 0.0,
         };
-        let mut s = Steer::new();
-        s.target = 8000.0;
-        let (t, _) = over_a_line(&mut s, 0.0, 10.0, &WIDE);
-        let beside = Line {
-            others_ms: &film,
-            ..WIDE
-        };
-        let (_, steered) = over_a_line(&mut s, t, 60.0, &beside);
-        let cuts = steered.targets.windows(2).filter(|w| w[1] < w[0]).count();
-        let low = (steered.targets.iter())
-            .filter(|kbps| **kbps < 4000.0)
-            .count();
-        assert!(
-            cuts >= 6 && steered.given_back >= 4,
-            "{:?}",
-            steered.targets
-        );
-        assert!(4 * low < steered.targets.len(), "{:?}", steered.targets);
+        for told in [false, true] {
+            let mut s = Steer::new();
+            s.target = 8000.0;
+            let (t, _) = over_a_line(&mut s, 0.0, 10.0, &WIDE);
+            let beside = Line {
+                others_ms: &film,
+                told,
+                ..WIDE
+            };
+            let (_, steered) = over_a_line(&mut s, t, 60.0, &beside);
+            let cuts = steered.targets.windows(2).filter(|w| w[1] < w[0]).count();
+            let low = (steered.targets.iter())
+                .filter(|kbps| **kbps < 4000.0)
+                .count();
+            assert!(
+                cuts >= 6 && steered.given_back >= 4,
+                "{:?}",
+                steered.targets
+            );
+            assert!(4 * low < steered.targets.len(), "{:?}", steered.targets);
+        }
     }
 
     #[test]
@@ -3869,6 +3926,61 @@ mod tests {
                     steered.targets
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_hop_on_which_the_kernel_saw_no_queue_is_owed_nothing() {
+        for kbps in [1000.0, 3000.0, 6000.0] {
+            let mut s = Steer::new();
+            s.target = 8000.0;
+            let (t, _) = over_a_line(&mut s, 0.0, 10.0, &WIDE);
+            let metered = Line {
+                carries_kbps: kbps,
+                content_kbps: &|t| if t % 7.0 < 4.0 { 7000.0 } else { 100.0 },
+                told: true,
+                ..WIDE
+            };
+            let (_, steered) = over_a_line(&mut s, t, 120.0, &metered);
+            let targets = &steered.targets;
+            let least = targets.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(least < 0.95 * 8000.0, "{kbps}: never cut {targets:?}");
+            assert_eq!((steered.asked, steered.given_back), (0, 0), "{targets:?}");
+        }
+    }
+
+    #[test]
+    fn the_kernel_tells_of_a_queue_on_the_pages_own_path_alone() {
+        // The page's least round trip, the kernel's, and how far the kernel's has risen, in ms.
+        for (floor_ms, least_ms, over_ms, queued) in [
+            (51.0, 50.0, 6.0, Some(false)),
+            (51.0, 50.0, 150.0, Some(true)),
+            (8.0, 6.0, 3.0, Some(false)),
+            // A proxy beside the server, for a page far off and for a near one, and one half way.
+            (51.0, 0.1, 0.0, None),
+            (12.0, 0.1, 0.0, None),
+            (100.0, 60.0, 0.0, None),
+        ] {
+            let mut link = DisplayLink::new();
+            link.rtt_floor_ms = Some(floor_ms);
+            assert_eq!(link.queued(), None, "nothing measured");
+            for (at, ms) in [
+                (10.0, least_ms),
+                (10.5, least_ms + over_ms),
+                (11.0, least_ms),
+            ] {
+                link.note_kernel_rtt(Some(RoundTrip { ms, least_ms }), at);
+            }
+            assert_eq!(link.queued(), queued, "{floor_ms} {least_ms} {over_ms}");
+            link.note_kernel_rtt(
+                Some(RoundTrip {
+                    ms: least_ms,
+                    least_ms,
+                }),
+                13.0,
+            );
+            let since = queued.map(|_| false);
+            assert_eq!(link.queued(), since, "of the last two seconds");
         }
     }
 

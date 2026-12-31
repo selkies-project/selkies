@@ -63,7 +63,7 @@ use crate::stats::{StreamWatch, described_size};
 use crate::webcam::demand::DemandTransport;
 use crate::ws::audio::AudioTargets;
 use crate::ws::client::{
-    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, Liveness, PathKnown, SendError,
+    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, Liveness, PathKnown, RoundTrip, SendError,
     broadcast as broadcast_text,
 };
 use crate::ws::host::{CaptureHandle, DroppedDisplay, Input, KeyFrameCause, WsDeps};
@@ -4558,6 +4558,7 @@ impl WsService {
             path_known: client
                 .as_ref()
                 .map_or_else(PathKnown::default, |c| c.path_known()),
+            round_trip: client.as_ref().and_then(|c| c.round_trip()),
             held_back: client.as_ref().map_or(0.0, |c| c.held_back()),
             metrics: self.deps.metrics.clone(),
         };
@@ -6392,6 +6393,7 @@ struct CheckEffects<'a> {
     left_out_bytes: usize,
     paced_bps: Option<f64>,
     path_known: PathKnown,
+    round_trip: Option<RoundTrip>,
     held_back: f64,
     metrics: Option<Arc<dyn crate::ws::host::Metrics>>,
 }
@@ -6465,6 +6467,10 @@ impl GateEffects for CheckEffects<'_> {
 
     fn path_known(&self) -> PathKnown {
         self.path_known
+    }
+
+    fn round_trip(&self) -> Option<RoundTrip> {
+        self.round_trip
     }
 
     fn held_back(&self) -> f64 {
