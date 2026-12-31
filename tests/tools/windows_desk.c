@@ -24,9 +24,13 @@
  *   read PID            prints what stands in the console of a process
  *   type PID TEXT       types TEXT and Enter into it
  *   close PID           closes its window, as the button in the corner does
+ *   listen LOG START    writes into LOG what programs tell a debugger in lines
+ *                       that begin with START, each with the time (UTC) and the
+ *                       process, until it is ended; services are heard too, for
+ *                       which it takes an administrator
  *
  * windows.yaml builds it for scripts/ci/verify-windows-session.ps1:
- *   x86_64-w64-mingw32-gcc -O2 -municode windows_desk.c -lgdi32
+ *   x86_64-w64-mingw32-gcc -O2 -municode windows_desk.c -lgdi32 -ladvapi32
  */
 #ifndef UNICODE
 #define UNICODE
@@ -35,6 +39,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
+#include <sddl.h>
 #include <share.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -371,6 +376,51 @@ static int close_console(DWORD process)
     return PostMessage(window, WM_CLOSE, 0, 0) ? 0 : fail("the console's window");
 }
 
+/* What OutputDebugString fills in for whoever made the memory and the two events */
+struct told {
+    DWORD process;
+    char text[4096 - sizeof(DWORD)];
+};
+
+static int overhear(const wchar_t *path, const wchar_t *start)
+{
+    char wanted[64];
+    SECURITY_ATTRIBUTES who = {.nLength = sizeof who};
+    FILE *log = _wfsopen(path, L"ab", _SH_DENYNO);
+    if (!log)
+        return fail("the log");
+    if (!WideCharToMultiByte(CP_ACP, 0, start, -1, wanted, sizeof wanted, NULL, NULL))
+        return fail("the start of a line");
+    /* The administrators, and the two accounts Windows' camera service has */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptor(L"D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;LS)", SDDL_REVISION_1,
+                                                             &who.lpSecurityDescriptor, NULL))
+        return fail("the rights");
+    HANDLE ready = CreateEvent(&who, FALSE, FALSE, L"Global\\DBWIN_BUFFER_READY");
+    if (!ready || GetLastError() == ERROR_ALREADY_EXISTS)
+        return fail("another program listens");
+    HANDLE filled = CreateEvent(&who, FALSE, FALSE, L"Global\\DBWIN_DATA_READY");
+    HANDLE memory = CreateFileMapping(INVALID_HANDLE_VALUE, &who, PAGE_READWRITE, 0, sizeof(struct told),
+                                      L"Global\\DBWIN_BUFFER");
+    const struct told *told = memory ? MapViewOfFile(memory, FILE_MAP_READ, 0, 0, sizeof *told) : NULL;
+    if (!filled || !told)
+        return fail("the memory");
+    fprintf(log, "listening\n");
+    fflush(log);
+    while (SetEvent(ready) && WaitForSingleObject(filled, INFINITE) == WAIT_OBJECT_0) {
+        SYSTEMTIME now;
+        int length = (int)strnlen(told->text, sizeof told->text);
+        if (strncmp(told->text, wanted, strlen(wanted)))
+            continue;
+        while (length > 0 && (told->text[length - 1] == '\n' || told->text[length - 1] == '\r'))
+            length--;
+        GetSystemTime(&now);
+        fprintf(log, "%02d:%02d:%02d.%03d %lu %.*s\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
+                told->process, length, told->text);
+        fflush(log);
+    }
+    return fail("the wait");
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     const wchar_t *what = argc > 1 ? argv[1] : L"";
@@ -396,6 +446,8 @@ int wmain(int argc, wchar_t **argv)
         return type(process, argv[3]);
     if (!wcscmp(what, L"close") && argc == 3)
         return close_console(process);
+    if (!wcscmp(what, L"listen") && argc == 4)
+        return overhear(argv[2], argv[3]);
     fprintf(stderr, "windows_desk: the comment at the head of its source says how it is used\n");
     return 2;
 }

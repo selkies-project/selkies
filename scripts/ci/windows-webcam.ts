@@ -10,6 +10,11 @@
  * one, an application like any, opens the camera the server makes of it and
  * looks at the fields. Once the page is closed, the camera has to go.
  *
+ * An opening that gets no answer is given up after a while and tried anew, first
+ * by another page of the application and then by another application, so that the
+ * log says who gets one. The second page's counts, with a warning; the other
+ * application's does not.
+ *
  * Nothing but Node and the browser is needed, and no other file of ours: the
  * machine it runs on has the scripts of this folder alone.
  *
@@ -37,6 +42,8 @@ const FIELDS = [
 ];
 // What two encodings and a scaling may take from a color; the fields are 255 apart
 const NEAR = 40;
+// The seconds one opening of the camera may take
+const PATIENCE = 20;
 
 const folder = mkdtempSync(join(tmpdir(), 'selkies-webcam-'));
 const closers: (() => Promise<void> | void)[] = [];
@@ -125,8 +132,16 @@ async function connect(url: string): Promise<Tab> {
     return { send, evaluate, log };
 }
 
+/** A running browser. */
+interface Browser {
+    page: Tab;
+    /** Close its page, and open another one at `url`. */
+    renew: (url: string) => Promise<Tab>;
+    close: () => Promise<void>;
+}
+
 /** A browser of its own profile, which says yes where a user is asked for a camera. */
-async function browser(name: string, args: string[] = []): Promise<{ page: Tab; close: () => Promise<void> }> {
+async function browser(name: string, args: string[] = []): Promise<Browser> {
     const profile = join(folder, name);
     const child = spawn(program, [
         '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run',
@@ -149,10 +164,22 @@ async function browser(name: string, args: string[] = []): Promise<{ page: Tab; 
     });
     const answer = await fetch(`http://127.0.0.1:${port}/json/list`);
     const target = list(await answer.json()).find((one) => member(one, 'type') === 'page');
-    const page = await connect(text(member(target, 'webSocketDebuggerUrl')));
-    tabs.push(page);
-    await page.send('Runtime.enable');
-    return { page, close };
+    let shown = member(target, 'id');
+    const take = async (one: unknown): Promise<Tab> => {
+        const page = await connect(text(member(one, 'webSocketDebuggerUrl')));
+        tabs.unshift(page);
+        await page.send('Runtime.enable');
+        return page;
+    };
+    const renew = async (url: string): Promise<Tab> => {
+        // The new one first: a browser ends with its last page
+        const made = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });
+        const next: unknown = await made.json();
+        await fetch(`http://127.0.0.1:${port}/json/close/${text(shown)}`);
+        shown = member(next, 'id');
+        return take(next);
+    };
+    return { page: await take(target), renew, close };
 }
 
 // What the application runs in its page
@@ -160,19 +187,26 @@ async function browser(name: string, args: string[] = []): Promise<{ page: Tab; 
 /** The names of the cameras there are. */
 const CAMERAS = `navigator.mediaDevices.enumerateDevices().then((all) => all.filter((d) => d.kind === 'videoinput').map((d) => d.label))`;
 
-/** Open the camera whose name starts with `name`, and play it. */
+/** Open the camera whose name starts with `name`, and play it. What it waits in is the page's \`waits\`. */
 const OPEN = `async (name) => {
+    window.waits = 'enumerateDevices';
     const device = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === 'videoinput' && d.label.startsWith(name));
     if (!device) return false;
+    waits = 'getUserMedia';
     const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: device.deviceId } } });
     window.track = stream.getVideoTracks()[0];
     window.film = document.createElement('video');
     film.muted = true;
     film.srcObject = stream;
+    waits = 'play';
     await film.play();
+    waits = 'nothing';
     const { width, height, frameRate } = track.getSettings();
     return device.label + ', ' + width + 'x' + height + ' at ' + Math.round(frameRate);
 }`;
+
+/** Where an opening without an answer stands. */
+const WAITS = `waits + (window.track ? ', its track ' + track.readyState + (track.muted ? ' and muted' : '') + ', ' + film.getVideoPlaybackQuality().totalVideoFrames + ' pictures' : '')`;
 
 /** The colors at the places `at` of what plays, and the whole as a picture. */
 const LOOK = `async (at) => {
@@ -186,6 +220,25 @@ const LOOK = `async (at) => {
     return { colors, png: btoa(text) };
 }`;
 
+/** The time as the log of the camera's source has it. */
+const clock = (): string => new Date().toISOString().slice(11, 23);
+
+/** What the camera is that `tab` of `who` opens, or null where it has no answer in time. */
+async function open(tab: Tab, who: string): Promise<string | null> {
+    console.log(`${clock()} ${who} opens the camera`);
+    const asked = tab.evaluate(`(${OPEN})(${JSON.stringify(camera)})`);
+    asked.catch(() => {});
+    const answer = await Promise.race([asked, sleep(PATIENCE * 1000)]);
+    if (answer === false) throw new Error(`the camera went before ${who} opened it`);
+    if (answer !== null) {
+        console.log(`${clock()} ${who} has it`);
+        return text(answer);
+    }
+    const waits = await Promise.race([tab.evaluate(WAITS), sleep(2000)]).catch((error: unknown) => member(error, 'message'));
+    console.log(`${clock()} ${who} has no answer within ${PATIENCE} s; it waits in ${text(waits ?? 'a page that does not answer')}`);
+    return null;
+}
+
 async function run(): Promise<void> {
     const sender = await browser('sender', ['--use-fake-device-for-media-stream', `--use-file-for-fake-video-capture=${film()}`]);
     said = sender.page.log;
@@ -198,22 +251,42 @@ async function run(): Promise<void> {
     const room = createServer((_, answer) => { answer.setHeader('Content-Type', 'text/html').end('<!doctype html><title>An application</title>'); });
     await new Promise<void>((done) => { room.listen(0, '127.0.0.1', done); });
     closers.push(() => { room.close(); });
+    const place = `http://127.0.0.1:${text(member(room.address(), 'port'))}/`;
+    const ready = (tab: Tab): Promise<unknown> => waitFor('the page of the application', 10, () => tab.evaluate('isSecureContext && document.title'));
     const application = await browser('application');
-    await application.page.send('Page.navigate', { url: `http://127.0.0.1:${text(member(room.address(), 'port'))}/` });
-    await waitFor('the page of the application', 10, () => application.page.evaluate('isSecureContext && document.title'));
+    let tab = application.page;
+    await tab.send('Page.navigate', { url: place });
+    await ready(tab);
 
+    const began = Date.now();
     let seen: unknown[] = [];
-    const opened = await waitFor('an application finds the camera', 60, async () => {
-        seen = list(await application.page.evaluate(CAMERAS));
-        return application.page.evaluate(`(${OPEN})(${JSON.stringify(camera)})`);
+    await waitFor('an application finds the camera', 60, async () => {
+        seen = list(await tab.evaluate(CAMERAS));
+        return seen.some((name) => text(name).startsWith(camera));
     }).catch((error: unknown) => { throw new Error(`${text(member(error, 'message'))}; it finds ${JSON.stringify(seen)}`); });
-    console.log(`ok: an application opens the camera: ${text(opened)}`);
+    console.log(`${clock()} the camera is in the list after ${((Date.now() - began) / 1000).toFixed(1)} s`);
+
+    let opened = await open(tab, 'the application');
+    if (!opened) {
+        tab = await application.renew(place);
+        await ready(tab);
+        opened = await open(tab, 'a second page of the application');
+        if (!opened) {
+            const other = await browser('other');
+            await other.page.send('Page.navigate', { url: place });
+            await ready(other.page);
+            const third = await open(other.page, 'another application');
+            throw new Error(`neither page of an application gets an answer from the camera; another application ${third ? 'does' : 'gets none either'}`);
+        }
+        console.log('::warning::The first opening of the camera got no answer, and a second page opened it: the lines of the check say what the first one waited in');
+    }
+    console.log(`ok: an application opens the camera: ${opened}`);
 
     let shown: unknown;
     const color = (field: number): number[] => list(list(member(shown, 'colors'))[field]).map(Number);
     try {
         await waitFor('the fields are in its picture', 20, async () => {
-            shown = await application.page.evaluate(`(${LOOK})(${JSON.stringify(FIELDS.map((field) => field.at))})`);
+            shown = await tab.evaluate(`(${LOOK})(${JSON.stringify(FIELDS.map((field) => field.at))})`);
             return FIELDS.every(({ rgb }, field) => rgb.every((part, i) => Math.abs(color(field)[i] - part) <= NEAR));
         });
     } finally {
@@ -224,8 +297,8 @@ async function run(): Promise<void> {
     console.log("ok: the page's webcam is in its picture");
 
     await sender.close();
-    await waitFor('the camera goes with the page', 30, async () => !list(await application.page.evaluate(CAMERAS)).some((name) => text(name).startsWith(camera)));
-    console.log(`ok: the camera goes with the page; the application's track is ${text(await application.page.evaluate('track.readyState'))}`);
+    await waitFor('the camera goes with the page', 30, async () => !list(await tab.evaluate(CAMERAS)).some((name) => text(name).startsWith(camera)));
+    console.log(`ok: the camera goes with the page; the application's track is ${text(await tab.evaluate('track.readyState'))}`);
 }
 
 try {

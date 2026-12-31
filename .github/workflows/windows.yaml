@@ -107,7 +107,7 @@ jobs:
       - name: Build what looks and types in the session
         if: inputs.session
         run: |
-          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -municode tests/tools/windows_desk.c -lgdi32 -o later/windows_desk.exe
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -municode tests/tools/windows_desk.c -lgdi32 -ladvapi32 -o later/windows_desk.exe
           [ ! -d client-installer ] || mv client-installer later/client
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !inputs.tests }}

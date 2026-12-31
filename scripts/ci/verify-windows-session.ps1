@@ -539,8 +539,17 @@ Invoke-Part 'An application sees the webcam of a page' {
     } | Out-Null
     $env:WEBCAM_CHECK_USER, $env:WEBCAM_CHECK_PASSWORD = $user, $word
     $browser = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-    & node.exe "$PSScriptRoot\windows-webcam.ts" $browser https://localhost:8080 'Selkies Virtual Camera' "$Out\webcam.png"
-    $end = $LASTEXITCODE
+    # What Windows' camera service asks of the camera's source, which the source tells a debugger
+    $told = "$Out\camera-source.log"
+    $listener = Start-Process $desk 'listen', "`"$told`"", 'selkies-camera:' -NoNewWindow -PassThru
+    try {
+        # The check goes on without
+        try { Wait-For 'the camera is listened to' 10 { (Test-Path $told) -and (Get-Item $told).Length } | Out-Null }
+        catch { Write-Host "::warning::$_" }
+        & node.exe "$PSScriptRoot\windows-webcam.ts" $browser https://localhost:8080 'Selkies Virtual Camera' "$Out\webcam.png"
+        $end = $LASTEXITCODE
+    } finally { $listener | Stop-Process -Force -ErrorAction Ignore }
+    "the camera's source says (UTC, process):", (Get-Content $told -ErrorAction Ignore)
     $said = @(Select-String -SimpleMatch 'webcam' "$state\server.log" -ErrorAction Ignore | ForEach-Object Line)
     "the server says:", $said
     $none = $said -match 'No webcam on this host: a camera for applications takes'
