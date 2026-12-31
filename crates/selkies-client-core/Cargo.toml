@@ -44,6 +44,7 @@ tokio-websockets = { version = "0.13", default-features = false, features = ["cl
 # WebTransport (`wt`), over the QUIC and the HTTP/3 parts the server has it over.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 web-transport-proto = "0.7"
+socket2 = "0.6"
 libloading = "0.9"
 openh264 = "0.9"
 yuv = { version = "0.8.9", features = ["fast_mode"] }

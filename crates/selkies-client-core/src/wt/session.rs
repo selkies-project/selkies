@@ -47,6 +47,10 @@ const SERVER_UNI_STREAMS: u32 = 128;
 const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 const WINDOW: u32 = 16 * 1024 * 1024;
 const DATAGRAMS: usize = 4 * 1024 * 1024;
+/// What the system is asked to hold of them until this reads: a large frame, which on a quick network
+/// arrives within a millisecond. Windows holds 64 KiB unasked, half a frame of 60 Mbit/s, and drops
+/// the rest; Linux gives what it allows.
+const SOCKET_HOLDS: usize = 1024 * 1024;
 /// A path silent for this long is dead to QUIC, and how often it is asked. The link itself notices
 /// sooner ([`super::reader`]).
 const IDLE: Duration = Duration::from_secs(10);
@@ -154,6 +158,13 @@ fn client_config(hashes: &[String]) -> Result<quinn::ClientConfig, LinkError> {
     Ok(config)
 }
 
+/// A socket of a session's own at `any`.
+fn socket(any: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(any)?;
+    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(SOCKET_HOLDS);
+    Ok(socket)
+}
+
 /// Connect to the first of `addrs` that answers, each tried a moment after the one before.
 async fn connect(
     addrs: &[SocketAddr],
@@ -170,7 +181,13 @@ async fn connect(
             } else {
                 SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
             };
-            let endpoint = Endpoint::client(any).map_err(failed)?;
+            let endpoint = Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                socket(any).map_err(failed)?,
+                Arc::new(quinn::TokioRuntime),
+            );
+            let endpoint = endpoint.map_err(failed)?;
             let connecting = endpoint.connect_with(config.clone(), *addr, name);
             let conn = connecting.map_err(failed)?.await.map_err(failed)?;
             Ok((endpoint, conn))
@@ -507,5 +524,20 @@ impl Writer {
         }
         let queued = self.outbox.send((kind, data)).await;
         queued.map_err(|_| LinkError::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_holds_more_than_it_does_unasked() {
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let holds = |socket: &std::net::UdpSocket| {
+            socket2::SockRef::from(socket).recv_buffer_size().unwrap()
+        };
+        let unasked = holds(&std::net::UdpSocket::bind(any).unwrap());
+        assert!(holds(&socket(any).unwrap()) > unasked);
     }
 }
