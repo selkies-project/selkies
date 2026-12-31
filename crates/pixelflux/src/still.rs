@@ -21,8 +21,11 @@
 //! takes those with it that nothing changed since, as far as the same byte limit goes: its own
 //! tiles close their group first, then the unchanged ones close a second group. Damage cancels
 //! a refresh and brings all its tiles back for another try. If that retry is too large, the worker tries
-//! the change alone when it fits in one tile, using the pixels it already has. Where the GPU holds the
-//! frames, the rectangle is read back in bands, one a render tick that changed nothing
+//! the change alone when it fits in one tile, using the pixels it already has. A request to send
+//! every tile again keeps the pending changes separate. If the whole picture is too large,
+//! try those changes from the same read, reusing their PNGs where the tiles coincide.
+//! Where the GPU holds the frames, the rectangle is read back in bands, one a render tick
+//! that changed nothing
 //! ([`StillRead`]): the renderer draws the next frame only once the band before it crossed, so a
 //! band bounds what a refresh can cost a change arriving meanwhile, and that change gives the
 //! rest of the refresh up. A refresh's last tile says
@@ -45,7 +48,7 @@
 //! consumer one ahead of its first frame too ([`opening`]), whether it sends tiles or not: the
 //! consumer may still show those of the capture it replaced.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -151,13 +154,18 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
-/// A refresh for the encode thread, its readback bands where the GPU held the frame, and the
-/// change to try alone if the whole retry is too large.
-type Asked = (
-    Job,
-    Option<mpsc::Receiver<GpuReadback>>,
-    Option<Rectangle<i32, Physical>>,
-);
+/// The rectangle to read and its tiles in scan order.
+type Plan = (Rectangle<i32, Physical>, Vec<Rectangle<i32, Physical>>);
+
+/// A refresh for the encode thread and the smaller plans to try from the same read.
+struct Asked {
+    job: Job,
+    bands: Option<mpsc::Receiver<GpuReadback>>,
+    /// The damage alone if a replay exceeds the limit.
+    damage: Option<Plan>,
+    /// A small change that interrupted a previous refresh.
+    change: Option<Rectangle<i32, Physical>>,
+}
 
 /// The rectangle of a refresh to read off the GPU, for the thread that renders: it reads
 /// [`next_band`](Self::next_band) from a frame that changed nothing since the refresh was asked
@@ -240,7 +248,8 @@ struct Done {
     rejected: Option<Encoded>,
 }
 
-/// A refresh in flight: the frame it was read from, its tiles, and the flag that cancels it.
+/// A refresh in flight. Its tiles are the work to restore if interrupted, excluding
+/// anything read only to send the whole picture again.
 struct InFlight {
     stamp: u32,
     tiles: Vec<Rectangle<i32, Physical>>,
@@ -254,6 +263,8 @@ pub struct StillRefresh {
     height: i32,
     cols: usize,
     dirty: Vec<bool>,
+    /// Send the whole picture, keeping the actual damage in `dirty` until the read.
+    replay: bool,
     covered: Vec<bool>,
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
@@ -286,6 +297,7 @@ impl StillRefresh {
             height: 0,
             cols: 0,
             dirty: Vec::new(),
+            replay: false,
             covered: Vec::new(),
             changed_at: Vec::new(),
             stamp: 0,
@@ -327,8 +339,10 @@ impl StillRefresh {
             self.advance(previous, w, h, &mut out);
             if restart {
                 // A page that follows the screen still needs a clear where it changes.
-                self.dirty.fill(true);
-                self.abandon();
+                if let Some(job) = self.abandon() {
+                    self.restore(job);
+                }
+                self.replay = !self.dirty.is_empty();
                 out.push(StillUpdate::Restart {
                     stamp: self.stamp,
                     width: w,
@@ -351,10 +365,11 @@ impl StillRefresh {
         if any {
             self.last_change = now;
             if let Some(job) = &self.in_flight
-                && job
-                    .tiles
-                    .iter()
-                    .any(|b| changed.iter().any(|r| r.overlaps(*b)))
+                && (self.replay
+                    || job
+                        .tiles
+                        .iter()
+                        .any(|b| changed.iter().any(|r| r.overlaps(*b))))
             {
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -390,9 +405,7 @@ impl StillRefresh {
         // receiver. Read those tiles again, keeping what the page already shows.
         if let Some(job) = self.in_flight.take_if(|job| expired(job.stamp)) {
             job.cancel.store(true, Ordering::Relaxed);
-            for tile in job.tiles {
-                self.blocks(tile).for_each(|i| self.dirty[i] = true);
-            }
+            self.restore(job);
         }
         let elapsed = u64::from(previous.wrapping_sub(self.anchor)) + gap;
         for _ in 0..elapsed / u64::from(STEP) {
@@ -413,7 +426,7 @@ impl StillRefresh {
             && self
                 .last_refresh
                 .is_none_or(|at| now.duration_since(at) >= REFRESH_EVERY)
-            && self.dirty.contains(&true)
+            && (self.replay || self.dirty.contains(&true))
     }
 
     /// Start over at `width` x `height`: every block dirty, none covered, the refresh in flight
@@ -427,15 +440,23 @@ impl StillRefresh {
         self.dirty = vec![true; n];
         self.covered = vec![false; n];
         self.changed_at = vec![self.stamp; n];
+        self.replay = false;
         self.abandon();
     }
 
-    /// Give the refresh in flight up: it finishes for no one.
-    fn abandon(&mut self) {
+    /// Give the refresh in flight up: it finishes for no one. Its tiles are the caller's to restore.
+    fn abandon(&mut self) -> Option<InFlight> {
         self.pending = None;
         self.retry_since = None;
-        if let Some(job) = self.in_flight.take() {
-            job.cancel.store(true, Ordering::Relaxed);
+        let job = self.in_flight.take()?;
+        job.cancel.store(true, Ordering::Relaxed);
+        Some(job)
+    }
+
+    /// Return the ordinary tiles to the next read, keeping any more recent damage.
+    fn restore(&mut self, job: InFlight) {
+        for tile in job.tiles {
+            self.blocks(tile).for_each(|i| self.dirty[i] = true);
         }
     }
 
@@ -502,11 +523,10 @@ impl StillRefresh {
         };
         if (done.tiles.is_none() || done.rejected.is_some()) && job.cancel.load(Ordering::Relaxed) {
             self.retry_since.get_or_insert(job.stamp);
-            for tile in job.tiles {
-                self.blocks(tile).for_each(|i| self.dirty[i] = true);
-            }
+            self.restore(job);
             return;
         }
+        self.replay = false;
         self.retry_since = None;
         if let Some(tiles) = done.rejected {
             self.pending = Some(Pending {
@@ -578,7 +598,7 @@ impl StillRefresh {
         if !self.wants_pixels(now) {
             return None;
         }
-        let (rect, tiles) = self.plan()?;
+        let (rect, tiles) = self.plan(self.replay)?;
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.start(
@@ -602,11 +622,14 @@ impl StillRefresh {
         })
     }
 
-    /// The dirty blocks' bounding rectangle and the tiles of it that hold a dirty block, their
-    /// blocks dirty no more.
-    #[expect(clippy::type_complexity, reason = "one caller's pair")]
-    fn plan(&mut self) -> Option<(Rectangle<i32, Physical>, Vec<Rectangle<i32, Physical>>)> {
-        let rect = self.bounds((0..self.dirty.len()).filter(|&i| self.dirty[i]))?;
+    /// Plan the whole picture without disturbing the damage, or take the
+    /// tiles holding dirty blocks and mark those blocks clean for the read.
+    fn plan(&mut self, whole: bool) -> Option<Plan> {
+        let rect = if whole {
+            Rectangle::new((0, 0).into(), (self.width, self.height).into())
+        } else {
+            self.bounds((0..self.dirty.len()).filter(|&i| self.dirty[i]))?
+        };
         // Rows of whole blocks, and a picture wider than a tile of one block row cut across.
         let rows = ((TILE_PIXELS / rect.size.w.max(1) / BLOCK).max(1) * BLOCK)
             .min(in_blocks(rect.size.h) * BLOCK);
@@ -622,11 +645,13 @@ impl StillRefresh {
                     )
                         .into(),
                 );
-                let blocks: Vec<usize> = self.blocks(tile).collect();
-                if blocks.iter().any(|&i| self.dirty[i]) {
-                    blocks.iter().for_each(|&i| self.dirty[i] = false);
-                    tiles.push(tile);
+                if !whole {
+                    if !self.blocks(tile).any(|i| self.dirty[i]) {
+                        continue;
+                    }
+                    self.blocks(tile).for_each(|i| self.dirty[i] = false);
                 }
+                tiles.push(tile);
             }
         }
         Some((rect, tiles))
@@ -634,7 +659,7 @@ impl StillRefresh {
 
     /// Read the rectangle a refresh takes out of `pixels` and hand it to the encode thread.
     fn refresh(&mut self, pixels: StillPixels<'_>, now: Instant) {
-        let Some((rect, tiles)) = self.plan() else {
+        let Some((rect, tiles)) = self.plan(self.replay) else {
             return;
         };
         let stride = rect.size.w as usize * 4;
@@ -642,6 +667,7 @@ impl StillRefresh {
         for row in rect.loc.y..rect.loc.y + rect.size.h {
             let at = row as usize * pixels.stride + rect.loc.x as usize * 4;
             let Some(line) = pixels.data.get(at..at + stride) else {
+                self.replay = false;
                 return;
             };
             copy.extend_from_slice(line);
@@ -664,23 +690,41 @@ impl StillRefresh {
     /// Hand `job` to the encode thread as the refresh in flight, its pixels in `bands` where the
     /// GPU holds them.
     fn start(&mut self, job: Job, bands: Option<mpsc::Receiver<GpuReadback>>, now: Instant) {
+        let damage = if self.replay { self.plan(false) } else { None };
+        let tiles = if self.replay {
+            damage
+                .as_ref()
+                .map_or_else(Vec::new, |(_, tiles)| tiles.clone())
+        } else {
+            job.tiles.clone()
+        };
         let change = self.retry_since.and_then(|since| {
             let age = job.stamp.wrapping_sub(since);
-            let blocks = job.tiles.iter().flat_map(|&tile| self.blocks(tile));
+            let blocks = tiles.iter().flat_map(|&tile| self.blocks(tile));
             self.bounds(blocks.filter(|&i| job.stamp.wrapping_sub(self.changed_at[i]) < age))
                 .filter(|r| i64::from(r.size.w) * i64::from(r.size.h) <= i64::from(TILE_PIXELS))
         });
         let in_flight = InFlight {
             stamp: job.stamp,
-            tiles: job.tiles.clone(),
+            tiles,
             cancel: job.cancel.clone(),
         };
         let (tx, _) = self
             .worker
             .get_or_insert_with(|| spawn_worker(self.max_bytes));
-        if tx.send((job, bands, change)).is_ok() {
+        if tx
+            .send(Asked {
+                job,
+                bands,
+                damage,
+                change,
+            })
+            .is_ok()
+        {
             self.in_flight = Some(in_flight);
             self.last_refresh = Some(now);
+        } else {
+            self.replay = false;
         }
     }
 
@@ -729,25 +773,33 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
     let _ = std::thread::Builder::new()
         .name("pxf-still".into())
         .spawn(move || {
-            while let Ok((mut job, bands, change)) = job_rx.recv() {
+            while let Ok(Asked { mut job, bands, damage, change }) = job_rx.recv() {
                 let read = bands.is_none_or(|bands| gather(&mut job, &bands));
                 let start = Instant::now();
+                let mut r = job.rect;
                 let result = if read {
                     encode(&job, max_bytes)
                 } else {
                     Err(Skip::Unavailable)
                 };
-                let mut r = job.rect;
                 let (tiles, rejected) = match result {
-                    Err(Skip::OverBudget(tiles)) => {
-                        let saved = keep(tiles);
-                        let small = change.and_then(|tile| {
+                    Err(Skip::OverBudget(pngs)) => {
+                        let (mut tiles, saved) = if let Some((rect, plan)) = damage {
+                            r = rect;
+                            job.tiles = plan;
+                            damage_only(&job, pngs, max_bytes)
+                        } else {
+                            (None, keep(pngs))
+                        };
+                        if tiles.is_none()
+                            && let Some(tile) = change
+                        {
                             job.tiles.clear();
                             job.tiles.push(tile);
                             r = tile;
-                            encode(&job, max_bytes).ok()
-                        });
-                        (small, Some(saved))
+                            tiles = encode(&job, max_bytes).ok();
+                        }
+                        (tiles, Some(saved))
                     }
                     other => (other.ok(), None),
                 };
@@ -872,9 +924,47 @@ enum Skip {
 }
 
 /// A job's tiles as PNGs, subject to the combined limit on the final files.
+fn encode(job: &Job, max_bytes: usize) -> Result<Encoded, Skip> {
+    let tiles = compress(job, |_| true)?;
+    if size(&tiles) > max_bytes {
+        return Err(Skip::OverBudget(tiles));
+    }
+    Ok(tiles)
+}
+
+/// The bytes of all `tiles` together.
+fn size(tiles: &Encoded) -> usize {
+    tiles.iter().map(|(_, png)| png.len()).sum()
+}
+
+/// The damage alone after the whole picture's `pngs` were too large, and those of them to keep.
+/// Both plans are in scan order. Reuse the PNGs if every requested tile
+/// has an exact match. Otherwise, encode that plan from the same read, which can stop early:
+/// nothing takes what it leaves.
+fn damage_only(job: &Job, pngs: Encoded, max_bytes: usize) -> (Option<Encoded>, Encoded) {
+    let mut next = job.tiles.iter().peekable();
+    let (mut same, rest): (Encoded, Encoded) = pngs
+        .into_iter()
+        .partition(|(rect, _)| next.next_if_eq(&rect).is_some());
+    let coincide = next.peek().is_none();
+    if coincide && size(&same) <= max_bytes {
+        return (Some(same), keep(rest));
+    }
+    same.extend(rest);
+    let saved = keep(same);
+    if coincide {
+        return (None, saved);
+    }
+    let bytes = AtomicUsize::new(0);
+    let retry = compress(job, |n| {
+        bytes.fetch_add(n, Ordering::Relaxed) + n <= max_bytes
+    });
+    (retry.ok(), saved)
+}
+
 /// When a full palette accounts for at least half the indexed file, also encode RGB
 /// and keep the smaller file. This covers sparse tiles even on a large desktop.
-fn encode(job: &Job, max_bytes: usize) -> Result<Encoded, Skip> {
+fn compress(job: &Job, keep: impl Fn(usize) -> bool + Sync) -> Result<Encoded, Skip> {
     let tiles: Option<Vec<_>> = job
         .tiles
         .par_iter()
@@ -921,14 +1011,11 @@ fn encode(job: &Job, max_bytes: usize) -> Result<Encoded, Skip> {
             let png = indexed.filter(|p| p.len() < rgb.len()).unwrap_or(rgb);
             Some((*tile, png))
         })
+        .map(|tile| tile.filter(|(_, png)| keep(png.len())))
         .collect();
-    let tiles = tiles
+    tiles
         .filter(|_| !job.cancel.load(Ordering::Relaxed))
-        .ok_or(Skip::Unavailable)?;
-    if tiles.iter().map(|(_, p)| p.len()).sum::<usize>() > max_bytes {
-        return Err(Skip::OverBudget(tiles));
-    }
-    Ok(tiles)
+        .ok_or(Skip::Unavailable)
 }
 
 #[cfg(test)]
@@ -1452,6 +1539,154 @@ mod tests {
     fn damage_before_the_small_tile_is_collected_retries_the_whole_picture() {
         let changes = [rect(51, 70, 1, 1), rect(0, 96, 768, 80)];
         assert_eq!(area(&retry_after_damage(&changes).1), 768 * 512);
+    }
+
+    #[test]
+    fn a_restart_past_the_limit_keeps_the_change_without_another_draw() {
+        let (w, h) = (768, 512);
+        let frame = noise(w, h);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        still.frame(w, h, None, None, false, t);
+        let tick = STILL_AFTER + REFRESH_EVERY;
+        let finish = |still: &mut StillRefresh, t| {
+            still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+            still.settle();
+            let updates = still.frame(w, h, Some(&[]), None, false, t);
+            for (i, update) in updates.iter().enumerate() {
+                assert!(
+                    matches!(update, StillUpdate::Tile { more, .. } if *more == (i + 1 < updates.len()))
+                );
+            }
+            tiles_of(&updates, &frame, w)
+        };
+        t += tick;
+        assert!(finish(&mut still, t).is_empty());
+        // The next band fits alone. A restart during the quiet period would swallow it.
+        still.frame(w, h, Some(&[rect(0, 0, w, h / 2)]), None, false, t);
+        still.frame(w, h, Some(&[]), None, true, t);
+        t += tick;
+        let sent = finish(&mut still, t);
+        assert_eq!(area(&sent), (w * h / 2) as u32);
+        assert!(sent.iter().all(|r| r[1] + r[3] <= (h / 2) as u16));
+        assert!(!still.wants_pixels(t + tick));
+
+        // A single tile can use the pixels already read for the restart.
+        let out = still.frame(w, h, Some(&[rect(51, 70, 1, 1)]), None, true, t);
+        assert!(
+            matches!(&out[..], [StillUpdate::Restart { .. }, StillUpdate::Clear { rects, .. }] if rects == &[[48, 64, 16, 16]])
+        );
+        t += tick;
+        assert_eq!(finish(&mut still, t), [[48, 64, 16, 16]]);
+        assert!(!still.wants_pixels(t + tick));
+        still.frame(w, h, Some(&[]), None, true, t);
+        t += tick;
+        assert!(finish(&mut still, t).is_empty());
+        assert!(!still.wants_pixels(t + tick));
+    }
+
+    #[test]
+    fn repeated_restarts_keep_a_read_in_flight_and_later_damage() {
+        let (w, h) = (768, 512);
+        let mut frame = noise(w, h);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        let tick = STILL_AFTER + REFRESH_EVERY;
+        still.frame(w, h, None, None, false, t);
+        t += tick;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        still.frame(w, h, Some(&[]), None, false, t);
+        still.frame(w, h, Some(&[rect(0, 0, 1, 1)]), None, false, t);
+        for _ in 0..2 {
+            t += tick;
+            still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+            still.settle();
+            let out = still.frame(w, h, Some(&[]), None, true, t);
+            assert!(matches!(out[..], [StillUpdate::Restart { .. }]));
+        }
+        t += tick;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        // Another edit arrived after encoding but before the worker's result was taken.
+        frame[16 * 4] ^= 0xff;
+        let change = rect(16, 0, 1, 1);
+        assert!(
+            still
+                .frame(w, h, Some(&[change]), None, false, t)
+                .is_empty()
+        );
+        t += tick;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        let updates = still.frame(w, h, Some(&[]), None, false, t);
+        assert_eq!(tiles_of(&updates, &frame, w), [[0, 0, 32, 16]]);
+        assert!(!still.wants_pixels(t + tick));
+    }
+
+    #[test]
+    fn damage_during_a_restart_keeps_the_earlier_band_as_well() {
+        let (w, h) = (768, 512);
+        let mut frame = noise(w, h);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        let tick = STILL_AFTER + REFRESH_EVERY;
+        still.frame(w, h, None, None, false, t);
+        t += tick;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        still.frame(w, h, Some(&[]), None, false, t);
+
+        still.frame(w, h, Some(&[rect(0, 0, w, h / 2)]), None, true, t);
+        t += tick;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        frame[0] ^= 0xff;
+        assert!(
+            still
+                .frame(w, h, Some(&[rect(0, 0, 1, 1)]), None, false, t)
+                .is_empty()
+        );
+
+        t += tick;
+        still.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        still.settle();
+        let updates = still.frame(w, h, Some(&[]), None, false, t);
+        let sent = tiles_of(&updates, &frame, w);
+        assert_eq!(area(&sent), (w * h / 2) as u32);
+        assert!(!still.wants_pixels(t + tick));
+    }
+
+    #[test]
+    fn a_rejected_restart_does_not_swallow_the_next_two_edits() {
+        let (w, h) = (1024, 768);
+        let mut frame = noise(w, h);
+        let mut still = StillRefresh::with_max_mib(1);
+        let mut t = Instant::now();
+        let finish = |still: &mut StillRefresh, t, frame: &[u8]| {
+            still.frame(w, h, Some(&[]), pixels_of(frame, w), false, t);
+            still.settle();
+            tiles_of(&still.frame(w, h, Some(&[]), None, false, t), frame, w)
+        };
+        still.frame(w, h, None, None, false, t);
+        t += REFRESH_EVERY;
+        assert!(finish(&mut still, t, &frame).is_empty());
+
+        // Neither the whole picture nor the band fits. Do not mix it into
+        // the next refresh, even if the edits are far apart.
+        still.frame(w, h, Some(&[rect(0, 0, w, 512)]), None, true, t);
+        t += REFRESH_EVERY;
+        assert!(finish(&mut still, t, &frame).is_empty());
+        let points = [rect(0, 0, 1, 1), rect(w - 1, h - 1, 1, 1)];
+        frame[0] ^= 0xff;
+        frame[((w * h - 1) * 4) as usize] ^= 0xff;
+        still.frame(w, h, Some(&points), None, false, t);
+        t += REFRESH_EVERY;
+        assert_eq!(
+            finish(&mut still, t, &frame),
+            [[0, 0, 1024, 64], [0, 704, 1024, 64]]
+        );
+        assert!(!still.wants_pixels(t + REFRESH_EVERY));
     }
 
     #[test]
