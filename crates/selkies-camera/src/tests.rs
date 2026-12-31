@@ -15,14 +15,14 @@ use selkies_winsec::acl;
 use selkies_winsec::pipe::connect;
 use windows::Win32::Foundation::{E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaStream, IMFSample, IMFSourceReader,
-    MEMediaSample, MENewStream, MESourceStarted, MESourceStopped, MEStreamStarted,
-    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaSource,
+    IMFMediaStream, IMFMediaStream2, IMFSample, IMFSourceReader, MEMediaSample, MENewStream,
+    MESourceStarted, MESourceStopped, MEStreamStarted, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_INVALIDREQUEST,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_SHUTDOWN, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MFVideoPrimaries_SMPTE170M,
-    MFVideoTransferMatrix_BT601,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_STREAM_STATE_PAUSED, MF_STREAM_STATE_RUNNING,
+    MF_STREAM_STATE_STOPPED, MFVideoPrimaries_SMPTE170M, MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -98,23 +98,25 @@ fn camera_after(
     (told, making)
 }
 
-/// The next event of `from`, which has to be `kind` and come in time.
-fn event<T: Interface>(
-    from: &windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator,
-    kind: MF_EVENT_TYPE,
-) -> Option<T> {
+/// The next event of `from`, which has to come in time; `what` is waited for.
+fn next_event(from: &IMFMediaEventGenerator, what: &str) -> IMFMediaEvent {
     let by = Instant::now() + PATIENCE;
-    let event = loop {
+    loop {
         // SAFETY: a call on an object of this test.
         match unsafe { from.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
             Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                assert!(Instant::now() < by, "no event {kind:?}");
+                assert!(Instant::now() < by, "no event: {what}");
                 std::thread::sleep(Duration::from_millis(2));
             }
             event => break event.unwrap(),
         }
-    };
-    // SAFETY: as above; a value of type VT_UNKNOWN is an object.
+    }
+}
+
+/// The next event of `from`, which has to be `kind` and come in time.
+fn event<T: Interface>(from: &IMFMediaEventGenerator, kind: MF_EVENT_TYPE) -> Option<T> {
+    let event = next_event(from, &format!("{kind:?}"));
+    // SAFETY: calls on an object of this test; a value of type VT_UNKNOWN is an object.
     unsafe {
         assert_eq!(event.GetType().unwrap(), kind.0 as u32);
         event.GetStatus().unwrap().ok().unwrap();
@@ -281,6 +283,80 @@ fn a_stopped_source_starts_again_and_one_shut_down_does_not() {
             started.stream.RequestSample(None).unwrap_err().code(),
             MF_E_SHUTDOWN
         );
+    }
+}
+
+/// Who asked for a sample counts on it, and may never ask again: a request the stream has taken is
+/// answered though the format changes or the stream pauses before its picture came.
+#[test]
+fn a_request_outlives_a_change_of_format_and_a_pause() {
+    if !ready() {
+        return;
+    }
+    // More than one tick answers
+    const ASKED: usize = 4;
+    let size = Size::new(64, 48).unwrap();
+    let (_camera, activate) = camera(size);
+    let started = start(&activate, Format::Nv12);
+    let black = |format| packed(&picture::black(size), size, format);
+    let events: IMFMediaEventGenerator = started.stream.cast().unwrap();
+    // SAFETY: calls on objects of this test.
+    unsafe {
+        for _ in 0..ASKED {
+            started.stream.RequestSample(None).unwrap();
+        }
+        let presentation = started.source.CreatePresentationDescriptor().unwrap();
+        let (mut selected, mut stream) = (false.into(), None);
+        presentation
+            .GetStreamDescriptorByIndex(0, &mut selected, &mut stream)
+            .unwrap();
+        let types = stream.unwrap().GetMediaTypeHandler().unwrap();
+        let index = Format::ALL.iter().position(|f| *f == Format::Yuy2).unwrap();
+        types
+            .SetCurrentMediaType(&types.GetMediaTypeByIndex(index as u32).unwrap())
+            .unwrap();
+        started
+            .source
+            .Start(&presentation, std::ptr::null(), &PROPVARIANT::default())
+            .unwrap();
+        // What comes before the stream's start is in the old format, and what comes after in the new
+        let (mut format, mut answered) = (Format::Nv12, 0);
+        while answered < ASKED {
+            let event = next_event(&events, "a sample or the start");
+            if event.GetType().unwrap() == MEStreamStarted.0 as u32 {
+                format = Format::Yuy2;
+                continue;
+            }
+            let sample = IUnknown::try_from(&event.GetValue().unwrap()).unwrap();
+            assert_eq!(bytes(&sample.cast().unwrap()), black(format), "{answered}");
+            answered += 1;
+        }
+        assert_eq!(format, Format::Yuy2);
+
+        let stream: IMFMediaStream2 = started.stream.cast().unwrap();
+        for _ in 0..ASKED {
+            stream.RequestSample(None).unwrap();
+        }
+        stream.SetStreamState(MF_STREAM_STATE_PAUSED).unwrap();
+        let asked = stream.RequestSample(None).unwrap_err();
+        assert_eq!(asked.code(), MF_E_INVALIDREQUEST);
+        stream.SetStreamState(MF_STREAM_STATE_RUNNING).unwrap();
+        for _ in 0..ASKED {
+            let sample = event::<IMFSample>(&events, MEMediaSample).unwrap();
+            assert_eq!(bytes(&sample), black(Format::Yuy2));
+        }
+
+        // A stop does forget
+        for _ in 0..ASKED {
+            stream.RequestSample(None).unwrap();
+        }
+        stream.SetStreamState(MF_STREAM_STATE_STOPPED).unwrap();
+        while events.GetEvent(MF_EVENT_FLAG_NO_WAIT).is_ok() {}
+        stream.SetStreamState(MF_STREAM_STATE_RUNNING).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let none = events.GetEvent(MF_EVENT_FLAG_NO_WAIT).unwrap_err();
+        assert_eq!(none.code(), MF_E_NO_EVENTS_AVAILABLE);
+        started.source.Shutdown().unwrap();
     }
 }
 

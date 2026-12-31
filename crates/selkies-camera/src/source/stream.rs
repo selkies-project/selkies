@@ -51,12 +51,14 @@ const TICK: Duration = Duration::from_millis(100);
 /// The most requests that may wait. The Frame Server keeps a handful.
 const WAITING: usize = 64;
 
-/// The requests one run of the stream has to answer.
-#[derive(Default)]
+/// The requests taken and not answered yet, each with what its caller wants to find on the sample.
+/// Whoever asked counts on one sample for each, so only the end of the stream forgets them.
+type Waiting = Arc<Mutex<VecDeque<Option<Free<IUnknown>>>>>;
+
+/// One run of the stream, which answers what waits until it is to stop.
 struct Run {
     stop: AtomicBool,
-    /// What the caller of each wants to find on its sample again.
-    waiting: Mutex<VecDeque<Option<Free<IUnknown>>>>,
+    waiting: Waiting,
 }
 
 /// What a stream has until it is shut down.
@@ -68,6 +70,7 @@ struct Inner {
     state: MF_STREAM_STATE,
     format: Format,
     run: Option<Arc<Run>>,
+    waiting: Waiting,
 }
 
 /// What the stream and its source both reach.
@@ -88,9 +91,21 @@ impl Shared {
     fn start(&self, format: Option<Format>, at: Option<&PROPVARIANT>) -> Result<()> {
         self.with(|inner| {
             let format = format.unwrap_or(inner.format);
-            if inner.state != MF_STREAM_STATE_RUNNING || inner.format != format {
+            let runs = inner.state == MF_STREAM_STATE_RUNNING && inner.format == format;
+            if !runs {
                 inner.halt();
-                let run = Arc::new(Run::default());
+                // Until there is a thread again
+                inner.state = MF_STREAM_STATE_STOPPED;
+            }
+            // Before the thread, which may have a request from before to answer
+            if let Some(at) = at {
+                queue(&inner.events, MEStreamStarted.0, at)?;
+            }
+            if !runs {
+                let run = Arc::new(Run {
+                    stop: AtomicBool::new(false),
+                    waiting: inner.waiting.clone(),
+                });
                 let pump = Pump {
                     library: Library::get()?,
                     run: run.clone(),
@@ -106,17 +121,14 @@ impl Shared {
                 inner.format = format;
                 inner.state = MF_STREAM_STATE_RUNNING;
             }
-            match at {
-                Some(at) => queue(&inner.events, MEStreamStarted.0, at),
-                None => Ok(()),
-            }
+            Ok(())
         })
     }
 
     /// Stop the stream, and say so where `at` is given.
     fn stop(&self, at: Option<&PROPVARIANT>) -> Result<()> {
         self.with(|inner| {
-            inner.halt();
+            inner.end();
             inner.state = MF_STREAM_STATE_STOPPED;
             match at {
                 Some(at) => queue(&inner.events, MEStreamStopped.0, at),
@@ -127,14 +139,20 @@ impl Shared {
 }
 
 impl Inner {
-    /// End the thread, which is gone within a [`TICK`], and forget what was asked for. No sample of
-    /// it comes after this: it hands one over under the same lock, and only while it is to run.
+    /// End the thread, which is gone within a [`TICK`]. No sample of it comes after this: it hands
+    /// one over under the same lock, and only while it is to run. What was asked for waits on for
+    /// the next run.
     fn halt(&mut self) {
         if let Some(run) = self.run.take() {
-            let mut waiting = lock(&run.waiting);
+            let _waiting = lock(&self.waiting);
             run.stop.store(true, Ordering::Release);
-            waiting.clear();
         }
+    }
+
+    /// End the thread, and forget what was asked for.
+    fn end(&mut self) {
+        self.halt();
+        lock(&self.waiting).clear();
     }
 }
 
@@ -177,7 +195,7 @@ impl StreamParts {
 
     pub fn shut_down(&self) {
         if let Some(Free(mut inner)) = lock(&self.shared.inner).take() {
-            inner.halt();
+            inner.end();
             // SAFETY: a call on the system's queue.
             let _ = unsafe { inner.events.Shutdown() };
         }
@@ -259,6 +277,7 @@ impl Stream {
                 state: MF_STREAM_STATE_STOPPED,
                 format: Format::Nv12,
                 run: None,
+                waiting: Waiting::default(),
             }))),
         });
         let parts = StreamParts {
@@ -321,11 +340,10 @@ impl IMFMediaStream_Impl for Stream_Impl {
 
     fn RequestSample(&self, token: Ref<IUnknown>) -> Result<()> {
         self.shared.with(|inner| {
-            let run = match &inner.run {
-                Some(run) if inner.state == MF_STREAM_STATE_RUNNING => run,
-                _ => return Err(MF_E_INVALIDREQUEST.into()),
-            };
-            let mut waiting = lock(&run.waiting);
+            if inner.state != MF_STREAM_STATE_RUNNING {
+                return Err(MF_E_INVALIDREQUEST.into());
+            }
+            let mut waiting = lock(&inner.waiting);
             if waiting.len() >= WAITING {
                 return Err(MF_E_INVALIDREQUEST.into());
             }
