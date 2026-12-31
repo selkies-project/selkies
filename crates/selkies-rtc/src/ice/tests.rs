@@ -29,6 +29,10 @@ const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 /// a forked child holds a copy of every socket until it execs, keeping a closed port bound.
 static FORK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
+/// Held by each test that opens a crowd of sockets: all the crowds at once, beside the other tests,
+/// are more than the 1024 files a process may usually have open.
+static CROWD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind((LOOPBACK, 0))
         .unwrap()
@@ -470,6 +474,7 @@ async fn lite_with_fake_peer(timings: LiteTimings) -> (Harness, FakePeer) {
 /// selected path's address among them.
 #[tokio::test]
 async fn authenticated_sources_are_bounded_and_keep_the_selected_path() {
+    let _crowd = CROWD.lock().await;
     let (mut server, peer) = lite_with_fake_peer(LiteTimings::default()).await;
     let addr = server_addr(&server);
     let selected = peer.socket.local_addr().unwrap();
@@ -1238,6 +1243,7 @@ async fn checks_need_credentials() {
 /// however many addresses send one.
 #[tokio::test]
 async fn an_unauthenticated_answer_names_no_peer() {
+    let _crowd = CROWD.lock().await;
     let mux = Arc::new(UdpMux::new(free_udp_port()));
     mux.open(&[LOOPBACK]).await.unwrap();
     let mut server = Harness::new(mux_config(&mux, true)).await;
@@ -1855,6 +1861,7 @@ async fn peer_data(
 /// Streams that name one connection without a word of its password are held up to a bound.
 #[tokio::test]
 async fn the_streams_of_one_connection_are_bounded() {
+    let _crowd = CROWD.lock().await;
     let port = free_tcp_port();
     let mux = Arc::new(TcpMux::new(port));
     mux.open(&[LOOPBACK]).await.unwrap();
@@ -1954,6 +1961,7 @@ async fn a_closed_stream_leaves_a_udp_pair_of_its_address() {
 /// Streams that never say what they are for keep no peer out, however many are open.
 #[tokio::test]
 async fn idle_streams_keep_no_peer_out() {
+    let _crowd = CROWD.lock().await;
     let port = free_tcp_port();
     let mux = Arc::new(TcpMux::new(port));
     mux.open(&[LOOPBACK]).await.unwrap();
