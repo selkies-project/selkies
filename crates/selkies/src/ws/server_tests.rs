@@ -1259,6 +1259,27 @@ async fn a_lost_frame_held_back_by_the_floor_is_told_when_it_ends() {
     );
 }
 
+/// With tokens, another person's page joins beside the owner also where its browser keeps no tab's
+/// name, and the owner's own page takes its display back without one.
+#[tokio::test]
+async fn a_page_of_another_token_never_takes_the_display_over() {
+    let rig = Rig::new();
+    let controller = |name: &str| (name.to_string(), entry("controller", Json::Null));
+    *rig.tokens.table.lock() = Some(vec![controller("own"), controller("other")]);
+    let settings = r#"SETTINGS,{"tabId":TAB,"initialClientWidth":640,"initialClientHeight":480}"#;
+    let mut pages = Vec::new();
+    for (token, tab) in [("own", r#""a""#), ("other", "null"), ("own", "null")] {
+        advance(1.0);
+        let mut page = rig.connect(token, "", None).await.unwrap();
+        page.say(&settings.replace("TAB", tab)).await;
+        settle().await;
+        pages.push(page.id());
+    }
+    let reg = rig.service.reg.lock();
+    assert!(reg.is_beside(pages[1]));
+    assert!(reg.owns(pages[2], PRIMARY_DISPLAY));
+}
+
 /// A report from a page beside the owner that the display's floor holds back, another page
 /// having just reported, is told once that floor ends, and spends the page's own floor only then.
 #[tokio::test]

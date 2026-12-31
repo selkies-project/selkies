@@ -502,13 +502,23 @@ impl PeerRegistry {
     }
 
     /// Whether a controller joining with `tab_id` stays beside `peer`, a controller of the
-    /// same display, rather than superseding it: with sharing on, a page of another tab. A
-    /// page that names no tab, or the peer's own tab reconnecting, supersedes it.
-    fn beside(&self, peer: &Peer, client_type: Option<ClientType>, tab_id: Option<&str>) -> bool {
+    /// same display, rather than superseding it: with sharing on, a page of another token, or of
+    /// another tab. A page of the peer's token that names no tab, or the peer's own tab
+    /// reconnecting, supersedes it.
+    fn beside(
+        &self,
+        peer: &Peer,
+        client_type: Option<ClientType>,
+        tab_id: Option<&str>,
+        token: Option<&str>,
+    ) -> bool {
+        let of_another = self.options.authority.master_token().is_some()
+            && peer.client_token.as_deref() != token;
         self.options.enable_sharing
             && client_type == Some(ClientType::Controller)
             && peer.client_type == Some(ClientType::Controller)
-            && tab_id.is_some_and(|tab| peer.tab_id.as_deref().is_some_and(|own| own != tab))
+            && (of_another
+                || tab_id.is_some_and(|tab| peer.tab_id.as_deref().is_some_and(|own| own != tab)))
     }
 
     /// Whether a newcomer of `client_type` may take `peer`'s place: a viewer never supersedes
@@ -853,7 +863,12 @@ impl PeerRegistry {
                         } else {
                             peer.client_slot == Some(slot)
                         }) && peer.display_id == display
-                            && !self.beside(peer, client_type, tab_id)
+                            && !self.beside(
+                                peer,
+                                client_type,
+                                tab_id,
+                                hello.client_token.as_deref(),
+                            )
                             && Self::supersedes(client_type, peer)
                     })
                     .map(|peer| peer.peer_id.clone())
@@ -904,7 +919,13 @@ impl PeerRegistry {
                 .find(|peer| {
                     peer.client_type == Some(ClientType::Controller)
                         && peer.display_id == display
-                        && !(skip_beside && self.beside(peer, client_type, tab_id))
+                        && !(skip_beside
+                            && self.beside(
+                                peer,
+                                client_type,
+                                tab_id,
+                                hello.client_token.as_deref(),
+                            ))
                 })
                 .map(|peer| peer.peer_id.clone())
         };

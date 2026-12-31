@@ -930,9 +930,10 @@ impl WsService {
             .any(|c| *c > client && reg.clients.get(c).is_some_and(|c| !c.closed()))
     }
 
-    /// Whether a controller's `SETTINGS` for the primary makes it a controller beside the
-    /// owner: with sharing on, a page of another tab than the live owner's, or one already
-    /// beside it. A page naming no tab, or the owner's own tab reloading, takes the display.
+    /// Whether a controller's `SETTINGS` for the primary makes it a controller beside the owner:
+    /// with sharing on, a page of another tab than the live owner's, or one already beside it. With
+    /// tokens, a page of another token than the owner's joins whatever its tab. A page naming no
+    /// tab, or the owner's own tab reloading, takes the display.
     pub(crate) fn joins_beside_owner(&self, client: ClientId, tab_id: Option<&str>) -> bool {
         let (beside, owner) = {
             let reg = self.reg.lock();
@@ -953,6 +954,11 @@ impl WsService {
         };
         if owner.id == client || owner.closed() {
             return false;
+        }
+        let token = |c: &Client| c.perms().token;
+        let page = self.client(client);
+        if self.deps.tokens.is_secure() && page.is_some_and(|page| token(&page) != token(&owner)) {
+            return true;
         }
         let owner_tab = self
             .st

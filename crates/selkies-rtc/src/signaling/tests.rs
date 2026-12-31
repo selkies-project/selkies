@@ -921,6 +921,28 @@ async fn a_controller_of_another_tab_joins_beside_with_sharing_on() {
     assert!(!again.closed() && !second.closed());
 }
 
+/// Another person's page never takes the display over, also where its browser keeps no tab's name.
+#[tokio::test]
+async fn a_controller_of_another_token_joins_beside_whatever_its_tab() {
+    let registry = PeerRegistry::new(SignalingOptions {
+        authority: Arc::new(Tokens(HashMap::from([
+            ("own-Rk2", ClientType::Controller),
+            ("oth-Hq7", ClientType::Controller),
+        ]))),
+        ..options(true)
+    });
+    let nameless = |token: &str| {
+        hello_json(json!({"client_type": "controller", "client_slot": -1, "client_token": token}))
+    };
+    let owner = page("controller", Some("own-Rk2"), "tab-1", -1);
+    let owner = Sock::join(&registry, None, &[&owner]).await;
+    let other = Sock::join(&registry, None, &[&nameless("oth-Hq7")]).await;
+    assert!(!owner.closed() && !other.closed());
+    let again = Sock::join(&registry, None, &[&nameless("own-Rk2")]).await;
+    assert_eq!(owner.close_code(), Some(4001), "its own page takes it back");
+    assert!(!again.closed() && !other.closed());
+}
+
 #[tokio::test]
 async fn a_viewer_joins_whether_or_not_its_display_has_a_controller() {
     let registry = PeerRegistry::new(options(true));
