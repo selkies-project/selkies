@@ -654,6 +654,20 @@ impl AudioControl {
         None
     }
 
+    /// A sound card's sink belongs to the sound server and must not be impersonated by a null
+    /// sink while the card is disconnected. Other capture sinks can be provisioned here.
+    async fn provide_capture_sink(&mut self, name: &str) -> Option<bool> {
+        if name.starts_with("alsa_") || name.starts_with("bluez_") {
+            return self
+                .sinks()
+                .await
+                .iter()
+                .any(|s| s.name == name)
+                .then_some(false);
+        }
+        self.provide_null_sink(name, capture_channels()).await
+    }
+
     /// Whether a configured bare name refers to an existing source.
     ///
     /// An absent name retains the legacy sink-name behavior. A failed listing is unknown,
@@ -688,7 +702,8 @@ impl AudioControl {
     /// among the defaults included.
     ///
     /// An existing source named directly needs no sink; when its lookup fails, leave the output
-    /// untouched. A missing bare name still names a sink for compatibility.
+    /// untouched. A missing bare name still names a sink for compatibility. A sound card's sink
+    /// is left to the sound server, allowing the capture to fall back while the card is absent.
     ///
     /// Best effort: false only means the capture may fail for the usual reasons, so callers
     /// proceed and let pcmflux report.
@@ -699,7 +714,7 @@ impl AudioControl {
             Some(false) => {}
         }
         let sink = capture_sink_name(audio_device_name);
-        let Some(created) = self.provide_null_sink(&sink, capture_channels()).await else {
+        let Some(created) = self.provide_capture_sink(&sink).await else {
             return false;
         };
         if created && self.set_default_sink(&sink).await {
@@ -867,8 +882,8 @@ impl AudioControl {
     /// Creates the `input` sink and, unless a source is captured directly, the capture's, loads
     /// `module-virtual-source` bridging `input.monitor` to a recordable source, and makes it the
     /// default source, so an app recording that hears the client's forwarded mic. The capture's
-    /// sink becomes the default output unless a source is captured directly or the lookup of the
-    /// sources fails. The PCM data
+    /// sink becomes the default output unless a source is captured directly, the lookup of the
+    /// sources fails, or the capture's sink is unavailable. The PCM data
     /// plane (pcmflux `AudioPlayback` into the `input` sink) belongs to the caller.
     ///
     /// Idempotent: an existing `SelkiesVirtualMic` is reused, so the websockets mic path and the
@@ -888,12 +903,11 @@ impl AudioControl {
         let direct_source = self.is_direct_capture_source(audio_device_name).await;
         let output_sink = capture_sink_name(audio_device_name);
         self.ensure_null_sink(VIRTUAL_MIC_SINK, 2).await;
-        if direct_source == Some(false) {
-            self.ensure_null_sink(&output_sink, capture_channels())
-                .await;
-            if self.set_default_sink(&output_sink).await {
-                debug!(target: "audio", "Set system default sink to '{output_sink}'.");
-            }
+        if direct_source == Some(false)
+            && self.provide_capture_sink(&output_sink).await.is_some()
+            && self.set_default_sink(&output_sink).await
+        {
+            debug!(target: "audio", "Set system default sink to '{output_sink}'.");
         }
         let existing = self
             .sources()
@@ -1360,6 +1374,60 @@ pub(super) mod tests {
             "an existing capture sink keeps the default it was given"
         );
         ctl.close().await;
+    }
+
+    #[tokio::test]
+    async fn missing_sound_card_is_not_replaced_when_capture_or_microphone_starts() {
+        install_test_settings();
+        for device in [
+            "alsa_output.disconnected.monitor",
+            "bluez_output.disconnected.monitor",
+        ] {
+            let scenario = Scenario::new();
+            {
+                let mut server = scenario.server.lock();
+                server.add_sink("speakers", None);
+                server.default_sink = Some("speakers".into());
+            }
+            let mut ctl = control(&scenario, "t-card-gone");
+            assert!(!ctl.ensure_capture_sink(Some(device)).await);
+            assert_eq!(
+                ctl.resolve_capture_source(Some(device)).await.as_deref(),
+                Some("speakers.monitor")
+            );
+            assert!(
+                ctl.ensure_virtual_microphone(Some(device), false)
+                    .await
+                    .0
+                    .is_some()
+            );
+            let server = scenario.server.lock();
+            assert_eq!(server.default_sink.as_deref(), Some("speakers"));
+            assert_eq!(
+                server.sinks.len(),
+                2,
+                "only speakers and the microphone sink"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_existing_sound_card_remains_available_for_capture() {
+        install_test_settings();
+        let scenario = Scenario::new();
+        scenario.server.lock().add_sink("alsa_output.card", None);
+        let mut ctl = control(&scenario, "t-card-present");
+        assert!(
+            ctl.ensure_capture_sink(Some("alsa_output.card.monitor"))
+                .await
+        );
+        assert_eq!(
+            ctl.resolve_capture_source(Some("alsa_output.card.monitor"))
+                .await
+                .as_deref(),
+            Some("alsa_output.card.monitor")
+        );
+        assert!(scenario.server.lock().modules.is_empty());
     }
 
     #[tokio::test]
