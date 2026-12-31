@@ -2024,7 +2024,12 @@ where
                     }
                     grab_failures = 0;
                     geometry_check = 0;
-                    reconnect_streak += 1;
+                    // A screen another client has made too small for the region is waited for: it
+                    // is there again once that client gives it back.
+                    let room = |root: u16, at: i16| i32::from(root) - i32::from(at) >= 2;
+                    if room(root_w, cap_x) && room(root_h, cap_y) {
+                        reconnect_streak += 1;
+                    }
                     if reconnect_streak >= 4 {
                         return Err(
                             "capture recovered its channel but the region never grabbed again"
