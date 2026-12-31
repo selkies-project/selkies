@@ -57,6 +57,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/chunk_stamp_audit.ts", "unit", 120),
     suite("tools/upload_credit_audit.ts", "unit", 120),
     suite("tools/upload_answer_audit.ts", "unit", 120),
+    suite("tools/installer_readonly_audit.ts", "unit", 120),
     suite("tools/dropped_files_audit.ts", "unit", 120),
     suite("tools/file_drop_audit.ts", "unit", 120),
     suite("tools/fit_frame_audit.ts", "unit", 120),

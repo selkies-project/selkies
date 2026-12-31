@@ -53,6 +53,12 @@ as_root() {
 }
 
 format() {
+    # A package manager cannot install to a read-only /usr, even as root.
+    if has findmnt; then
+        case ",$(findmnt -nro OPTIONS --target /usr 2> /dev/null || true)," in
+            *,ro,*) echo appimage; return ;;
+        esac
+    fi
     # shellcheck source=/dev/null
     id="$(. /etc/os-release 2> /dev/null && printf '%s' "${ID:-} ${ID_LIKE:-}")" || id=""
     if [ -e /run/ostree-booted ] || [ "${id%% *}" = steamos ]; then
