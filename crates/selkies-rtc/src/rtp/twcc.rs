@@ -172,6 +172,8 @@ struct Train {
     first_at: f64,
     last_at: f64,
     bytes: usize,
+    /// The bytes of its first arrival (`train_lead`).
+    lead: usize,
     /// Whether it was read (`train_read`): its packets stay its own after that.
     read: bool,
 }
@@ -436,6 +438,12 @@ impl TwccSender {
         self.train_read.take()
     }
 
+    /// The bytes of the last train's first arrival, which crossed the slowest hop before the time
+    /// `take_train` tells: the rest came in over it.
+    pub fn train_lead(&self) -> usize {
+        self.train.as_ref().map_or(0, |train| train.lead)
+    }
+
     fn train_of(&mut self, seq: u16, now: f64) -> Option<&mut Train> {
         self.train
             .as_mut()
@@ -449,6 +457,7 @@ impl TwccSender {
         };
         if train.seen == 0 || at_us < train.first_at {
             train.first_at = at_us;
+            train.lead = size;
         }
         train.last_at = train.last_at.max(at_us);
         train.bytes += size;
@@ -1663,6 +1672,7 @@ mod tests {
         let rest = [Some(1201.0), Some(1240.0)];
         tr.process_feedback(&pack_twcc_fci(train[1], &rest, 1), 0.3, 12_500.0);
         assert_eq!(tr.take_train(), Some((3000, 0.04)));
+        assert_eq!(tr.train_lead(), 1000);
         assert_eq!(
             tr.feedback_queue_s(),
             0.0,

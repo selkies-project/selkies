@@ -62,6 +62,7 @@ use crate::webrtc::host::WebRtcDeps;
 use crate::webrtc::peer::{AudioSample, Peer};
 use crate::webrtc::pipeline::{MediaPipeline, PipelineConfig, PipelineHost};
 use crate::ws::host::Input;
+use crate::ws::owed::OwedRate;
 use crate::ws::state::{DisplayState, Seeds, display_settings, with_live_stream_settings};
 use crate::ws::steer::{
     CongestionSteer, LinkAllowance, PathProbe, RateHold, remembered_kbps, start_kbps,
@@ -233,6 +234,8 @@ pub(crate) struct State {
     pub path_probes: HashMap<String, PathProbe>,
     /// The trains that ask each display's cut path whether it widened.
     pub path_trains: HashMap<String, PathTrains>,
+    /// The rate a queue cut each display's target from, until its path says whether it carries it.
+    pub owed_rates: HashMap<String, OwedRate>,
     /// The capped CRF displays whose peak a cut has shown its path since content last filled
     /// it: not padded again until content does (`DisplayLink::probe_path` over WebSockets).
     pub peak_settled: HashSet<String>,
@@ -404,6 +407,7 @@ impl WebRtcService {
                 link_allowances: HashMap::new(),
                 path_probes: HashMap::new(),
                 path_trains: HashMap::new(),
+                owed_rates: HashMap::new(),
                 peak_settled: HashSet::new(),
                 shed_fps: HashMap::new(),
                 budget_counts: HashMap::new(),

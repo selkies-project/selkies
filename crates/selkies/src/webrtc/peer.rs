@@ -196,6 +196,7 @@ enum Command {
     Tick(oneshot::Sender<PeerTick>),
     /// The path queue the newest feedback found, in s, and what the path delivered while it stood.
     QueueProbe(oneshot::Sender<(f64, Option<f64>)>),
+    Asked(oneshot::Sender<(f64, Option<TrainEnd>)>),
     Rtt(oneshot::Sender<Option<f64>>),
     Pace(oneshot::Sender<Option<u64>>),
     Burst(oneshot::Sender<Option<f64>>),
@@ -517,6 +518,8 @@ struct Media {
     /// The run that train is of, and how the last one ended, for the next tick.
     trains: Option<TrainRun>,
     trains_end: Option<TrainEnd>,
+    /// How the last run that asked for a rate ended (`Peer::asked`).
+    answer: Option<TrainEnd>,
     /// The pacer's count of dropped video packets at the last tick that carried feedback.
     dropped_ticked: u64,
     /// When the pacer\'s counters were last logged.
@@ -630,6 +633,7 @@ impl Peer {
             train: None,
             trains: None,
             trains_end: None,
+            answer: None,
             dropped_ticked: 0,
             pacer_logged_at: 0.0,
             remote_set: false,
@@ -776,8 +780,8 @@ impl Peer {
         let _ = self.commands.send(Command::Padding(bps, until));
     }
 
-    /// Ask the path by a run of trains of padding (`ws::trains`), whose end the tick after it
-    /// reads (`PeerTick::train`).
+    /// Ask the path by a run of trains of padding (`ws::trains`), in place of one on its way. The
+    /// tick after it reads its end (`PeerTick::train`), or `asked` where it asks for a rate.
     pub fn ask_path(&self, run: TrainRun) {
         let _ = self.commands.send(Command::Trains(run));
     }
@@ -799,6 +803,14 @@ impl Peer {
     pub async fn queue_probe(&self) -> Option<(f64, Option<f64>)> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::QueueProbe(reply)).ok()?;
+        answer.await.ok()
+    }
+
+    /// The path queue the newest feedback found, in s, and how the run that asked for a rate
+    /// (`TrainRun::asks`) ended, where it did since this was last read.
+    pub async fn asked(&self) -> Option<(f64, Option<TrainEnd>)> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::Asked(reply)).ok()?;
         answer.await.ok()
     }
 
@@ -1112,6 +1124,7 @@ impl Media {
             }
             Command::Trains(run) => {
                 self.trains = Some(run);
+                self.answer = None;
                 self.send_train(run.bytes);
             }
             Command::RequestUplinkKeyframe => {
@@ -1176,6 +1189,10 @@ impl Media {
             Command::QueueProbe(reply) => {
                 let twcc = self.paced.twcc_state();
                 let _ = reply.send((twcc.feedback_queue_s(), twcc.queued_delivery_bps()));
+            }
+            Command::Asked(reply) => {
+                let queue_s = self.paced.twcc_state().feedback_queue_s();
+                let _ = reply.send((queue_s, self.answer.take()));
             }
             Command::Rtt(reply) => {
                 let _ = reply.send(self.video.rtt());
@@ -1537,24 +1554,41 @@ impl Media {
         else {
             return;
         };
+        // One of the run this one took the place of, its own first still waiting for the pacer.
+        if self.train.is_some() {
+            return;
+        }
+        // A rate is what came in over the span; the other runs read what a train adds to the last.
+        let bytes = if run.for_a_rate() {
+            bytes.saturating_sub(self.paced.twcc_state().train_lead())
+        } else {
+            bytes
+        };
         match run.arrived(bytes, span_s) {
             TrainStep::Send => {
                 let next = run.bytes;
                 self.send_train(next);
             }
             TrainStep::End(end) => {
+                if run.for_a_rate() {
+                    self.answer = Some(end);
+                } else {
+                    self.trains_end = Some(end);
+                }
                 self.trains = None;
-                self.trains_end = Some(end);
             }
         }
     }
 
-    /// Write one step of the padding asked, and schedule the next while it is asked.
+    /// Write one step of the padding asked, and schedule the next while it is asked. A train that
+    /// asks for a rate goes ahead of what the pacer holds: video that waits there is paced at the
+    /// cut rate, and coded at it until the path answers.
     fn pad(&mut self) {
         let now = clock::monotonic();
+        let ahead = self.trains.as_ref().is_some_and(TrainRun::for_a_rate);
         if let Some((bytes, until)) = self.train
             && (!self.dtls_connected
-                || self.video.send_train(bytes, &mut self.paced, now)
+                || self.video.send_train(bytes, ahead, &mut self.paced, now)
                 || now >= until)
         {
             self.train = None;

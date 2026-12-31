@@ -25,6 +25,7 @@ use crate::audio::red_step;
 use crate::settings::{effective_cpu_encode_threading, settings, settings_mut};
 use crate::webrtc::peer::{Peer, PeerTick};
 use crate::webrtc::service::{State, WebRtcService, bitrate_range};
+use crate::ws::owed::{Answer, Before, OwedRate};
 use crate::ws::state::{DisplayState, display_settings, json_f64};
 use crate::ws::steer::{
     CongestionSteer, LinkAllowance, LinkProbeTick, PathProbe, SteerTick, peak_ceiling_kbps,
@@ -973,7 +974,8 @@ impl WebRtcService {
     /// the path's rate from what it delivered while the queue stood, and the queue as it stands
     /// past the feedback's lag (`early_queue_s`). While a peer's path delay stands raised by
     /// another flow's queue, and after it until the stream carries again what it did before, the
-    /// steer holds no wall (`CongestionSteer::share_path`).
+    /// steer holds no wall (`CongestionSteer::share_path`). The rate a queue cut a target from is
+    /// owed, and asked for between the ticks (`settle_owed`).
     ///
     /// The ceiling is the user-selected bitrate in CBR and, in CRF, the rate the display's
     /// largest frame asks for (`ws::steer::peak_ceiling_kbps`) within the configured range's high end
@@ -998,6 +1000,7 @@ impl WebRtcService {
                     None
                 }
                 _ = probe.tick() => {
+                    self.settle_owed(lo, hi).await;
                     if early_spent || ticked.elapsed() < 2 * QUEUE_PROBE {
                         continue;
                     }
@@ -1061,6 +1064,98 @@ impl WebRtcService {
             }
         }
         crossed
+    }
+
+    /// Ask the paths of the displays a rate is owed to for it once their queue is gone, and take
+    /// their answers (`ws::owed`), between ticks: until then a screen that changes is coded at the
+    /// cut rate. A display several peers without an owner steer is left to the climb, since which
+    /// of their paths cut it is not kept.
+    async fn settle_owed(&self, lo: f64, hi: f64) {
+        let displays: Vec<String> = {
+            let st = self.st.lock();
+            let owed = st.owed_rates.iter().filter(|(_, owed)| owed.is_some());
+            owed.map(|(display, _)| display.clone()).collect()
+        };
+        let cc_on = self.policy.lock().congestion_control;
+        for display in displays {
+            let Some(pipeline) = self
+                .pipeline(&display)
+                .filter(|_| self.steers(&display, cc_on))
+            else {
+                self.st.lock().owed_rates.remove(&display);
+                continue;
+            };
+            let Some(peer) = self.steering_peer(&display) else {
+                continue;
+            };
+            let Some((queue_s, ended)) = peer.asked().await else {
+                continue;
+            };
+            let ceiling = self.rate_ceiling(&display, cc_on, lo, hi);
+            let ceiling = if pipeline.rc_mode() == "cbr" {
+                ceiling
+            } else {
+                self.peak_ceiling(&display, pipeline.as_ref(), ceiling)
+            };
+            let (current, now) = (pipeline.video_bitrate(), clock::monotonic());
+            let (target, hold, line) = {
+                let mut guard = self.st.lock();
+                let st = &mut *guard;
+                let Some(owed) = st.owed_rates.get_mut(&display) else {
+                    continue;
+                };
+                if !owed.asked() {
+                    let padded = st.path_probes.get(&display).is_some_and(|p| p.padding);
+                    if queue_s * 1000.0 <= TWCC_QUEUE_MS
+                        && !padded
+                        && let Some(run) = owed.ask(current, TRAIN_MOST, now)
+                    {
+                        peer.ask_path(run);
+                    }
+                    continue;
+                }
+                let steer = st.congestion.entry(display.clone()).or_default();
+                let Answer::Carries {
+                    kbps,
+                    crossed_kbps,
+                    before_kbps,
+                    peak_settled,
+                } = owed.answer(ended, false, steer, current, now)
+                else {
+                    continue;
+                };
+                let line = format!(
+                    "Congestion control[{display}]: video bitrate {current:.0} -> {:.0} kbps (the path carries {crossed_kbps:.0} kbps once its queue is gone; {before_kbps:.0} before the cut)",
+                    kbps.min(ceiling)
+                );
+                if peak_settled == Some(false) {
+                    st.peak_settled.remove(&display);
+                }
+                (kbps.min(ceiling).round(), steer.holds_to_target(), line)
+            };
+            info!(target: "webrtc", "{line}");
+            peer.path_widened();
+            peer.set_pace_bound(None);
+            peer.set_steered_bps(Some((target * 1000.0) as u64));
+            self.engine.set_video_budget(
+                &display,
+                Some(target * 1000.0),
+                hold,
+                pipeline.framerate(),
+            );
+            pipeline.set_video_bitrate(target).await;
+        }
+    }
+
+    /// The one peer whose feedback steers a display: its owner, or the only one it has.
+    fn steering_peer(&self, display: &str) -> Option<Peer> {
+        let peers: Vec<(String, Peer)> = (self.engine.peers.lock().iter())
+            .filter(|(_, p)| p.display_id == display)
+            .map(|(id, p)| (id.clone(), p.peer.clone()))
+            .collect();
+        let owner = peers.iter().find(|(id, _)| self.peer_owns(id));
+        let only = peers.first().filter(|_| peers.len() == 1);
+        owner.or(only).map(|(_, peer)| peer.clone())
     }
 
     /// One tick of the steer; `early` names the peers whose queue ran it ahead of its second,
@@ -1221,9 +1316,11 @@ impl WebRtcService {
                 .get(&did)
                 .is_some_and(|p| p.padding);
             let (target, restored, queued, hold, bound) = {
-                let mut st = self.st.lock();
+                let mut guard = self.st.lock();
+                let st = &mut *guard;
                 let steer = st.congestion.entry(did.clone()).or_default();
                 steer.share_path(bucket.raised, goodput / 1000.0, now);
+                let uncut = queue_s.is_some_and(|q| q > 0.0).then(|| steer.clone());
                 let target = steer
                     .target(SteerTick {
                         current,
@@ -1254,6 +1351,21 @@ impl WebRtcService {
                 } else {
                     target
                 };
+                note_owed(
+                    st.owed_rates.entry(did.clone()).or_default(),
+                    uncut.map(|steer| Before {
+                        steer,
+                        kbps: current,
+                        peak_settled: st.peak_settled.contains(&did),
+                        audio_kbps: (bucket.audio.iter())
+                            .map(|share| share.audio_bps / 1000.0)
+                            .fold(0.0, f64::max),
+                    }),
+                    target,
+                    queue_s,
+                    goodput / 1000.0,
+                    now,
+                );
                 // A target cut by a queue the path showed (the steer holds the capacity it
                 // measured), not by loss alone on a path that never queued: only then do repairs
                 // answer it.
@@ -1570,6 +1682,9 @@ impl WebRtcService {
             debug!(target: "webrtc", "Congestion control[{display}]: no padding at {target:.0} kbps, the capacity's");
         }
         let pad = probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now);
+        if st.owed_rates.get(display).is_some_and(OwedRate::asked) {
+            return (pad, None, false);
+        }
         let asked = st.congestion.get_mut(display).map(|steer| {
             let trains = st.path_trains.entry(display.to_string()).or_default();
             let tick = TrainTick {
@@ -1680,9 +1795,29 @@ impl WebRtcService {
             st.link_allowances.remove(display);
             st.path_probes.remove(display);
             st.path_trains.remove(display);
+            st.owed_rates.remove(display);
             st.peak_settled.remove(display);
         }
         self.pad_display(display, &[], 0.0, 0.0);
+    }
+}
+
+/// Take a tick that set `target` (kbps) into the rate `owed`, the path having delivered `read_kbps`
+/// over `queue_s`: `before` is the steer and its target before it where it read a queue.
+fn note_owed(
+    owed: &mut OwedRate,
+    before: Option<Before>,
+    target: f64,
+    queue_s: Option<f64>,
+    read_kbps: f64,
+    now: f64,
+) {
+    if queue_s.is_some_and(|q| q <= 0.0) {
+        owed.clean(read_kbps);
+    }
+    owed.reached(target);
+    if let Some(before) = before.filter(|before| target < before.kbps.round()) {
+        owed.cut(before, read_kbps, false, now);
     }
 }
 
@@ -2064,6 +2199,87 @@ mod still_page_tests {
         assert!(page.most <= DELIVERED, "{} kbps", page.most);
         assert!(page.target >= 0.7 * NARROW, "{} kbps", page.target);
         assert!(page.padded_past <= 0.0, "{} bps over", page.padded_past);
+    }
+
+    /// The target through a minute of ticks on a path of `path` kbps, from 8 Mbit/s, how often the
+    /// path was asked, and how often it gave a rate back: a page of text opens on the second of each four, and beside it another
+    /// device's film queues for a tick in each five where `film`. Once a tick's queue is gone the
+    /// path is asked for a rate owed, as `settle_owed` does between ticks.
+    fn beside_a_film(path: f64, film: bool) -> (Vec<f64>, usize, usize) {
+        const TOP: f64 = 8_000.0;
+        let (mut steer, mut owed) = (CongestionSteer::default(), OwedRate::default());
+        let (mut target, mut targets) = (TOP, Vec::new());
+        let (mut asked, mut given_back) = (0, 0);
+        for second in 1..=60 {
+            let now = f64::from(second);
+            let offered = if second % 4 == 1 { target } else { 300.0 };
+            let queued = offered > path || (film && second % 5 == 0);
+            let before = (steer.clone(), target);
+            let read = if queued {
+                path.min(offered * 0.6)
+            } else {
+                offered
+            };
+            target = steer
+                .target(SteerTick {
+                    current: target,
+                    ceiling: TOP,
+                    floor: 100.0,
+                    goodput_bps: read * 1_000.0,
+                    loss: 0.0,
+                    now,
+                    queue_s: Some(if queued { 0.15 } else { 0.0 }),
+                    offered_bps: Some(offered * 1_000.0),
+                    acked_offered_bps: None,
+                    capacity_bps: None,
+                    probed: false,
+                    pacer_dropped: false,
+                    pace_bps: None,
+                    standing_s: Some(0.0),
+                })
+                .round();
+            let before = queued.then_some(Before {
+                steer: before.0,
+                kbps: before.1,
+                peak_settled: false,
+                audio_kbps: 130.0,
+            });
+            let queue_s = Some(if queued { 0.15 } else { 0.0 });
+            note_owed(&mut owed, before, target, queue_s, read, now);
+            targets.push(target);
+            if let Some(mut run) = owed.ask(target, TRAIN_MOST, now + 0.3) {
+                asked += 1;
+                let end = loop {
+                    let bytes = run.bytes;
+                    if let TrainStep::End(end) = run.arrived(bytes, bytes as f64 / (path * 125.0)) {
+                        break end;
+                    }
+                };
+                let answer = owed.answer(Some(end), false, &mut steer, target, now + 0.4);
+                if let Answer::Carries { kbps, .. } = answer {
+                    target = kbps;
+                    given_back += 1;
+                }
+            }
+        }
+        (targets, asked, given_back)
+    }
+
+    #[test]
+    fn a_cut_behind_another_devices_film_is_given_back_by_the_next_tick() {
+        let (targets, _, given_back) = beside_a_film(50_000.0, true);
+        assert!(given_back >= 5, "{given_back} {targets:?}");
+        let stays = targets.windows(2).any(|w| w[0].max(w[1]) < 8_000.0);
+        assert!(!stays, "{targets:?}");
+    }
+
+    #[test]
+    fn a_narrow_path_is_asked_ever_less_and_gives_nothing_back() {
+        for path in [500.0, 1_000.0, 3_000.0] {
+            let (targets, asked, given_back) = beside_a_film(path, false);
+            assert!((1..=7).contains(&asked), "{path}: {asked} {targets:?}");
+            assert_eq!(given_back, 0, "{path}: {targets:?}");
+        }
     }
 
     /// Whenever the path comes back, the target is at its ceiling within three seconds.

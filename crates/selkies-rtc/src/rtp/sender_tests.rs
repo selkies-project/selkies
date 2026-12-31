@@ -949,7 +949,7 @@ fn padding_resends_the_newest_large_packets_on_the_rtx_stream() {
     tr.padded.clear();
     tr.pad_allow = 1;
     let first = tr.twcc.next(100, 1000.0).wrapping_add(1);
-    assert!(s.send_train(600, &mut tr, 1000.0));
+    assert!(s.send_train(600, false, &mut tr, 1000.0));
     assert_eq!(tr.padded.len(), 2, "a train is two packets at least");
     let arrivals = [Some(500.0), Some(512.0)];
     tr.twcc
@@ -960,6 +960,11 @@ fn padding_resends_the_newest_large_packets_on_the_rtx_stream() {
         "read by its first arrival and its last: {bytes} {span_s}"
     );
     assert_eq!(tr.twcc.take_train(), None, "once");
+    assert!(!s.send_train(600, false, &mut tr, 1000.0), "none admitted");
+    assert!(
+        s.send_train(600, true, &mut tr, 1000.0),
+        "ahead of the rest"
+    );
     s.set_enabled(false);
     tr.pad_allow = 100;
     assert_eq!(

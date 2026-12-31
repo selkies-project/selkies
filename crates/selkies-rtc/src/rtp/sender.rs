@@ -879,21 +879,22 @@ impl RtpSender {
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> usize {
-        self.pad(budget, false, transport, now)
+        self.pad(budget, None, transport, now)
             .map_or(0, |(sent, ..)| sent)
     }
 
     /// Send a train of padding of `bytes` at once, two packets at least, whose arrivals read the
-    /// path's slowest hop (`TwccSender::take_train`), once the pacer admits its first packet: the
-    /// rest leave with it whatever its credit, since a train cut short or paced reads the pacer.
-    /// Whether it went.
+    /// path's slowest hop (`TwccSender::take_train`), once the pacer admits its first packet, or
+    /// `ahead` of what the pacer holds: the rest leave with it whatever its credit, since a train
+    /// cut short or paced reads the pacer. Whether it went.
     pub fn send_train(
         &mut self,
         bytes: usize,
+        ahead: bool,
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> bool {
-        let Some((_, first, packets)) = self.pad(bytes, true, transport, now) else {
+        let Some((_, first, packets)) = self.pad(bytes, Some(ahead), transport, now) else {
             return false;
         };
         transport.twcc().train_sent(first, packets, now);
@@ -901,11 +902,12 @@ impl RtpSender {
     }
 
     /// Resend the padding's sources until `budget` bytes are out or the pacer admits no more, or
-    /// as a `train`: the bytes sent, the first one's transport-wide number, and how many.
+    /// as a `train`, with `Some(true)` ahead of what the pacer holds: the bytes sent, the first
+    /// one's transport-wide number, and how many.
     fn pad(
         &mut self,
         budget: usize,
-        train: bool,
+        train: Option<bool>,
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> Option<(usize, u16, u16)> {
@@ -914,11 +916,11 @@ impl RtpSender {
             return None;
         }
         let (mut sent, mut first, mut packets) = (0, None, 0);
-        while sent < budget || (train && packets < 2) {
+        while sent < budget || (train.is_some() && packets < 2) {
             let original = &self.padding_sources[self.padding_next % self.padding_sources.len()];
             let size = original.payload.len() + 2;
-            if !(train && packets > 0) && !transport.padding_room(size + PADDING_HEADER_BYTES, now)
-            {
+            let goes = train.is_some_and(|ahead| ahead || packets > 0);
+            if !goes && !transport.padding_room(size + PADDING_HEADER_BYTES, now) {
                 break;
             }
             self.padding_next = self.padding_next.wrapping_add(1);
