@@ -69,6 +69,7 @@ use super::reference::{Reference, ReferenceSlots, SlotPlan, SlotRefresh};
 use super::session::{
     HostFrame, PeakOffset, Pending, PlaneLayout, Planes, Quality, RateSettings, encode_threads,
 };
+use super::sps::SRGB_TRANSFER;
 use crate::CaptureSettings;
 
 /// The lowest quantizer level the real-time mode runs at. Below three the library faults, and
@@ -333,7 +334,7 @@ impl SvtAv1Encoder {
             cfg.encoder_bit_depth = self.planes.bit_depth;
             cfg.encoder_color_format = EB_YUV420;
             cfg.color_primaries = EB_CICP_CP_BT_709;
-            cfg.transfer_characteristics = 1;
+            cfg.transfer_characteristics = SRGB_TRANSFER.into();
             cfg.matrix_coefficients = 1;
             cfg.color_range = 0;
             cfg.intra_refresh_type = 2;

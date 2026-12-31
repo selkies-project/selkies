@@ -687,7 +687,7 @@ mod x265 {
                 ("fps", format!("{}/{}", rate.fps.num, rate.fps.den)),
                 ("range", if i444 { "full" } else { "limited" }.into()),
                 ("colorprim", "bt709".into()),
-                ("transfer", "bt709".into()),
+                ("transfer", "iec61966-2-1".into()),
                 ("colormatrix", "bt709".into()),
                 ("keyint", "-1".into()),
                 ("scenecut", "0".into()),
@@ -995,6 +995,7 @@ mod kvazaar {
 
     use codec_sys::kvazaar::*;
 
+    use super::super::sps::SRGB_TRANSFER;
     use super::*;
 
     pub struct Backend {
@@ -1107,7 +1108,7 @@ mod kvazaar {
                 cfg.framerate_denom = rate.fps.den as i32;
                 cfg.vui.fullrange = 0;
                 cfg.vui.colorprim = 1;
-                cfg.vui.transfer = 1;
+                cfg.vui.transfer = SRGB_TRANSFER as i8;
                 cfg.vui.colormatrix = 1;
             }
             let mut options: Vec<(&str, String)> = vec![

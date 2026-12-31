@@ -1494,6 +1494,7 @@ mod hardware_tests {
             decoder.color_tags(),
             Some(ColorTags {
                 matrix: signal.matrix,
+                transfer: signal.transfer,
                 full_range: signal.full_range
             }),
             "the decoder reads a different signal than the session declares"

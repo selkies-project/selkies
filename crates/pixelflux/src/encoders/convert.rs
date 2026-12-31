@@ -42,7 +42,7 @@ use yuv::{
 /// session's own buffers, padded for a library's); the chroma planes are `width` wide for 4:4:4
 /// or `width / 2` for 4:2:0. `full_range` selects the signal range, **Full** for the 4:4:4
 /// stream x264 and x265 declare and **Limited** for everything else. The matrix is **BT.709**,
-/// whose primaries and transfer the sRGB desktop source already carries, unless `bt601` marks a
+/// whose primaries the sRGB desktop source already carries, unless `bt601` marks a
 /// codec whose bitstream can name no other matrix (VP8). Every encoder declares the matrix it
 /// was fed. The `yuv` crate converts in its **Fast** mode.
 #[allow(clippy::too_many_arguments)]

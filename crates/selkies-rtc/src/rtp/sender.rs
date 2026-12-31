@@ -205,13 +205,13 @@ pub const PADDING_HEADER_BYTES: usize = 64;
 
 /// The color signal a stream was converted with, as the ITU-T H.273 codes the RTP
 /// color-space header extension carries, for the two codecs whose bitstream cannot state
-/// it: BT.709 primaries, transfer, and matrix at limited range, with the BT.601 matrix for
+/// it: BT.709 primaries and matrix and the sRGB transfer at limited range, with the BT.601 matrix for
 /// VP8, which is held to the only one a keyframe header's single color-space bit can name.
 /// H.264, H.265, and AV1 are left to their own headers, which carry the range as well.
 pub fn rtp_color_space(codec: Codec) -> Option<(u8, u8, u8, u8)> {
     match codec {
-        Codec::Vp8 => Some((1, 1, 6, 1)),
-        Codec::Vp9 => Some((1, 1, 1, 1)),
+        Codec::Vp8 => Some((1, 13, 6, 1)),
+        Codec::Vp9 => Some((1, 13, 1, 1)),
         _ => None,
     }
 }

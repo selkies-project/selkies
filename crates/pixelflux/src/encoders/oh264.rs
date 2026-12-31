@@ -27,7 +27,7 @@ use crate::encoders::reference::Reference;
 use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange,
-    RateControlMode, UsageType, VuiConfig,
+    RateControlMode, TransferCharacteristics, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
 
@@ -133,7 +133,7 @@ impl Openh264Encoder {
     ///
     /// 3. **Base config** (shared by both rate modes): camera usage with long-term references
     ///    (`refs`), low complexity, an effectively infinite intra period, a VUI declaring the conversion
-    ///    (BT.709 primaries, transfer, and matrix at limited range; without it a WebRTC receiver
+    ///    (BT.709 primaries and matrix and the sRGB transfer at limited range; without it a WebRTC receiver
     ///    infers the range from the SDP profile and can display the picture visibly darker), and
     ///    the thread count. Frame skip is **enabled** so the rate controller can actually hold
     ///    the target bitrate — skip-less bitrate control is only approximate. A skipped frame is not encoded
@@ -246,7 +246,7 @@ impl Openh264Encoder {
             .background_detection(false)
             .debug(settings.debug_logging)
             .intra_frame_period(IntraFramePeriod::from_num_frames(INFINITE_INTRA_PERIOD))
-            .vui(VuiConfig::bt709())
+            .vui(VuiConfig::bt709().transfer_characteristics(TransferCharacteristics::Srgb))
             .num_threads(threads);
         let config = if settings.video_cbr_mode {
             let min_qp = settings.video_min_qp.clamp(1, 51) as u8;

@@ -8,8 +8,8 @@ use crate::encoders::bits::timing_fields;
 use crate::encoders::codec::{FRAME_DELTA, FRAME_KEY, parse_video_type};
 use crate::encoders::sps::fixtures::{VCE_SPS, assert_no_reorder};
 use crate::encoders::sps::{
-    ColorSignal, h264_frame_num_range, h264_max_num_ref_frames, h264_reorder, h264_timing,
-    read_color,
+    ColorSignal, SRGB_TRANSFER, h264_frame_num_range, h264_max_num_ref_frames, h264_reorder,
+    h264_timing, read_color,
 };
 
 const W: i32 = 320;
@@ -1392,6 +1392,11 @@ fn the_video_processor_is_told_the_declared_color() {
             );
             assert_eq!(p.input_color_properties.colour_primaries, 1);
             assert_eq!(
+                p.input_color_properties.transfer_characteristics,
+                p.output_color_properties.transfer_characteristics,
+                "no driver is asked for another curve"
+            );
+            assert_eq!(
                 p.output_color_properties.color_range,
                 VA_SOURCE_RANGE_REDUCED as u8
             );
@@ -1440,7 +1445,8 @@ fn holds(bytes: &[u8], fields: &[(u32, u32)]) -> bool {
 /// what it asks the video processor for alike: i965's BT.601, at limited range on Sandy Bridge
 /// and full range on later parts, and BT.709 at limited range on every other driver. iHD stays at
 /// BT.709 even where its vendor string names a part i965 also drives, which a check of the part
-/// alone would miss: iHD's own string names none. VP8 and VP9 keep their color on i965.
+/// alone would miss: iHD's own string names none. VP8 and VP9 keep their color on i965. The
+/// headers name the sRGB transfer on every driver.
 #[test]
 fn a_session_declares_the_color_its_driver_converts_to() {
     for (vendor, matrix, full) in [
@@ -1496,11 +1502,12 @@ fn a_session_declares_the_color_its_driver_converts_to() {
                     "{what}"
                 );
                 let (range, code) = ((1, u32::from(full)), (8, u32::from(matrix)));
+                let transfer = (8, u32::from(SRGB_TRANSFER));
                 let fields = match codec {
                     Codec::H264 | Codec::H265 => {
-                        vec![(3, 5), range, (1, 1), (8, 1), (8, 1), code]
+                        vec![(3, 5), range, (1, 1), (8, 1), transfer, code]
                     }
-                    Codec::Av1 => vec![(1, 1), (8, 1), (8, 1), code, range],
+                    Codec::Av1 => vec![(1, 1), (8, 1), transfer, code, range],
                     _ => return,
                 };
                 let (_, sequence) = d

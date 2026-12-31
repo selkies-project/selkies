@@ -30,7 +30,7 @@ use super::reference::{Invalidation, ReferenceWindow};
 #[cfg(feature = "gpl")]
 use super::session::PeakOffset;
 #[cfg(feature = "gpl")]
-use super::sps::{WideFrameNum, h264_frame_num_range};
+use super::sps::{SRGB_TRANSFER, WideFrameNum, h264_frame_num_range};
 use crate::CaptureSettings;
 use crate::geometry::{Physical, Rectangle};
 use crate::ledger::{BlockLedger, RefinePace, RefreshPace};
@@ -341,8 +341,8 @@ impl H264EncoderWrapper {
     ///      binds the rate factor rises, up to 51, so content the cap starves overshoots it
     ///      rather than freezes. A `vbv_kbit` or `bitrate_kbps` of 0 leaves it uncapped.
     /// 4. **Color**: I444 at full range or I420 at limited range, a VUI declaring that range
-    ///    with the BT.709 primaries, transfer, and matrix the sRGB source and the conversion
-    ///    carry, and the matching `high444` / `baseline` profile.
+    ///    with the BT.709 primaries and matrix and the sRGB transfer the source and the
+    ///    conversion carry, and the matching `high444` / `baseline` profile.
     /// 5. **Coding tools**: CABAC and the 8x8 transform are disabled, matching the low-latency
     ///    baseline profile — CAVLC entropy coding with no 8x8 DCT — for minimal encode cost.
     ///    Motion search is the uneven multi-hexagon one over 64 pixels in place of `ultrafast`'s
@@ -542,7 +542,7 @@ impl H264EncoderWrapper {
             param.i_bitdepth = bit_depth as i32;
             param.vui.b_fullrange = if is_i444 { 1 } else { 0 };
             param.vui.i_colorprim = 1;
-            param.vui.i_transfer = 1;
+            param.vui.i_transfer = i32::from(SRGB_TRANSFER);
             param.vui.i_colmatrix = 1;
 
             let profile = CString::new(match (is_i444, bit_depth > 8) {
@@ -4323,8 +4323,8 @@ mod qp_bound_sweep {
             .collect()
     }
 
-    /// The x264 stream declares the signal its input was converted with: the BT.709 matrix in
-    /// both chroma formats, at full range for I444 and limited for I420.
+    /// The x264 stream declares the signal its input was converted with: the BT.709 matrix and
+    /// the sRGB transfer in both chroma formats, at full range for I444 and limited for I420.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_declares_the_conversion_matrix() {
@@ -4352,6 +4352,7 @@ mod qp_bound_sweep {
                 .expect("an SPS");
             let declared = read_color(sps).map(|s| ColorTags {
                 matrix: s.matrix,
+                transfer: s.transfer,
                 full_range: s.full_range,
             });
             assert_eq!(declared, Some(want), "i444={i444}");
