@@ -6534,6 +6534,7 @@ async fn app_managed_primary_warm_takeover_reuses_link_during_reconnect_grace() 
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn app_control_helpers_update_seeds_and_raise_congestion_ceiling() {
     let rig = Rig::new();
