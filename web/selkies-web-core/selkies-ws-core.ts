@@ -93,7 +93,7 @@
  * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
- * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
+ * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `requestKeyframe`, `audioDeviceSelected`,
  * `gamepadControl`, `requestFullscreen`, `command`, `touchinput:trackpad`,
  * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
  * answered with `pagePong` (lib/page-ping.ts), and
@@ -6976,6 +6976,10 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       if (message.value && typeof message.value === 'object' && websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send(`apps,${JSON.stringify(message.value)}`);
       }
+      break;
+    case 'requestKeyframe':
+      if (!isSharedMode && !isVideoPipelineActive) break;
+      requestKeyframe();
       break;
     case 'touchinput:trackpad':
       if (window.webrtcInput && typeof window.webrtcInput.setTrackpadMode === 'function') {

@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Statisk Forbedring Burst-billeder ({frames}):",
  "sections.video.paintoverCrfLabel": "Statisk Forbedring CRF ({crf}):",
  "sections.video.rateControlLabel": "Encoderens hastigheds­kontrol­tilstand",
+ "sections.video.refreshVideoButton": "Opdater video",
+ "sections.video.refreshVideoTitle": "Anmod om et nyt nøglebillede",
  "sections.video.streamingModeDetails": "Turbo-tilstand deaktiverer al VNC-logik og koder alle billeder som en traditionel video-encoder.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10-bit Farve",

@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Số khung hình liên tiếp Cải thiện vùng tĩnh ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF Cải thiện vùng tĩnh ({crf}):",
  "sections.video.rateControlLabel": "Chế độ điều khiển tốc độ bộ mã hóa",
+ "sections.video.refreshVideoButton": "Làm mới video",
+ "sections.video.refreshVideoTitle": "Yêu cầu khung hình chính mới",
  "sections.video.streamingModeDetails": "Chế độ Turbo tắt tất cả logic VNC và mã hóa tất cả các khung hình như một bộ mã hóa video truyền thống.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "Màu 10-bit",

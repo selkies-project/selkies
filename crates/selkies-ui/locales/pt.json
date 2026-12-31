@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Quadros de Rajada de Melhoria de Estáticos ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF de Melhoria de Estáticos ({crf}):",
  "sections.video.rateControlLabel": "Modo de Controle de Taxa do Codificador",
+ "sections.video.refreshVideoButton": "Atualizar vídeo",
+ "sections.video.refreshVideoTitle": "Solicitar um novo quadro-chave",
  "sections.video.streamingModeDetails": "O modo Turbo desativa toda a lógica VNC e codifica todos os quadros como um codificador de vídeo tradicional.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "Cor de 10 bits",

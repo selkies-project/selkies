@@ -436,6 +436,7 @@ pub static SUITES: &[Suite] = &[
             "play-key",
             "drag-canceled",
             "stats-match-display",
+            "refresh-video",
             "dialog-keys",
             "hidden-sidebar-keys",
             "hidden-toolbar-keys",

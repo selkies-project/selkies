@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Statik İyileştirme Seri Kare Sayısı ({frames}):",
  "sections.video.paintoverCrfLabel": "Statik İyileştirme CRF ({crf}):",
  "sections.video.rateControlLabel": "Kodlayıcı Hız Kontrol Modu",
+ "sections.video.refreshVideoButton": "Videoyu yenile",
+ "sections.video.refreshVideoTitle": "Yeni bir ana kare iste",
  "sections.video.streamingModeDetails": "Turbo modu, tüm VNC mantığını devre dışı bırakır ve tüm kareleri geleneksel bir video kodlayıcı gibi kodlar.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10 Bit Renk",

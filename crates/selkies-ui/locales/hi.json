@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "स्थिर छवि सुधार बर्स्ट फ़्रेम ({frames}):",
  "sections.video.paintoverCrfLabel": "स्थिर छवि सुधार CRF ({crf}):",
  "sections.video.rateControlLabel": "एन्कोडर दर नियंत्रण मोड",
+ "sections.video.refreshVideoButton": "वीडियो रीफ़्रेश करें",
+ "sections.video.refreshVideoTitle": "नया कीफ़्रेम अनुरोध करें",
  "sections.video.streamingModeDetails": "टर्बो मोड सभी VNC लॉजिक को अक्षम कर देता है और सभी फ्रेम को एक पारंपरिक वीडियो एन्कोडर की तरह एन्कोड करता है।",
  "sections.video.streamingModeLabel": "टर्बो",
  "sections.video.tenBitLabel": "10-बिट रंग",

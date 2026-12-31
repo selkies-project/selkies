@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Paint-Over Burst Frames ({frames}):",
  "sections.video.paintoverCrfLabel": "Paint-Overs CRF ({crf}):",
  "sections.video.rateControlLabel": "Encoder Rate Control Mode",
+ "sections.video.refreshVideoButton": "Refresh video",
+ "sections.video.refreshVideoTitle": "Request a fresh key frame",
  "sections.video.streamingModeDetails": "Turbo mode disables all VNC logic and encodes all frames like a traditional video encoder.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10-bit Color",

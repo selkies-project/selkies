@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Fotogrammi Burst Miglioramento Statico ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF Miglioramento Statico ({crf}):",
  "sections.video.rateControlLabel": "Modalità Controllo Bitrate dell'Encoder",
+ "sections.video.refreshVideoButton": "Aggiorna video",
+ "sections.video.refreshVideoTitle": "Richiedi un nuovo fotogramma chiave",
  "sections.video.streamingModeDetails": "La modalità Turbo disabilita tutta la logica VNC e codifica tutti i fotogrammi come un codificatore video tradizionale.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "Colore a 10 bit",
