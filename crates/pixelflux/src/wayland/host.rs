@@ -2861,7 +2861,8 @@ impl StreamAssignment {
 
 /// Which portal stream backs each output rank: the stream announcing the output's position,
 /// else the one announcing its logical size when that is unambiguous, else the stream at the
-/// same index (a backend that sends no geometry lists monitors in its output order). With a
+/// same index (a backend that sends no geometry lists monitors in its output order), then an
+/// unassigned stream without a position. With a
 /// single stream, every unmatched rank shares it: the portal can share fewer monitors than
 /// the host has, and the consent dialog's one stream is the display the client asked for, so
 /// without this the captured output reports "the portal shares no stream for it" even though
@@ -2898,6 +2899,18 @@ fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> StreamAssig
             *slot = Some(rank);
             owners[rank] = Some(rank);
             taken[rank] = true;
+        }
+    }
+    for (rank, slot) in per_rank.iter_mut().enumerate() {
+        if slot.is_none()
+            && let Some(i) = streams
+                .iter()
+                .enumerate()
+                .position(|(i, stream)| !taken[i] && stream.position.is_none())
+        {
+            *slot = Some(i);
+            owners[i] = Some(rank);
+            taken[i] = true;
         }
     }
     if streams.len() == 1 {
@@ -5104,6 +5117,39 @@ mod tests {
             consume_size(false, true, (2560, 1304), None),
             ((2560, 1304), false)
         );
+    }
+
+    /// An unlocated stream still fills an output after another stream matched out of order.
+    #[test]
+    fn unlocated_stream_fills_a_rank_after_an_out_of_order_match() {
+        let streams = [
+            PortalStream {
+                node_id: 10,
+                position: None,
+                size: None,
+                source_type: None,
+            },
+            PortalStream {
+                node_id: 11,
+                position: Some((0, 0)),
+                size: None,
+                source_type: None,
+            },
+        ];
+        let geoms = [
+            OutputGeom {
+                pos: (0, 0),
+                ..OutputGeom::default()
+            },
+            OutputGeom {
+                pos: (1920, 0),
+                ..OutputGeom::default()
+            },
+        ];
+        let assignment = assign_streams(&streams, &geoms);
+        assert_eq!(assignment.per_rank, [Some(1), Some(0)]);
+        assert_eq!(assignment.owner_rank(0), Some(1));
+        assert_eq!(assignment.owner_rank(1), Some(0));
     }
 
     /// A lone portal stream filling an unmatched rank still aims by the output it came from,
