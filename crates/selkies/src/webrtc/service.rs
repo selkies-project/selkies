@@ -1352,8 +1352,17 @@ impl WebRtcService {
         let consumers = self.consumer_flags("primary");
         let video_wanted = consumers.iter().any(|(v, _)| !v) || consumers.is_empty();
         let audio_wanted = consumers.iter().any(|(_, a)| !a) || consumers.is_empty();
+        // The service ended while this waited: what it has stopped stays so.
+        if self.st.lock().shutdown {
+            return;
+        }
         if let Err(e) = pipeline.start(video_wanted, audio_wanted).await {
             error!(target: "webrtc", "Primary pipeline did not start: {e}");
+            return;
+        }
+        // It ended as the start took its turn, and may have found nothing to stop.
+        if self.st.lock().shutdown {
+            pipeline.stop().await;
             return;
         }
         self.settle_primary_consumers().await;

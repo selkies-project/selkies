@@ -1416,14 +1416,56 @@ async fn lifecycle_a_controller_gone_while_its_media_starts_leaves_none_running(
         let engine = engine.clone();
         async move { engine.start_media_early("c1").await }
     });
-    while host.started.lock().is_empty() {
-        tokio::task::yield_now().await;
-    }
+    media_starting(&host).await;
     engine.stop_rtc_connection("c1", "controller").await;
     host.stopped.lock().clear();
     hold.notify_one();
     early.await.unwrap();
     assert_eq!(*host.stopped.lock(), ["primary"]);
+}
+
+/// Wait until the host was asked to start a display's media.
+async fn media_starting(host: &RecordingHost) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.started.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the media's start");
+}
+
+#[tokio::test]
+async fn lifecycle_a_peer_that_connects_and_goes_before_its_turn_starts_no_media() {
+    let (engine, host) = engine_rig();
+    start(&engine, "c1", ClientType::Controller, "primary").await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *host.held.lock() = Some(hold.clone());
+    let answered = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.start_media_early("c1").await }
+    });
+    media_starting(&host).await;
+    let connected = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine.on_connection_state("c1", PeerState::Connected).await;
+        }
+    });
+    // The key frame it asks for comes right before its turn.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.key_frames.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the connection");
+    engine.stop_rtc_connection("c1", "controller").await;
+    *host.held.lock() = None;
+    hold.notify_one();
+    answered.await.unwrap();
+    connected.await.unwrap();
+    assert_eq!(*host.started.lock(), ["primary"]);
 }
 
 #[tokio::test]
@@ -2588,6 +2630,26 @@ async fn media_size_holds_a_first_capture_for_its_page() {
     assert!(started(&rig));
     assert!((0.25..1.0).contains(&waited), "{waited}");
     rig.service.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_waiting_for_a_size_does_not_start_once_the_service_ended() {
+    let rig = Rig::new(
+        (1920, 1080),
+        Timings {
+            primary_size_wait_s: 0.3,
+            ..quick()
+        },
+    );
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("c1", ClientType::Controller, "primary").await;
+    let service = rig.service.clone();
+    let waiting = tokio::spawn(async move { service.start_primary_media().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.service.shutdown().await;
+    waiting.await.unwrap();
+    assert!(!started(&rig), "{:?}", rig.steps());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

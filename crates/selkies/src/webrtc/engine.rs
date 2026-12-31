@@ -456,7 +456,7 @@ pub struct RtcEngine {
     /// senders already ride the display's graph, so the display stays consumed.
     starting: Mutex<HashMap<String, String>>,
     /// Held while a display's media starts: a controller's answer starts it and its connection asks
-    /// for it again, which has to find it running and not half open.
+    /// for it again, which has to find it running and not half open (`start_media`).
     media_start: tokio::sync::Mutex<()>,
     pub(crate) displays: Mutex<HashMap<String, Arc<DisplayGraph>>>,
     pub(crate) last_cursor: Mutex<Option<Json>>,
@@ -1249,10 +1249,7 @@ impl RtcEngine {
                 if healed && let Some(channel) = &channel {
                     self.host().data_healed(peer_id, channel);
                 }
-                {
-                    let _one = self.media_start.lock().await;
-                    self.host().start_display_media(&display).await;
-                }
+                self.start_media(peer_id).await;
                 info!(target: "webrtc", "Peer connection established for {peer_id} ({}).", client_type.as_str());
             }
             PeerState::Closed => {
@@ -1307,16 +1304,24 @@ impl RtcEngine {
 
     /// Start the media of a controller's display once its answer has settled the codecs: opening a
     /// capture and an encoder takes as long as ICE and DTLS do over a relay, and what is coded
-    /// before the peer connects is dropped, a key frame following as it does. A controller gone
-    /// meanwhile leaves nothing running behind it.
+    /// before the peer connects is dropped, a key frame following as it does.
     pub(crate) async fn start_media_early(self: &Arc<Self>, peer_id: &str) {
+        let controls = self
+            .peers
+            .lock()
+            .get(peer_id)
+            .is_some_and(|p| p.client_type == ClientType::Controller);
+        if controls {
+            self.start_media(peer_id).await;
+        }
+    }
+
+    /// Start the media of a peer's display, in turn. A peer gone before its turn starts nothing,
+    /// and one gone meanwhile leaves nothing running behind it.
+    async fn start_media(self: &Arc<Self>, peer_id: &str) {
         let _one = self.media_start.lock().await;
-        let display = {
-            let peers = self.peers.lock();
-            match peers.get(peer_id) {
-                Some(p) if p.client_type == ClientType::Controller => p.display_id.clone(),
-                _ => return,
-            }
+        let Some(display) = self.peers.lock().get(peer_id).map(|p| p.display_id.clone()) else {
+            return;
         };
         let host = self.host();
         host.start_display_media(&display).await;
