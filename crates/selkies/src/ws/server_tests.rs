@@ -550,6 +550,37 @@ async fn a_still_tile_goes_in_parts_to_a_page_that_joins_them() {
     assert_eq!(whole, still_message(&tile));
 }
 
+#[tokio::test]
+async fn unchanged_still_tiles_behind_a_change_stay_off_the_socket() {
+    use pixelflux::sink::StillUpdate;
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    owner.say("_stillparts,1").await;
+    owner.say("_still,1").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let tile = |stamp, y| StillUpdate::Tile {
+        stamp,
+        width: 1280,
+        height: 720,
+        rect: [0, y, 64, 16],
+        png: vec![7; 100],
+        more: false,
+    };
+    let reset = StillUpdate::Reset {
+        stamp: 1,
+        width: 1280,
+        height: 720,
+    };
+    capture.deliver_still(vec![reset]);
+    capture.deliver_still(vec![tile(2, 0), tile(3, 16)]);
+    settle().await;
+    let sent = owner.binaries();
+    let parts: Vec<&Bytes> = sent.iter().filter(|b| b[..2] == [0x08, 4]).collect();
+    assert_eq!(parts.len(), 1, "{sent:?}");
+    assert_eq!(parts[0][3..], still_message(&tile(2, 0))[..]);
+}
+
 /// A page's relay asks for its key frame at the first delta after the page connected, which can be
 /// before the page's `_still,1`: the tiles that start over with that key frame pass the page by, so
 /// they are asked for again as it joins the display, or the next page's would clear its own.

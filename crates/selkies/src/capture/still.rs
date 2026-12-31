@@ -15,7 +15,7 @@
 //! again, the rest of that tile can be dropped, even if its edges are still on screen. A page
 //! that joins no parts takes whole tiles, each once it took the one before.
 //!
-//! A page joining parts, caught up before a change, can take an optional group of
+//! A page joining parts over WebRTC, caught up before a change, can take an optional group of
 //! unchanged PNGs after it ([`distribute`]). The change keeps its own end. The extra tiles
 //! only go while nothing else waits, nor from the clear of a change until that change's own
 //! tiles went: those come 300 ms later, and find the path free. One that a change reaches is
@@ -124,7 +124,8 @@ fn end_message(stamp: u32) -> Bytes {
 }
 
 /// Hand `updates` to `pages`, each with its message, through `send`. Tiles behind the end of a
-/// change are unchanged ones, for the pages alone that join parts and were caught up before it.
+/// change are unchanged ones, for the pages alone that join parts and were caught up before it,
+/// where `queue` gives theirs.
 pub(crate) fn distribute<T>(
     pages: &[T],
     updates: &[StillUpdate],

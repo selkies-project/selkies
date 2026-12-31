@@ -4315,10 +4315,12 @@ impl WsService {
         for client in &clients {
             client.still_tiles.follow(display_id);
         }
+        // No unchanged tiles here: they share the socket with the video, whose control takes them for
+        // a slow path and holds the frames of the next edits to it.
         crate::capture::still::distribute(
             &clients,
             updates,
-            |client| Some(&client.still_tiles),
+            |_| None,
             |client, update, message| {
                 if client.still_tiles.take(update, message) {
                     let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
