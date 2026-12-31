@@ -18,12 +18,14 @@
 //! row goes past that, and what falls past it the page asks for again; [`Spare`] is what the
 //! blocks to come carry on top for it.
 //!
-//! The arithmetic is exclusive-or for addition and multiplication modulo x^8+x^4+x^3+x^2+1
-//! (0x11D). [`crate::join`] rebuilds, and the page's `lib/webtransport-repair.ts`.
+//! The arithmetic is `field`'s. [`crate::join`] rebuilds, and the page's
+//! `lib/webtransport-repair.ts`.
 
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::field::{add_multiple, inverse};
 
 /// The most data shards of one block, which with its parity stays under GF(2^8)'s 256.
 pub const BLOCK_MAX: usize = 160;
@@ -39,53 +41,10 @@ pub const PLACE_AT: usize = 13;
 /// The first byte of a datagram that carries a shard rather than a message.
 pub const OPCODE_SHARD: u8 = 0x0A;
 
-/// Powers and logarithms of GF(2^8).
-struct Field {
-    exp: [u8; 512],
-    log: [u8; 256],
-}
-
-const FIELD: Field = {
-    let mut exp = [0; 512];
-    let mut log = [0; 256];
-    let mut x: u16 = 1;
-    let mut i = 0;
-    while i < 255 {
-        exp[i] = x as u8;
-        exp[i + 255] = x as u8;
-        log[x as usize] = i as u8;
-        x <<= 1;
-        if x & 0x100 != 0 {
-            x ^= 0x11D;
-        }
-        i += 1;
-    }
-    Field { exp, log }
-};
-
-pub(crate) fn inverse(a: u8) -> u8 {
-    FIELD.exp[255 - usize::from(FIELD.log[usize::from(a)])]
-}
-
 /// What data shard `data` counts toward parity shard `parity`: 1 / (x + y), x and y apart.
 pub(crate) fn coefficient(parity: usize, data: usize) -> u8 {
     let x = (BLOCK_MAX + parity) as u8;
     inverse(x ^ data as u8)
-}
-
-/// A shard times each power of two, one after the other: every multiple of it is a sum of these,
-/// so what one shard adds to all the parity of its block costs one pass over it for each power
-/// and exclusive-ors.
-fn doublings(shard: &[u8], out: &mut [u8]) {
-    let size = out.len() / 8;
-    out[..size].fill(0);
-    out[..shard.len()].copy_from_slice(shard);
-    for bit in 1..8 {
-        let (done, rest) = out.split_at_mut(bit * size);
-        for (to, from) in rest[..size].iter_mut().zip(&done[(bit - 1) * size..]) {
-            *to = (from << 1) ^ (0x1D & (from >> 7).wrapping_neg());
-        }
-    }
 }
 
 /// How a message of `len` bytes is cut for datagrams that carry `room` bytes of it.
@@ -219,7 +178,6 @@ pub fn shards(
 ) -> Vec<Bytes> {
     let cut = Cut::new(data.len(), room);
     let mut out = Vec::new();
-    let mut powers = vec![0; 8 * cut.shard];
     let part = |i: usize| {
         let from = (i * cut.shard).min(data.len());
         &data[from..(from + cut.shard).min(data.len())]
@@ -252,16 +210,9 @@ pub fn shards(
         for one in &mut parity {
             one.resize(start + cut.shard, 0);
         }
-        for (place, i) in range.enumerate().filter(|_| extra > 0) {
-            doublings(part(i), &mut powers);
-            for (p, one) in parity.iter_mut().enumerate() {
-                let factor = coefficient(p, place);
-                let ones = powers.chunks_exact(cut.shard).enumerate();
-                for (_, power) in ones.filter(|(bit, _)| factor >> bit & 1 == 1) {
-                    for (to, from) in one[start..].iter_mut().zip(power) {
-                        *to ^= from;
-                    }
-                }
+        for (p, one) in parity.iter_mut().enumerate() {
+            for (place, i) in range.clone().enumerate() {
+                add_multiple(&mut one[start..], part(i), coefficient(p, place));
             }
         }
         out.extend(parity.into_iter().map(BytesMut::freeze));

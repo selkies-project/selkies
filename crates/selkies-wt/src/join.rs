@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use crate::field::{add_multiple, inverse, scale};
 use crate::repair::{BLOCK_MAX, OPCODE_SHARD, PARITY_MAX, PLACE_AT, SHARD_HEADER, coefficient};
 
 /// How long a shard may run behind those sent after it before it counts as lost.
@@ -371,36 +372,6 @@ fn finish(message: &Message) -> Option<Bytes> {
     Some(out.into())
 }
 
-/// Multiply every byte by `factor`, through the table of its multiples.
-fn multiples(factor: u8) -> [u8; 256] {
-    let mut powers = [0; 8];
-    let mut power = factor;
-    for slot in &mut powers {
-        *slot = power;
-        power = (power << 1) ^ (0x1D & (power >> 7).wrapping_neg());
-    }
-    let mut out = [0; 256];
-    for (byte, to) in out.iter_mut().enumerate() {
-        for (bit, power) in powers.iter().enumerate() {
-            if byte >> bit & 1 == 1 {
-                *to ^= power;
-            }
-        }
-    }
-    out
-}
-
-/// Add `factor` times `from` to `to`; `from` may be shorter, its rest zeros.
-fn add(to: &mut [u8], from: &[u8], factor: u8) {
-    if factor == 0 {
-        return;
-    }
-    let by = multiples(factor);
-    for (to, from) in to.iter_mut().zip(from) {
-        *to ^= by[usize::from(*from)];
-    }
-}
-
 /// Fill in a block's lost data shards from as many of its parity shards; whether they were enough.
 fn rebuild(data: &mut [Option<Bytes>], parity: &[(usize, Bytes)]) -> bool {
     let lost: Vec<usize> = (0..data.len()).filter(|i| data[*i].is_none()).collect();
@@ -423,7 +394,7 @@ fn rebuild(data: &mut [Option<Bytes>], parity: &[(usize, Bytes)]) -> bool {
             sum.resize(size, 0);
             for (place, shard) in data.iter().enumerate() {
                 if let Some(shard) = shard {
-                    add(&mut sum, shard, coefficient(*number, place));
+                    add_multiple(&mut sum, shard, coefficient(*number, place));
                 }
             }
             (
@@ -441,16 +412,15 @@ fn rebuild(data: &mut [Option<Bytes>], parity: &[(usize, Bytes)]) -> bool {
         };
         rows.swap(i, pivot);
         let (of, sum) = &mut rows[i];
-        let by = multiples(crate::repair::inverse(of[i]));
-        for byte in of.iter_mut().chain(sum.iter_mut()) {
-            *byte = by[usize::from(*byte)];
-        }
+        let by = inverse(of[i]);
+        scale(of, by);
+        scale(sum, by);
         let (of, sum) = std::mem::take(&mut rows[i]);
         for (at, row) in rows.iter_mut().enumerate() {
             if at != i {
                 let factor = row.0[i];
-                add(&mut row.0, &of, factor);
-                add(&mut row.1, &sum, factor);
+                add_multiple(&mut row.0, &of, factor);
+                add_multiple(&mut row.1, &sum, factor);
             }
         }
         rows[i] = (of, sum);

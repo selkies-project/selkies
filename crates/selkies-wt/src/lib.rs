@@ -12,6 +12,7 @@
 //! the times are the caller's. The page has the receiving half in
 //! `web/selkies-web-core/lib/webtransport-repair.ts` and `webtransport-socket.ts`.
 
+mod field;
 pub mod frame;
 pub mod join;
 pub mod order;
