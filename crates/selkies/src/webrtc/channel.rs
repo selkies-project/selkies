@@ -272,11 +272,15 @@ impl ChannelTx {
                     }
                     continue;
                 }
-                let Some(tile) = tiles.tile() else {
-                    continue;
-                };
                 channel.settle(STILL_DRAIN_TIMEOUT).await;
-                channel.send_binary(tile);
+                if !channel.is_open() {
+                    return;
+                }
+                if !tiles.parts()
+                    && let Some(tile) = tiles.tile()
+                {
+                    channel.send_binary(tile);
+                }
             }
         });
         true
@@ -329,6 +333,14 @@ impl ChannelTx {
         {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// The queue of a page that asked for still tiles.
+    pub fn still_queue(&self) -> Option<&StillTiles> {
+        self.still
+            .0
+            .load(Ordering::Relaxed)
+            .then_some(&self.still.1)
     }
 
     /// One still update toward a page laying them over its video, as `message`: a tile to the

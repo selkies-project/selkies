@@ -73,7 +73,6 @@ use crate::ws::link::{
 };
 use crate::ws::protocol::{
     BULK_DRAIN_TIMEOUT_S, ClientSettings, WS_BULK_BACKLOG_BYTES, WS_BULK_BACKLOG_POLL_S, fps_label,
-    still_message,
 };
 use crate::ws::relay::{
     PageHolds, RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES,
@@ -4316,14 +4315,16 @@ impl WsService {
         for client in &clients {
             client.still_tiles.follow(display_id);
         }
-        for update in updates {
-            let message = still_message(update);
-            for client in &clients {
-                if client.still_tiles.take(update, &message) {
+        crate::capture::still::distribute(
+            &clients,
+            updates,
+            |client| Some(&client.still_tiles),
+            |client, update, message| {
+                if client.still_tiles.take(update, message) {
                     let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
                 }
-            }
-        }
+            },
+        );
     }
 
     /// Write a page's still tiles until its socket closes: to one that joins parts, as parts

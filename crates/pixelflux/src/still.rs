@@ -17,7 +17,9 @@
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
 //! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
 //! first time the whole frame, then only what changed. A refresh compressing past its byte limit is
-//! skipped and its region left to the video until it changes again. Damage cancels a refresh
+//! skipped. The smallest PNGs of the last such refresh are kept within one MiB. A later change
+//! can pay for the rest of the picture out of the same byte limit. Its tiles close their own
+//! group first, then the unchanged PNGs close a second group. Damage cancels a refresh
 //! and brings all its tiles back for another try. If that retry is too large, the worker tries
 //! the change alone when it fits in one tile, using the pixels it already has. Where the GPU holds the
 //! frames, the rectangle is read back in bands, one a render tick that changed nothing
@@ -210,12 +212,46 @@ impl Drop for StillRead {
 /// A refresh's tiles: where each lies in the frame, and its PNG.
 type Encoded = Vec<(Rectangle<i32, Physical>, Vec<u8>)>;
 
+/// A page that followed a restart still needs clears for its old tiles. A new page
+/// only holds the blocks sent since that restart.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Coverage {
+    #[default]
+    Missing,
+    Previous,
+    Current,
+}
+
+/// The last rejected refresh. An empty buffer still names a region that needs fresh pixels.
+struct Pending {
+    stamp: u32,
+    tiles: Encoded,
+}
+
+/// Keep the smallest PNGs first, up to one MiB. Skip a plan with more than 512 records.
+fn keep(mut tiles: Encoded) -> Encoded {
+    if tiles.len() > 512 {
+        return Vec::new();
+    }
+    let mut left = 1 << 20;
+    tiles.sort_unstable_by_key(|(r, png)| (png.len(), r.loc.y, r.loc.x));
+    for (_, png) in &mut tiles {
+        if png.len() <= left {
+            left -= png.len();
+            png.shrink_to_fit();
+        } else {
+            *png = Vec::new();
+        }
+    }
+    tiles
+}
+
 /// What a refresh came to, including any change that fit on its own.
 struct Done {
     stamp: u32,
     tiles: Option<Encoded>,
     /// Damage before collection still cancels the whole retry, even if its small change fit.
-    over_budget: bool,
+    rejected: Option<Encoded>,
 }
 
 /// A refresh in flight: the frame it was read from, its tiles, and the flag that cancels it.
@@ -232,7 +268,7 @@ pub struct StillRefresh {
     height: i32,
     cols: usize,
     dirty: Vec<bool>,
-    covered: Vec<bool>,
+    covered: Vec<Coverage>,
     /// The last frame whose damage reached each block.
     changed_at: Vec<u32>,
     stamp: u32,
@@ -242,6 +278,7 @@ pub struct StillRefresh {
     last_refresh: Option<Instant>,
     /// The frame of the first canceled refresh whose tiles we are trying again.
     retry_since: Option<u32>,
+    pending: Option<Pending>,
     in_flight: Option<InFlight>,
     /// A finished refresh taken off the worker ahead of `collect` (`settle`).
     ready: Option<Done>,
@@ -270,6 +307,7 @@ impl StillRefresh {
             last_change: Instant::now(),
             last_refresh: None,
             retry_since: None,
+            pending: None,
             in_flight: None,
             ready: None,
             worker: None,
@@ -304,6 +342,13 @@ impl StillRefresh {
             if restart {
                 // A page that follows the screen still needs a clear where it changes.
                 self.dirty.fill(true);
+                // Old coverage still needs clearing, but cannot stand in for
+                // pixels a page joining at this restart has never received.
+                for block in &mut self.covered {
+                    if *block == Coverage::Current {
+                        *block = Coverage::Previous;
+                    }
+                }
                 self.abandon();
                 out.push(StillUpdate::Restart {
                     stamp: self.stamp,
@@ -321,7 +366,7 @@ impl StillRefresh {
                 any = true;
                 self.dirty[i] = true;
                 self.changed_at[i] = self.stamp;
-                cleared[i] |= std::mem::take(&mut self.covered[i]);
+                cleared[i] |= std::mem::take(&mut self.covered[i]) != Coverage::Missing;
             }
         }
         if any {
@@ -359,12 +404,12 @@ impl StillRefresh {
     fn advance(&mut self, previous: u32, width: u16, height: u16, out: &mut Vec<StillUpdate>) {
         const STEP: u32 = 1 << 30;
         let gap = u64::from(self.stamp.wrapping_sub(previous));
+        let expired = |stamp| u64::from(previous.wrapping_sub(stamp)) + gap >= 1 << 31;
+        // Bound the interval in which the saved PNGs need a damage check.
+        self.pending.take_if(|pending| expired(pending.stamp));
         // A read left pending across a long pause would itself be ambiguous to the
         // receiver. Read those tiles again, keeping what the page already shows.
-        if let Some(job) = self
-            .in_flight
-            .take_if(|job| u64::from(previous.wrapping_sub(job.stamp)) + gap >= 1 << 31)
-        {
+        if let Some(job) = self.in_flight.take_if(|job| expired(job.stamp)) {
             job.cancel.store(true, Ordering::Relaxed);
             for tile in job.tiles {
                 self.blocks(tile).for_each(|i| self.dirty[i] = true);
@@ -401,13 +446,14 @@ impl StillRefresh {
         self.cols = in_blocks(self.width) as usize;
         let n = self.cols * in_blocks(self.height) as usize;
         self.dirty = vec![true; n];
-        self.covered = vec![false; n];
+        self.covered = vec![Coverage::Missing; n];
         self.changed_at = vec![self.stamp; n];
         self.abandon();
     }
 
     /// Give the refresh in flight up: it finishes for no one.
     fn abandon(&mut self) {
+        self.pending = None;
         self.retry_since = None;
         if let Some(job) = self.in_flight.take() {
             job.cancel.store(true, Ordering::Relaxed);
@@ -475,7 +521,7 @@ impl StillRefresh {
         let Some(job) = self.in_flight.take() else {
             return;
         };
-        if (done.tiles.is_none() || done.over_budget) && job.cancel.load(Ordering::Relaxed) {
+        if (done.tiles.is_none() || done.rejected.is_some()) && job.cancel.load(Ordering::Relaxed) {
             self.retry_since.get_or_insert(job.stamp);
             for tile in job.tiles {
                 self.blocks(tile).for_each(|i| self.dirty[i] = true);
@@ -483,18 +529,93 @@ impl StillRefresh {
             return;
         }
         self.retry_since = None;
+        if let Some(tiles) = done.rejected {
+            self.pending = (!tiles.is_empty()).then_some(Pending {
+                stamp: done.stamp,
+                tiles,
+            });
+        }
         let Some(tiles) = done.tiles else {
             return;
         };
+        let mut left = self.max_bytes;
+        if self.pending.is_some() {
+            left -= tiles.iter().map(|(_, png)| png.len()).sum::<usize>();
+        }
+        self.publish(w, h, done.stamp, tiles, out);
+        if self.pending.is_some() && done.stamp != self.stamp {
+            self.recover(w, h, left, out);
+        }
+    }
+
+    /// Keep a change's own end marker. A second group in the same turn can complete
+    /// the picture if every missing tile is still valid and the combined bytes fit.
+    fn recover(&mut self, w: u16, h: u16, mut left: usize, out: &mut Vec<StillUpdate>) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        // Planning another read may have cleared a dirty bit since this
+        // earlier read. Check for damage in (pending.stamp, now] across zero.
+        let age = self.stamp.wrapping_sub(pending.stamp);
+        let mut missing = 0;
+        // Check the largest (usually missing) tiles first.
+        let fits = pending.tiles.iter_mut().rev().all(|(rect, png)| {
+            let gaps = self
+                .blocks(*rect)
+                .filter(|&i| self.covered[i] != Coverage::Current)
+                .count();
+            if gaps == 0 {
+                *png = Vec::new();
+                return true;
+            }
+            if png.is_empty()
+                || png.len() > left
+                || self
+                    .blocks(*rect)
+                    .any(|i| self.stamp.wrapping_sub(self.changed_at[i]) < age)
+            {
+                return false;
+            }
+            missing += gaps;
+            left -= png.len();
+            true
+        });
+        // The saved rectangles are disjoint. They must fill every hole, including
+        // any left outside this refresh by an earlier rejection.
+        if !fits
+            || self.dirty.contains(&true)
+            || self
+                .covered
+                .iter()
+                .filter(|&&c| c != Coverage::Current)
+                .count()
+                != missing
+        {
+            self.pending = Some(pending);
+            return;
+        }
+        pending.tiles.retain(|(_, png)| !png.is_empty());
+        if pending.tiles.is_empty() {
+            return;
+        }
+        pending
+            .tiles
+            .sort_unstable_by_key(|(r, _)| (r.loc.y, r.loc.x));
+        self.publish(w, h, self.stamp, pending.tiles, out);
+    }
+
+    fn publish(&mut self, w: u16, h: u16, stamp: u32, tiles: Encoded, out: &mut Vec<StillUpdate>) {
         for (rect, png) in tiles {
             let blocks: Vec<usize> = self.blocks(rect).collect();
             if blocks.iter().any(|&i| self.dirty[i]) {
                 blocks.iter().for_each(|&i| self.dirty[i] = true);
                 continue;
             }
-            blocks.iter().for_each(|&i| self.covered[i] = true);
+            blocks
+                .iter()
+                .for_each(|&i| self.covered[i] = Coverage::Current);
             out.push(StillUpdate::Tile {
-                stamp: done.stamp,
+                stamp,
                 width: w,
                 height: h,
                 rect: [
@@ -677,15 +798,19 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                 } else {
                     Err(Skip::Unavailable)
                 };
-                let over_budget = matches!(result, Err(Skip::OverBudget));
                 let mut r = job.rect;
-                let tiles = if over_budget && let Some(tile) = change {
-                    job.tiles.clear();
-                    job.tiles.push(tile);
-                    r = tile;
-                    encode(&job, max_bytes).ok()
-                } else {
-                    result.ok()
+                let (tiles, rejected) = match result {
+                    Err(Skip::OverBudget(tiles)) => {
+                        let saved = keep(tiles);
+                        let small = change.and_then(|tile| {
+                            job.tiles.clear();
+                            job.tiles.push(tile);
+                            r = tile;
+                            encode(&job, max_bytes).ok()
+                        });
+                        (small, Some(saved))
+                    }
+                    other => (other.ok(), None),
                 };
                 match &tiles {
                     Some(t) => crate::log::debug!(
@@ -706,7 +831,7 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                         r.loc.y,
                         if job.cancel.load(Ordering::Relaxed) {
                             "the picture changed under it"
-                        } else if over_budget {
+                        } else if rejected.is_some() {
                             "past its bound"
                         } else {
                             "could not read or encode it"
@@ -717,7 +842,7 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                     .send(Done {
                         stamp: job.stamp,
                         tiles,
-                        over_budget,
+                        rejected,
                     })
                     .is_err()
                 {
@@ -804,7 +929,7 @@ fn tile_png(w: usize, h: usize, data: &[u8], palette: Option<&[u8]>) -> Option<V
 #[derive(Debug)]
 enum Skip {
     Unavailable,
-    OverBudget,
+    OverBudget(Encoded),
 }
 
 /// A job's tiles as PNGs, subject to the combined limit on the final files.
@@ -862,7 +987,7 @@ fn encode(job: &Job, max_bytes: usize) -> Result<Encoded, Skip> {
         .filter(|_| !job.cancel.load(Ordering::Relaxed))
         .ok_or(Skip::Unavailable)?;
     if tiles.iter().map(|(_, p)| p.len()).sum::<usize>() > max_bytes {
-        return Err(Skip::OverBudget);
+        return Err(Skip::OverBudget(tiles));
     }
     Ok(tiles)
 }
@@ -1003,7 +1128,7 @@ mod tests {
             }
             let bytes = encoded.iter().map(|(_, png)| png.len()).sum::<usize>();
             assert!(encode(&job, bytes).is_ok());
-            assert!(matches!(encode(&job, bytes - 1), Err(Skip::OverBudget)));
+            assert!(matches!(encode(&job, bytes - 1), Err(Skip::OverBudget(_))));
             job.cancel.store(true, Ordering::Relaxed);
             assert!(matches!(encode(&job, bytes), Err(Skip::Unavailable)));
         }
@@ -1063,7 +1188,7 @@ mod tests {
         assert_eq!(encoded[0].1[25], 2);
         assert!(matches!(
             encode(&job, encoded[0].1.len() - 1),
-            Err(Skip::OverBudget)
+            Err(Skip::OverBudget(_))
         ));
     }
 
@@ -1426,6 +1551,157 @@ mod tests {
             updates.last(),
             Some(StillUpdate::Tile { more: false, .. })
         ));
+    }
+
+    /// Seven noisy bands exceed one MiB. The eighth is a flat background.
+    fn rejected() -> (StillRefresh, Vec<u8>, Instant) {
+        let mut frame = noise(1024, 512);
+        frame[448 * 1024 * 4..].fill(42);
+        let mut still = StillRefresh::with_max_mib(1);
+        let t = Instant::now();
+        still.frame(1024, 512, None, None, false, t);
+        let t = t + STILL_AFTER;
+        still.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        still.settle();
+        assert!(still.frame(1024, 512, Some(&[]), None, false, t).is_empty());
+        assert!(!still.wants_pixels(t + REFRESH_EVERY));
+        (still, frame, t)
+    }
+
+    #[test]
+    fn a_recovered_background_follows_the_change_without_taking_another_turn() {
+        let (mut s, mut frame, t) = rejected();
+        frame[..384 * 4096].fill(0);
+        frame[447 * 4096] ^= 255;
+        frame[448 * 4096 - 4] ^= 255;
+        let changes = [
+            rect(0, 0, 1024, 384),
+            rect(0, 447, 1, 1),
+            rect(1023, 447, 1, 1),
+        ];
+        s.frame(1024, 512, Some(&changes), None, false, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        let updates = s.frame(1024, 512, Some(&[]), None, false, t);
+        let rects = tiles_of(&updates, &frame, 1024);
+        assert_eq!(area(&rects), 1024 * 512);
+        assert_eq!(rects.last(), Some(&[0, 448, 1024, 64]));
+        let mut ends = Vec::new();
+        let mut bytes = 0;
+        for update in updates {
+            let StillUpdate::Tile {
+                stamp, png, more, ..
+            } = update
+            else {
+                panic!()
+            };
+            bytes += png.len();
+            if !more {
+                ends.push(stamp);
+            }
+        }
+        assert!(bytes <= 1 << 20);
+        let [first, last] = ends[..] else {
+            panic!("expected the change and its background to end separately");
+        };
+        assert!((1..(1 << 31)).contains(&last.wrapping_sub(first)));
+        let t = t + REFRESH_EVERY;
+        assert!(s.frame(1024, 512, Some(&[]), None, false, t).is_empty());
+        assert!(!s.wants_pixels(t));
+        let t = t + Duration::from_millis(1);
+        let clear = s.frame(1024, 512, Some(&[rect(10, 511, 1, 1)]), None, false, t);
+        assert!(
+            matches!(&clear[..], [StillUpdate::Clear { rects, .. }] if rects == &[[0, 496, 16, 16]])
+        );
+        assert!(s.wants_pixels(t + STILL_AFTER));
+    }
+
+    #[test]
+    fn a_second_rejection_must_account_for_gaps_the_first_one_left() {
+        let (mut s, mut frame, mut t) = rejected();
+        let mut change = |first: usize, last: usize, flat: usize| {
+            frame[flat * 4096..last * 4096].fill(0);
+            let damage = rect(0, first as i32, 1024, (last - first) as i32);
+            s.frame(1024, 512, Some(&[damage]), None, false, t);
+            t += REFRESH_EVERY;
+            s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+            s.settle();
+            let updates = s.frame(1024, 512, Some(&[]), None, false, t);
+            tiles_of(&updates, &frame, 1024)
+        };
+
+        // Six noisy bands still exceed one MiB. The seventh can be saved,
+        // but the eighth was only in the first, now discarded, refresh.
+        assert!(change(0, 448, 384).is_empty());
+        assert_eq!(area(&change(0, 384, 0)), 1024 * 384);
+        assert_eq!(
+            change(448, 512, 448),
+            [[0, 448, 1024, 64], [0, 384, 1024, 64]]
+        );
+    }
+
+    #[test]
+    fn only_damage_since_the_saved_read_counts_across_zero() {
+        for (read, damage, valid) in [
+            (0, u32::MAX, true),
+            (u32::MAX, u32::MAX, true),
+            (u32::MAX, 0, false),
+        ] {
+            let mut s = StillRefresh::default();
+            s.restart(16, 16);
+            s.stamp = 1;
+            s.anchor = read;
+            s.dirty[0] = false;
+            s.changed_at[0] = damage;
+            s.pending = Some(Pending {
+                stamp: read,
+                tiles: vec![(rect(0, 0, 16, 16), vec![42])],
+            });
+            let mut out = Vec::new();
+            s.advance(read, 16, 16, &mut out);
+            s.recover(16, 16, 1, &mut out);
+            assert_eq!(out.len(), usize::from(valid));
+            assert_eq!(s.covered[0] == Coverage::Current, valid);
+        }
+    }
+
+    #[test]
+    fn a_pause_expires_saved_pixels_even_if_the_gap_wraps() {
+        let mut s = StillRefresh {
+            stamp: 1,
+            pending: Some(Pending {
+                stamp: 0,
+                tiles: vec![(rect(0, 0, 16, 16), vec![42])],
+            }),
+            ..StillRefresh::default()
+        };
+        s.advance(2, 16, 16, &mut Vec::new());
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn a_partial_change_keeps_its_own_pixels_and_invalidates_the_saved_band() {
+        let (mut s, mut frame, t) = rejected();
+        frame[480 * 4096] ^= 255;
+        s.frame(1024, 512, Some(&[rect(0, 480, 1, 1)]), None, false, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        let block = s.frame(1024, 512, Some(&[]), None, false, t);
+        assert_eq!(tiles_of(&block, &frame, 1024), [[0, 480, 16, 16]]);
+        frame[..448 * 4096].fill(0);
+        s.frame(1024, 512, Some(&[rect(0, 0, 1024, 448)]), None, false, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        let first = s.frame(1024, 512, Some(&[]), None, false, t);
+        assert_eq!(area(&tiles_of(&first, &frame, 1024)), 1024 * 448);
+        assert!(
+            s.frame(1024, 512, Some(&[]), None, false, t + REFRESH_EVERY)
+                .is_empty()
+        );
+        assert!(!s.wants_pixels(t + REFRESH_EVERY));
     }
 
     #[test]
