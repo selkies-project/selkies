@@ -4181,6 +4181,27 @@ fn composited_target(
         .ok_or_else(|| "no composited buffer".to_string())
 }
 
+/// Copies `region` of `target` into a buffer to map. Smithay leaves a framebuffer it copied from
+/// with no buffer to read, and keeps one framebuffer per dmabuf, so a blit from the same target
+/// would copy nothing from then on, without an error.
+fn copy_target(
+    renderer: &mut GlesRenderer,
+    target: &smithay::backend::renderer::gles::GlesTarget<'_>,
+    region: Rectangle<i32, smithay::utils::Buffer>,
+    format: Fourcc,
+) -> Result<
+    smithay::backend::renderer::gles::GlesMapping,
+    smithay::backend::renderer::gles::GlesError,
+> {
+    use smithay::backend::renderer::gles::ffi;
+    let mapping = renderer.copy_framebuffer(target, region, format);
+    if selects_read_buffer(renderer) {
+        // SAFETY: the copy left the target's framebuffer bound, and nothing ran in between.
+        renderer.with_context(|gl| unsafe { gl.ReadBuffer(ffi::COLOR_ATTACHMENT0) })?;
+    }
+    mapping
+}
+
 /// Complete parked ext-image-copy-capture frames for this output from the frame the
 /// render pass just produced. A dmabuf target is filled by one GPU blit from the
 /// composited buffer (`composited_target`); an shm target by one readback (GLES) or one
@@ -4243,12 +4264,8 @@ fn service_copy_frames(
                     let fb = renderer
                         .bind(&mut composited)
                         .map_err(|e| format!("{e:?}"))?;
-                    let mapping = renderer
-                        .copy_framebuffer(
-                            &fb,
-                            Rectangle::new((0, 0).into(), (width, height).into()),
-                            Fourcc::Argb8888,
-                        )
+                    let full = Rectangle::new((0, 0).into(), (width, height).into());
+                    let mapping = copy_target(renderer, &fb, full, Fourcc::Argb8888)
                         .map_err(|e| format!("{e:?}"))?;
                     let data = renderer
                         .map_texture(&mapping)
@@ -9810,5 +9827,69 @@ mod target_bind_fallback_tests {
         let (deliver, encode) = teardown_capture(&mut cap);
         assert!(deliver.is_none());
         encode.expect("the readback encode thread").join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod copied_target_tests {
+    //! A target a capture client's copy was read from stays readable: for the screenshots and
+    //! the stream's own readback, and for the next client's blit.
+    use super::*;
+    use smithay::backend::renderer::{Blit as _, Offscreen as _, TextureFilter, gles::GlesTexture};
+
+    const W: i32 = 64;
+    const H: i32 = 32;
+
+    fn texture(renderer: &mut GlesRenderer, color: [f32; 4]) -> GlesTexture {
+        let mut texture: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (W, H).into())
+            .expect("a texture");
+        let mut target = renderer.bind(&mut texture).expect("a target");
+        let mut frame = renderer
+            .render(&mut target, (W, H).into(), Transform::Normal)
+            .expect("a frame");
+        let full = Rectangle::from_size((W, H).into());
+        frame.clear(color.into(), &[full]).expect("a clear");
+        let _ = frame.finish().expect("a finished frame");
+        drop(target);
+        texture
+    }
+
+    #[test]
+    #[ignore = "needs a GPU's render node"]
+    fn a_copied_target_is_read_and_blitted_again() {
+        let node = std::env::var_os("PIXELFLUX_TEST_RENDER_NODE")
+            .map_or_else(|| "/dev/dri/renderD128".into(), std::path::PathBuf::from);
+        let (_gbm, mut renderer) = gpu_render_init(&node).expect("a renderer");
+        let renderer = &mut renderer;
+        let mut red = texture(renderer, [1.0, 0.0, 0.0, 1.0]);
+        let mut blue = texture(renderer, [0.0, 0.0, 1.0, 1.0]);
+        let mut red = renderer.bind(&mut red).expect("the source");
+        let mut blue = renderer.bind(&mut blue).expect("the client's buffer");
+        let mut pixels = vec![0; (W * H * 4) as usize];
+        let is_red = |pixels: &[u8]| pixels.chunks(4).all(|p| p == [255, 0, 0, 255]);
+
+        // As a client's copy through smithay alone leaves it
+        let region = Rectangle::from_size((W, H).into());
+        renderer
+            .copy_framebuffer(&red, region, Fourcc::Abgr8888)
+            .expect("a copy");
+        assert_eq!(
+            read_back_rgba_result(renderer, &mut red, W, H, &mut pixels, true),
+            Ok(())
+        );
+        assert!(is_red(&pixels), "the readback after a copy");
+
+        copy_target(renderer, &red, region, Fourcc::Abgr8888).expect("a copy");
+        let full = Rectangle::from_size((W, H).into());
+        let _ = renderer
+            .blit(&red, &mut blue, full, full, TextureFilter::Linear)
+            .expect("a blit");
+        pixels.fill(0);
+        assert_eq!(
+            read_back_rgba_result(renderer, &mut blue, W, H, &mut pixels, true),
+            Ok(())
+        );
+        assert!(is_red(&pixels), "the blit after a copy");
     }
 }
