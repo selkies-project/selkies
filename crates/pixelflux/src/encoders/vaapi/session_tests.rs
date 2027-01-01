@@ -1152,10 +1152,20 @@ fn hevc_on_gen9_ihd_disables_cross_slice_loop_filtering() {
         driver.vendor = vendor;
         driver.entrypoints = vec![entrypoint];
         if !block_sizes {
-            driver.attributes.retain(|a| {
-                a.0 != VAConfigAttribEncHEVCBlockSizes && a.0 != VAConfigAttribEncHEVCFeatures
-            });
+            driver
+                .attributes
+                .retain(|a| a.0 != VAConfigAttribEncHEVCBlockSizes);
         }
+        let sao = driver
+            .attributes
+            .iter()
+            .find_map(|a| {
+                (a.0 == VAConfigAttribEncHEVCFeatures).then(|| {
+                    let f = VAConfigAttribValEncHEVCFeatures { value: a.1 };
+                    unsafe { f.bits.sao() != 0 }
+                })
+            })
+            .unwrap_or(false);
         mock::reset(driver);
         let mut enc = session(Codec::H265, true);
         let case = format!("{vendor:?} {entrypoint} block_sizes={block_sizes}");
@@ -1229,7 +1239,9 @@ fn hevc_on_gen9_ihd_disables_cross_slice_loop_filtering() {
                 let ctbs = (W as u32).div_ceil(ctu) * (H as u32).div_ceil(ctu);
                 let addr_bits = 32 - (ctbs - 1).leading_zeros();
                 for (i, rbsp) in headers.iter().enumerate() {
-                    let stop = rbsp.len() * 8 - 1 - rbsp.last().unwrap().trailing_zeros() as usize;
+                    let stop = rbsp.len() * 8
+                        - 1
+                        - usize::try_from(rbsp.last().unwrap().trailing_zeros()).unwrap();
                     let mut r = Reader {
                         bytes: rbsp,
                         pos: 0,
@@ -1253,7 +1265,7 @@ fn hevc_on_gen9_ihd_disables_cross_slice_loop_filtering() {
                             r.u(1);
                         }
                     }
-                    if block_sizes {
+                    if sao {
                         r.u(2);
                     }
                     if t > 0 {

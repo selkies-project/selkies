@@ -516,10 +516,8 @@ impl Device {
     /// `VAConfigAttribEncHEVCBlockSizes`) hardcodes `SliceLoopFilterAcrossSlicesEnabledFlag = 0`
     /// in its PAK slice state (`MhwVdboxHcpInterfaceG9` and `MhwVdboxHcpInterfaceG9Kbl`), so
     /// its reconstructed DPB never filters across slice edges regardless of what the PPS or slice
-    /// parameters ask for (4,035,711 of 13,824,000 sampled pixels apart at up to 35 levels on
-    /// Comet Lake UHD `[8086:9b41]` with `iHD 26.1.2` when enabled; 0 of 13,824,000 when
-    /// disabled). On Gen11+ (`VAEntrypointEncSliceLP`, and `VAEntrypointEncSlice` reporting
-    /// block sizes) and other drivers, filtering across slice edges matches the PPS.
+    /// parameters ask for. On Gen11+ (`VAEntrypointEncSliceLP`, and `VAEntrypointEncSlice`
+    /// reporting block sizes) and other drivers, filtering across slice edges matches the PPS.
     fn hevc_loop_filter_across_slices(
         &self,
         entrypoint: VAEntrypoint,
