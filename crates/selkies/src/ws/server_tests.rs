@@ -609,6 +609,54 @@ async fn a_page_joining_behind_its_relays_key_frame_is_sent_the_still_tiles_agai
     );
 }
 
+/// A page that follows the still screen is not reset when the tiles start over, as it holds them all:
+/// one whose browser took the canvas they lay on says so, and is sent all of them again with no key
+/// frame, a viewer once a second.
+#[tokio::test]
+async fn a_page_that_lost_its_still_tiles_is_sent_them_again_without_a_key_frame() {
+    use pixelflux::sink::StillUpdate;
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    owner.say("_still,1").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let (width, height) = (1280, 720);
+    capture.deliver_still(vec![StillUpdate::Reset {
+        stamp: 1,
+        width,
+        height,
+    }]);
+    let restart = |stamp| StillUpdate::Restart {
+        stamp,
+        width,
+        height,
+    };
+    capture.deliver_still(vec![restart(2)]);
+    settle().await;
+    let key_frames = capture.count("idr");
+    let told =
+        |page: &RigPage, update: &StillUpdate| page.binaries().contains(&still_message(update));
+    assert!(!told(&owner, &restart(2)), "the page holds its tiles");
+    owner.say("_still,lost").await;
+    capture.deliver_still(vec![restart(3)]);
+    settle().await;
+    assert_eq!(
+        (capture.count("idr"), capture.count("still")),
+        (key_frames, 1)
+    );
+    assert!(told(&owner, &restart(3)), "{:?}", owner.binaries());
+
+    let mut viewer = rig.viewer().await;
+    viewer.say("SETTINGS,{}").await;
+    viewer.say("_still,lost").await;
+    assert_eq!(capture.count("still"), 1, "it lays none over its video");
+    viewer.say("_still,1").await;
+    for _ in 0..3 {
+        viewer.say("_still,lost").await;
+    }
+    assert_eq!(capture.count("still"), 2);
+}
+
 /// The bytes of the binary messages a page was sent: its count, having got them all.
 fn counted(page: &RigPage) -> u64 {
     page.binaries().iter().map(|b| b.len() as u64).sum()

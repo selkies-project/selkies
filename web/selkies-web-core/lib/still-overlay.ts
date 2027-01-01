@@ -66,11 +66,17 @@
  * only about a frame later. A page whose policy refuses `blob:` images still
  * draws the bitmap.
  *
+ * Tiles drawn on a canvas whose context the browser took back are gone, and
+ * the page says `_still,lost`, upon which the server sends a reset and all of
+ * them again; the video under them shows alone until then.
+ *
  * Where tiles decode as bitmaps, consecutive small identical ones of a refresh
  * share one, which closes after its last draw; each position honors its own
  * clears.
  * @module
  */
+
+import { anewCanvas, isLost2d, mendLostCanvas } from './lost-canvas.ts';
 
 /** Side of the square blocks the server counts tiles and clears in, in frame pixels. */
 const BLOCK = 16;
@@ -119,9 +125,11 @@ function samePNG(saved: Uint8Array, png: Uint8Array): boolean {
  * core may present the stream on, topmost first.
  * @param sinks The sinks, read again at every placement.
  * @param bitmaps Whether tiles decode as `ImageBitmap`s, which Chromium decodes at once; elsewhere as `<img>`s.
+ * @param tell Tells the server that the tiles are lost (`_still,lost`).
  * @returns The overlay.
  */
-export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
+export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean,
+  tell: () => void = (): void => {}): StillOverlay {
   const isFirefox = navigator.userAgent.includes('Firefox/');
   let last: TileDecode | null = null;
   let key: Uint8Array | undefined;
@@ -163,7 +171,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     else remaining?.set(decoded, count - 1);
     return false;
   };
-  const canvas = document.createElement('canvas');
+  let canvas = document.createElement('canvas');
   canvas.id = 'stillOverlay';
   canvas.width = 0;
   canvas.height = 0;
@@ -321,8 +329,27 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
       canvas.width = frameWidth;
       canvas.height = frameHeight;
     }
-    ctx ??= canvas.getContext('2d');
+    if (!ctx) {
+      ctx = canvas.getContext('2d');
+      mendLostCanvas(canvas, () => isLost2d(ctx), lose, (): void => {
+        const fresh = anewCanvas(canvas);
+        canvas.replaceWith(fresh);
+        canvas = fresh;
+        ctx = null;
+        lose();
+      });
+    }
     return ctx;
+  };
+
+  /** Forgets every tile, those still decoding too, and has them sent again where there were any. */
+  const lose = (): void => {
+    if (heldCount === 0) return;
+    generation++;
+    held.fill(0);
+    heldCount = 0;
+    place();
+    tell();
   };
 
   /**

@@ -1686,6 +1686,16 @@ impl RtcEngine {
             }
             return;
         }
+        if msg == "_still,lost" {
+            if let Some(channel) = channel {
+                // The browser took the canvas they lay on, and the video under it is whole.
+                channel.miss_still();
+                if self.peer_recovery_taken(peer_id, "still") {
+                    self.host().request_still(&self.display_of(peer_id));
+                }
+            }
+            return;
+        }
         if let Some(n) = msg.strip_prefix("_sent,") {
             if let (Ok(n), Some(channel)) = (n.parse::<u64>(), channel) {
                 channel.send_text(format!("_sent,{n}"));

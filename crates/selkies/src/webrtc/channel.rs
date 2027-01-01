@@ -16,7 +16,8 @@
 //! `_still,1` is sent the still screen's updates as binary messages (`ws::protocol::still_message`,
 //! which the WebSockets transport carries as they are): a clear or a reset at once, a tile in
 //! parts that leave the path room where it sent `_stillparts,1` first, else once the peer
-//! acknowledged everything the channel sent before it (`send_still`).
+//! acknowledged everything the channel sent before it (`send_still`), and all of them again where it
+//! says it lost them (`_still,lost`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;

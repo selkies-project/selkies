@@ -37,7 +37,7 @@
 //! a shared viewer too, which sends no `SETTINGS`. Its first word stands for the connection, since
 //! each change may restart the capture every page hears.
 //!
-//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1`,
+//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1`, `_still,lost`,
 //! `_audio,` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
@@ -807,6 +807,11 @@ impl Connection {
             if self.client.set_still() {
                 tokio::spawn(self.service.clone().run_still_tiles(self.client.clone()));
             }
+            return Flow::Continue(());
+        }
+        if message == "_still,lost" {
+            self.service
+                .send_still_again(&self.client, &self.shown_display());
             return Flow::Continue(());
         }
         if let Some(takes) = message.strip_prefix("_audio,") {

@@ -25,6 +25,8 @@
  * @module
  */
 
+import { isLost2d } from '../../../selkies-web-core/lib/lost-canvas.ts';
+
 /** Stride in bytes of one packed `UiInstance` (`5 x [f32; 4]`). */
 export const UI_INSTANCE_BYTES = 80;
 
@@ -353,7 +355,6 @@ function fitCanvas(
 export class InterfacePicture {
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
-  private readonly onContextRestored: () => void;
   private readonly textures = new Map<number, WebGLTexture>();
   private readonly textureSizes = new Map<number, { width: number; height: number }>();
   private readonly floatScratch = new DataView(new ArrayBuffer(4));
@@ -375,8 +376,7 @@ export class InterfacePicture {
   private hadContent = false;
   private vboCapacityBytes = 0;
 
-  private readonly handleContextLost = (event: Event): void => {
-    event.preventDefault();
+  private readonly handleContextLost = (): void => {
     this.contextLost = true;
     this.program = null;
     this.vao = null;
@@ -389,20 +389,21 @@ export class InterfacePicture {
   };
 
   private readonly handleContextRestored = (): void => {
-    this.contextLost = false;
-    this.initPipeline();
-    this.onContextRestored();
+    try {
+      this.initPipeline();
+      this.contextLost = false;
+    } catch (err) {
+      console.warn('[selkies-ui] the graphics card came back without its shaders:', err);
+    }
   };
 
   /**
    * Creates a WebGL 2 renderer bound to `canvas`.
    * @param canvas Overlay canvas element.
-   * @param onContextRestored Callback fired after GPU context restoration so textures can re-upload.
    * @throws When WebGL 2 context creation or shader compilation fails.
    */
-  constructor(canvas: HTMLCanvasElement, onContextRestored: () => void) {
+  constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.onContextRestored = onContextRestored;
     const gl = canvas.getContext('webgl2', WEBGL2_OPTIONS);
     if (!gl) throw new Error('WebGL 2 context unavailable');
     this.gl = gl;
@@ -588,6 +589,11 @@ export class InterfacePicture {
     if (scissorEnabled) gl.disable(gl.SCISSOR_TEST);
     gl.bindVertexArray(null);
     this.hadContent = true;
+  }
+
+  /** Whether the context is away, or came back unfit to draw with; its textures are gone either way. */
+  lost(): boolean {
+    return this.contextLost || this.gl.isContextLost();
   }
 
   /** Releases WebGL resources and detaches context listeners. */
@@ -810,6 +816,11 @@ export class CpuPicture {
     this.imageData.data.set(rgbaBytes.byteLength === expected ? rgbaBytes : rgbaBytes.subarray(0, expected));
     this.ctx.putImageData(this.imageData, 0, 0);
     this.hadContent = true;
+  }
+
+  /** Whether the context is away. */
+  lost(): boolean {
+    return isLost2d(this.ctx);
   }
 
   /** Releases cached pixel buffers. */

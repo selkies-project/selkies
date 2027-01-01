@@ -42,7 +42,12 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 /** Which tile covers each pixel of the canvas, by the tag its bitmap carries. */
 let owner: (string | null)[] = [];
 let width = 0;
+/** What the canvas' context is told of, and whether it is lost. */
+const events = new EventTarget();
+let lost = false;
+let told = 0;
 const canvas = {
+    addEventListener: events.addEventListener.bind(events), removeEventListener: events.removeEventListener.bind(events),
     id: '', style: { display: '', cssText: '' }, parentElement: null as unknown,
     get width(): number { return width; },
     set width(w: number) { width = w; owner = []; },
@@ -55,7 +60,9 @@ const at = (x: number, y: number): string | null => owner[y * width + x] ?? null
 let draws = 0;
 const context = {
     clearRect: (x: number, y: number, w: number, h: number): void => { paint(x, y, w, h, null); },
+    isContextLost: (): boolean => lost,
     drawImage: (bitmap: { tag: string; width: number; height: number }, x: number, y: number): void => {
+        if (lost) return;
         draws++;
         paint(x, y, bitmap.width, bitmap.height, bitmap.tag);
     },
@@ -81,7 +88,7 @@ let sinkShown = true;
 class VideoStandIn {}
 Object.assign(globalThis, {
     HTMLVideoElement: VideoStandIn,
-    document: { createElement: () => canvas },
+    document: { createElement: () => canvas, hidden: false, addEventListener: (): void => {} },
     getComputedStyle: () => ({ display: sinkShown ? 'block' : 'none', objectFit: 'contain', imageRendering: 'pixelated' }),
     ResizeObserver: class { observe(): void {} disconnect(): void {} },
     MutationObserver: class { observe(): void {} disconnect(): void {} },
@@ -98,7 +105,7 @@ Object.assign(globalThis, {
     }),
 });
 
-const overlay = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+const overlay = createStillOverlay(() => [standIn<HTMLElement>(sink)], true, () => { told++; });
 
 /** A `0x08` message: kind, stamp, the frame's size, then rectangles, then a tile's stand-in PNG. */
 function message(kind: number, stamp: number, frame: [number, number], rects: number[][], png = ''): ArrayBuffer {
@@ -482,5 +489,26 @@ overlay.receive(tile(max, 0, 0, 16, 16, 'stale'));
 await land();
 check('without a reset the first stamp can be high and the next clear can wrap',
     first === 'first' && at(0, 0) === null);
+
+overlay.reset();
+overlay.receive(tile(10, 0, 0, 16, 16, 'shown'));
+await land();
+overlay.receive(tile(11, 16, 0, 16, 16, 'decoding'));
+lost = true;
+owner = [];
+events.dispatchEvent(new Event('contextlost', { cancelable: true }));
+const before0 = told;
+lost = false;
+events.dispatchEvent(new Event('contextrestored'));
+await land();
+check('a canvas that got its context back holds no tile of before, is hidden, and has the server told',
+    before0 === 0 && told === 1 && at(0, 0) === null && at(16, 0) === null && canvas.style.cssText.includes('display:none'), [before0, told, canvas.style.cssText]);
+overlay.receive(message(2, 12, FRAME, []));
+overlay.receive(tile(12, 0, 0, 16, 16, 'again'));
+await land();
+check('and shows those sent after', at(0, 0) === 'again' && canvas.style.cssText.includes('display:block'), at(0, 0));
+overlay.receive(message(2, 13, FRAME, []));
+events.dispatchEvent(new Event('contextrestored'));
+check('one that held none says nothing', told === 1, told);
 
 process.exit(failed ? 1 : 0);

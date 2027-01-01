@@ -155,6 +155,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/decode_pace_audit.ts", "unit", 120),
     suite("tools/path_silence_audit.ts", "unit", 120),
     suite("tools/worker_canvas_audit.ts", "unit", 120),
+    suite("tools/lost_canvas_audit.ts", "unit", 120),
     suite("tools/worker_decoder_feed_audit.ts", "unit", 120),
     suite("tools/color_range_audit.ts", "unit", 120),
     Suite {
@@ -707,6 +708,19 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/cursor_scaling.spec.ts", "e2e", 300),
+    Suite {
+        path: "e2e/lost_canvas.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &[
+            "websockets",
+            "webrtc",
+            "jpeg",
+            "interface-chromium",
+            "interface-webkit",
+        ],
+        name: None,
+    },
     suite("e2e/geometry.spec.ts", "e2e", 300),
     suite("e2e/pen.spec.ts", "e2e", 300),
     Suite {

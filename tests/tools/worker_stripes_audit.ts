@@ -37,8 +37,10 @@ class FakeCanvas {
   height: number;
   draws = 0;
   constructor(width = 0, height = 0) { this.width = width; this.height = height; }
+  addEventListener(): void {}
+  removeEventListener(): void {}
   getContext(): object {
-    return { drawImage: (_image: unknown, _x: number, y: number): void => {
+    return { isContextLost: (): boolean => false, drawImage: (_image: unknown, _x: number, y: number): void => {
       this.draws++;
       if (this !== screen) drawnAt.push(y);
     } };

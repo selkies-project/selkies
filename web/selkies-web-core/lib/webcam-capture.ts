@@ -1478,6 +1478,8 @@ export class WebcamCapture {
         if (!canvas) {
           canvas = document.createElement("canvas");
           ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+          // Nobody sees it: where the browser takes its context back, the next frame makes another.
+          canvas.addEventListener("contextlost", (): void => { canvas = null; }, { once: true });
         }
         if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
           canvas.width = video.videoWidth;
@@ -1830,6 +1832,8 @@ export class WebcamCapture {
         this._canvas.height = h;
       }
       this._ctx = this._canvas.getContext("2d", { alpha: false, desynchronized: true });
+      const made = this._canvas;
+      made.addEventListener("contextlost", (): void => { if (this._canvas === made) this._canvas = null; }, { once: true });
     } else if (this._canvas.width !== w || this._canvas.height !== h) {
       this._canvas.width = w;
       this._canvas.height = h;

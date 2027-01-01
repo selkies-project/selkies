@@ -828,6 +828,18 @@ impl WsService {
         }
     }
 
+    /// `_still,lost`: the browser took the canvas the page laid the still tiles on. The page is sent
+    /// every tile again, without a key frame, its video being whole.
+    pub(crate) fn send_still_again(&self, client: &Client, display_id: &str) {
+        client.still_tiles.miss();
+        if client.still()
+            && self.repair_taken(client.id, display_id, "still")
+            && let Some(capture) = self.capture_of(display_id)
+        {
+            capture.request_still();
+        }
+    }
+
     /// `REQUEST_KEYFRAME`: one request per display per 250 ms; the log line is throttled harder.
     /// A request taken has the page hold no frame in common until it holds a key frame again: it
     /// leaves before the key frame is asked for, so the key frame answering it rejoins the page.

@@ -647,7 +647,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		return (isChromiumBrand || typeof window.chrome !== 'undefined') && !isIOS && !isFirefox && !isCriOS;
 	})();
 	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
-	const stillOverlay = createStillOverlay(() => [videoElement], isChromium);
+	const stillOverlay = createStillOverlay(() => [videoElement], isChromium, () => {
+		try { webrtc?.sendDataChannelMessage('_still,lost'); } catch (_) {}
+	});
 
 	const clipboardSync = createClipboardSync({
 		isChromium,

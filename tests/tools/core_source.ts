@@ -19,6 +19,7 @@ import vm from 'node:vm';
 import { createStripeClock } from '../../web/selkies-web-core/lib/stripe-clock.ts';
 import { createChunkStamp } from '../../web/selkies-web-core/lib/chunk-stamp.ts';
 import { createFrameFit } from '../../web/selkies-web-core/lib/fit-frame.ts';
+import { mendLostCanvas } from '../../web/selkies-web-core/lib/lost-canvas.ts';
 import { createPresentMeter } from '../../web/selkies-web-core/lib/present-meter.ts';
 import { isSkiaWebKit } from '../../web/selkies-web-core/lib/util.ts';
 
@@ -93,7 +94,7 @@ export function bind(expression: string, scope: Record<string, unknown>): (...ar
 }
 
 /** Helpers a worker source splices in that its own module imports. */
-const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit };
+const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, mendLostCanvas, isSkiaWebKit };
 
 /** Module sources a worker splices in whole, by their `?raw` import name. */
 const RAW_SOURCES: Record<string, () => string> = {

@@ -40,7 +40,7 @@ import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { AppsFeed } from './apps';
 import { CoverFeed, showSentPicture } from './cover';
 import { figureEvents, report } from './figures';
-import type { CpuPicture, InterfacePicture } from './interface-picture';
+import { InterfacePicture, type CpuPicture } from './interface-picture';
 import { applyPick, deviceOf, picksOf, restoreVolume, type Session } from './session';
 import { lastSentPicture, pageTools, runPageTool } from './page-tools';
 import {
@@ -97,9 +97,9 @@ const RAF_WAKE_THRESHOLD_MS = 32;
 /** Configuration passed when constructing `CoreBridge`. */
 export interface CoreBridgeOptions {
   bridge: WasmUiBridge;
-  canvas: HTMLCanvasElement;
-  gpuPicture: InterfacePicture | null;
-  cpuPicture: CpuPicture | null;
+  /** What it is drawn on now, and by what. */
+  canvas: () => HTMLCanvasElement;
+  picture: () => InterfacePicture | CpuPicture;
   allowedShells: readonly RustShellId[];
   /** Called as the interface takes the keyboard, and as it gives it back. */
   onCaptureChange: (captured: boolean) => void;
@@ -195,10 +195,8 @@ export function resolveRustShell(
 /** Joins the interface with the page. */
 export class CoreBridge {
   private readonly bridge: WasmUiBridge;
-  private readonly canvas: HTMLCanvasElement;
-  private readonly gpuPicture: InterfacePicture | null;
-  private readonly cpuPicture: CpuPicture | null;
-  private readonly isGpu: boolean;
+  private readonly canvas: () => HTMLCanvasElement;
+  private readonly picture: () => InterfacePicture | CpuPicture;
   private readonly allowedShells: readonly RustShellId[];
   private readonly onCaptureChange: (captured: boolean) => void;
   private readonly onOpenChange: (open: boolean) => void;
@@ -247,9 +245,7 @@ export class CoreBridge {
   constructor(options: CoreBridgeOptions) {
     this.bridge = options.bridge;
     this.canvas = options.canvas;
-    this.gpuPicture = options.gpuPicture;
-    this.cpuPicture = options.cpuPicture;
-    this.isGpu = options.gpuPicture !== null;
+    this.picture = options.picture;
     this.allowedShells = options.allowedShells;
     this.onCaptureChange = options.onCaptureChange;
     this.onOpenChange = options.onOpenChange;
@@ -569,15 +565,13 @@ export class CoreBridge {
       }
       this.lastFrameAt = now;
 
-      const nextWake = this.bridge.tick(dtMs, this.isGpu);
+      const picture = this.picture();
+      const nextWake = this.bridge.tick(dtMs, picture instanceof InterfacePicture);
       this.settle();
 
       if (this.bridge.changed()) {
-        if (this.gpuPicture) {
-          this.bridge.drawGpu(this.gpuPicture);
-        } else if (this.cpuPicture) {
-          this.bridge.drawCpu(this.cpuPicture);
-        }
+        if (picture instanceof InterfacePicture) this.bridge.drawGpu(picture);
+        else this.bridge.drawCpu(picture);
       }
 
       if (this.bridge.changed() || (nextWake >= 0 && nextWake <= RAF_WAKE_THRESHOLD_MS)) {
@@ -988,9 +982,9 @@ export class CoreBridge {
     const captured = this.bridge.inputCaptured();
     if (captured === this.lastCaptured) return;
     this.lastCaptured = captured;
-    if (captured && !this.bridge.wantsTextInput()) this.canvas.focus({ preventScroll: true });
+    if (captured && !this.bridge.wantsTextInput()) this.canvas().focus({ preventScroll: true });
     // The element a screen reader knows a control by, or the field over one, may have it as well as the canvas.
-    else if (!captured && this.canvas.parentElement?.contains(document.activeElement)) focusStream();
+    else if (!captured && this.canvas().parentElement?.contains(document.activeElement)) focusStream();
     this.onCaptureChange(captured);
   }
 }

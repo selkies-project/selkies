@@ -197,6 +197,7 @@ import { createStripeClock } from './lib/stripe-clock.ts';
 import { createChunkStamp } from './lib/chunk-stamp.ts';
 import { audioPacketFor, audioReserveFor } from './lib/audio-buffer.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
+import { anewCanvas, isLost2d, mendLostCanvas } from './lib/lost-canvas.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
 import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
@@ -1308,7 +1309,9 @@ const isChromium = ((): boolean => {
   return (isChromiumBrand || hasChromeObj) && !isIOS && !isFirefox && !isCriOS;
 })();
 /** The still screen's exact pixels over whichever sink shows the stream (lib/still-overlay.ts). */
-const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement], isChromium);
+const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement], isChromium, (): void => {
+  if (websocket?.readyState === WebSocket.OPEN) websocket.send('_still,lost');
+});
 
 const clipboardSync = createClipboardSync({
     isChromium,
@@ -2967,6 +2970,7 @@ const pictures = isSkiaWebKit(navigator.userAgent, navigator.platform) ? new Pic
 const createStripeClock = ${createStripeClock.toString()};
 const createChunkStamp = ${createChunkStamp.toString()};
 const createFrameFit = ${createFrameFit.toString()};
+const mendLostCanvas = ${mendLostCanvas.toString()};
 const fitFrameToStream = createFrameFit();
 const chunkStamp = createChunkStamp();
 let stripedOn = false, wirePort = null;
@@ -2977,7 +2981,7 @@ let jpegLastRow = {}, jpegRowHeights = {}, jpegPending = 0;
 // times striped mode ended: a decode begun before the last of them still
 // counts out of jpegPending as it lands, and is never drawn.
 let jpegArrivals = 0, jpegHandedOver = -(2 ** 32), jpegEpoch = 0;
-let stripeBack = null, stripeBackCtx = null;
+let stripeBack = null, stripeBackCtx = null, unwatchStripeBack = () => {};
 let stripeGeomW = 0, stripeGeomH = 0, stripeGeomKnown = false;
 let stripePendingId = null, stripeDirty = false, stripeBottom = false;
 let settleTimer = null;
@@ -2990,17 +2994,34 @@ function closeStripeState() {
   if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
 }
 
+// Safari before it took contexts back has no word for it.
+const isLost = (context) => !!(context && context.isContextLost && context.isContextLost());
+// What the canvases held is gone with their contexts; the key frame that answers the last of them to
+// return paints both whole.
+function askAfterLoss() {
+  if (!isLost(ctx) && !isLost(stripeBackCtx)) self.postMessage({ type: 'needKeyframe', reason: 'canvas_lost' });
+}
+
+function makeStripeBack(w, h) {
+  const made = new OffscreenCanvas(w, h);
+  stripeBack = made;
+  stripeBackCtx = made.getContext('2d', { desynchronized: true, alpha: false });
+  unwatchStripeBack();
+  unwatchStripeBack = mendLostCanvas(made, () => isLost(stripeBackCtx), askAfterLoss, () => {
+    makeStripeBack(made.width, made.height);
+    askAfterLoss();
+  });
+}
+
 // Grows to cover every stripe seen; an explicit geometry change rebuilds it.
 function stripeEnsureBack(minW, minH) {
   const w = Math.max(stripeGeomW, minW), h = Math.max(stripeGeomH, minH);
   if (!(w > 0) || !(h > 0)) return false;
   if (!stripeBack) {
-    stripeBack = new OffscreenCanvas(w, h);
-    stripeBackCtx = stripeBack.getContext('2d', { desynchronized: true, alpha: false });
+    makeStripeBack(w, h);
   } else if (stripeBack.width < w || stripeBack.height < h) {
     const old = stripeBack;
-    stripeBack = new OffscreenCanvas(Math.max(old.width, w), Math.max(old.height, h));
-    stripeBackCtx = stripeBack.getContext('2d', { desynchronized: true, alpha: false });
+    makeStripeBack(Math.max(old.width, w), Math.max(old.height, h));
     try { stripeBackCtx.drawImage(old, 0, 0); } catch (err) {}
   }
   return true;
@@ -3188,6 +3209,11 @@ self.onmessage = (e) => {
   if (m.canvas) {
     oc = m.canvas;
     ctx = oc.getContext('2d', { desynchronized: true, willReadFrequently: isSkiaWebKit(navigator.userAgent, navigator.platform) });
+    // A canvas handed over is not to be had again: the page makes another, and a worker for it.
+    mendLostCanvas(oc, () => isLost(ctx), askAfterLoss, () => {
+      self.postMessage({ type: 'needKeyframe', reason: 'canvas_lost' });
+      self.postMessage({ type: 'error' });
+    });
     if (!mode) mode = 'canvas';
     return;
   }
@@ -5292,11 +5318,7 @@ const initializeUI = (): void => {
     resetCanvasStyle(initialStreamWidth, initialStreamHeight);
     console.log("Initialized UI in Auto Resolution Mode (defaulting to 1024x768 logical for now)");
   }
-  // No readback happens on this canvas, so the low-latency hint has no downside.
-  canvasContext = canvas.getContext('2d', { desynchronized: true });
-  if (!canvasContext) {
-    console.error('Failed to get 2D rendering context');
-  }
+  openStreamCanvas(canvas);
 
   playButtonElement = document.createElement('button');
   playButtonElement.id = 'playButton';
@@ -5323,6 +5345,29 @@ const initializeUI = (): void => {
       updateUIForSharedMode();
   }
 };
+
+/**
+ * Takes the context of the page's own canvas for the stream, and sees to what
+ * is on it where the browser takes that context back.
+ * @param shown The canvas, in the page.
+ */
+function openStreamCanvas(shown: HTMLCanvasElement): void {
+  canvas = shown;
+  // No readback happens on this canvas, so the low-latency hint has no downside.
+  canvasContext = shown.getContext('2d', { desynchronized: true });
+  if (!canvasContext) {
+    console.error('Failed to get 2D rendering context');
+    return;
+  }
+  /** One that waits behind a `<video>` or the worker's canvas showed nothing. */
+  const ask = (): void => { if (shown.style.display !== 'none') pictureCleared(true); };
+  mendLostCanvas(shown, () => isLost2d(shown.getContext('2d')), ask, (): void => {
+    const fresh = anewCanvas(shown);
+    shown.replaceWith(fresh);
+    openStreamCanvas(fresh);
+    ask();
+  });
+}
 
 /** Closes every stripe decoder and forgets their soft-error counts. */
 function clearAllVncStripeDecoders(): void {
@@ -5445,8 +5490,14 @@ const fitFrameToStream = createFrameFit();
 function ensureStripeBackBuffer(): CanvasRenderingContext2D | null {
   if (!canvas) return null;
   if (!stripeBackCanvas) {
-    stripeBackCanvas = document.createElement('canvas');
-    stripeBackCtx = stripeBackCanvas.getContext('2d', { desynchronized: true });
+    const made = document.createElement('canvas');
+    const ctx = made.getContext('2d', { desynchronized: true });
+    stripeBackCanvas = made;
+    stripeBackCtx = ctx;
+    mendLostCanvas(made, () => isLost2d(ctx), () => requestKeyframe(), (): void => {
+      stripeBackCanvas = null;
+      requestKeyframe();
+    });
   }
   if (stripeBackCanvas.width !== canvas.width || stripeBackCanvas.height !== canvas.height) {
     stripeBackCanvas.width = canvas.width;
@@ -5466,11 +5517,15 @@ function ensureStripeBackBuffer(): CanvasRenderingContext2D | null {
  * or createImageBitmap is unavailable, or `offscreen_worker=false`.
  */
 const STRIPE_WORKER_SRC = `
-let back = null, bctx = null;
+const mendLostCanvas = ${mendLostCanvas.toString()};
+let back = null, bctx = null, unwatch = () => {};
 function ensureBack(w, h) {
   if (!back || back.width !== w || back.height !== h) {
     back = new OffscreenCanvas(w, h);
     bctx = back.getContext('2d', { desynchronized: true, alpha: false });
+    unwatch();
+    const ask = () => { self.postMessage({ type: 'lost' }); };
+    unwatch = mendLostCanvas(back, () => !!(bctx && bctx.isContextLost && bctx.isContextLost()), ask, () => { back = null; ensureBack(w, h); ask(); });
   }
 }
 self.onmessage = (e) => {
@@ -5519,6 +5574,7 @@ function ensureStripeWorker(): boolean {
   stripeWorker.onerror = (): void => deactivateStripeWorker();
   stripeWorker.onmessage = (ev: MessageEvent<{ type: string; bitmap: ImageBitmap; at: number } | null>): void => {
     const m = ev.data;
+    if (m?.type === 'lost') requestKeyframe();
     if (!m || m.type !== 'frame') return;
     if (canvasContext && canvas && canvas.width > 0 && canvas.height > 0) {
       try { canvasContext.drawImage(m.bitmap, 0, 0); } catch (err) { /* ignore */ }

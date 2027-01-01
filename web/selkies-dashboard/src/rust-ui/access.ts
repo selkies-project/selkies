@@ -58,7 +58,7 @@ function put(element: Element, name: string, value: string): void {
 /** Keeps the elements. */
 export class SpokenInterface {
   private readonly bridge: WasmUiBridge;
-  private readonly canvas: HTMLCanvasElement;
+  private readonly canvas: () => HTMLCanvasElement;
   private readonly send: (input: WasmUiInput) => void;
   private readonly followed: (shows: (id: string) => boolean) => void;
   private readonly root: HTMLDivElement;
@@ -74,11 +74,11 @@ export class SpokenInterface {
   /**
    * Makes the elements' root, empty until the interface has something to say.
    * @param bridge The interface.
-   * @param canvas What it is drawn on.
+   * @param canvas What it is drawn on now.
    * @param send Hands it an input.
    * @param followed Told as the elements have followed, with whether one of an id is there.
    */
-  constructor(bridge: WasmUiBridge, canvas: HTMLCanvasElement, send: (input: WasmUiInput) => void,
+  constructor(bridge: WasmUiBridge, canvas: () => HTMLCanvasElement, send: (input: WasmUiInput) => void,
     followed: (shows: (id: string) => boolean) => void) {
     this.bridge = bridge;
     this.canvas = canvas;
@@ -89,7 +89,7 @@ export class SpokenInterface {
     Object.assign(this.root.style, {
       position: 'fixed', inset: '0', overflow: 'clip', opacity: '0', pointerEvents: 'none', zIndex: '2049',
     });
-    canvas.setAttribute('aria-hidden', 'true');
+    canvas().setAttribute('aria-hidden', 'true');
     this.live = document.createElement('div');
     this.live.setAttribute('role', 'status');
     Object.assign(this.live.style, { position: 'fixed', width: '1px', height: '1px', overflow: 'clip', opacity: '0', pointerEvents: 'none' });
@@ -99,7 +99,7 @@ export class SpokenInterface {
       position: 'fixed', borderRadius: '6px', outline: '2px solid var(--ring)', outlineOffset: '1px', boxShadow: '0 0 0 1px var(--background)',
       pointerEvents: 'none', zIndex: '2051',
     });
-    canvas.before(this.root, this.live, this.ring);
+    canvas().before(this.root, this.live, this.ring);
     this.root.addEventListener('focusin', () => { this.ringed(); });
     this.root.addEventListener('focusout', () => { this.ring.hidden = true; });
     this.root.addEventListener('focusin', (event) => { this.focused(event.target); });
@@ -214,7 +214,7 @@ export class SpokenInterface {
     const element = this.focus === null ? undefined : this.elements.get(this.focus);
     // A field that is written in has the focus itself.
     if (this.bridge.wantsTextInput() || !element || element === active) return;
-    if (here || active === this.canvas || active === document.body) element.focus({ preventScroll: true });
+    if (here || active === this.canvas() || active === document.body) element.focus({ preventScroll: true });
   }
 
   /** The element of a node, a new one where it is another kind of thing than before. */
@@ -240,7 +240,7 @@ export class SpokenInterface {
 
   private describe(element: HTMLElement, node: WasmSaid, parent: HTMLElement): void {
     const { role, name, value, hint } = node;
-    const box = this.canvas.getBoundingClientRect();
+    const box = this.canvas().getBoundingClientRect();
     const [x, y, width, height] = node.rect;
     Object.assign(element.style, {
       left: `${box.left + x}px`, top: `${box.top + y}px`, width: `${width}px`, height: `${height}px`,

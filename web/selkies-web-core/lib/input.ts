@@ -90,6 +90,7 @@
 import { GamepadManager } from './gamepad.ts';
 import { Queue, isApplePlatform, isMacDesktop } from './util.ts';
 import { readLayoutKeys } from './keyboard-layout.ts';
+import { anewCanvas, isLost2d, mendLostCanvas } from './lost-canvas.ts';
 import { elementByTag, isElement, isRecord, isTag, nodeOr } from './narrow.ts';
 
 /** One relative move sent past the last pointer echo: its sequence number and its deltas. */
@@ -1961,6 +1962,7 @@ export class Input {
     playerIndex!: number;
     cursorDiv!: HTMLCanvasElement;
     cursorImg!: CanvasRenderingContext2D;
+    _unwatchCursor!: (() => void) | null;
     cursorHotspot!: { x: number; y: number; };
     _cursorImageBitmap!: ImageBitmap | null;
     _rawHotspotX!: number;
@@ -2158,6 +2160,7 @@ export class Input {
         this.cursorDiv.style.willChange = 'transform';
         this.cursorImg = this.cursorDiv.getContext('2d')!;
         document.body.appendChild(this.cursorDiv);
+        this._unwatchCursor = null;
         this.cursorHotspot = { x: 0, y: 0 };
         this._cursorImageBitmap = null;
         this._rawHotspotX = 0;
@@ -2529,6 +2532,19 @@ export class Input {
         const x = window.mozInnerScreenX, y = window.mozInnerScreenY;
         if (typeof x !== 'number' || typeof y !== 'number') return true;
         return Math.abs(x - window.screenX) < 1 && Math.abs(y - window.screenY) < 1;
+    }
+
+    /** Sees to the page-drawn cursor where the browser takes its canvas' context back (lib/lost-canvas.ts). */
+    _mendCursor(): void {
+        const { cursorDiv, cursorImg } = this;
+        this._unwatchCursor?.();
+        this._unwatchCursor = mendLostCanvas(cursorDiv, () => isLost2d(cursorImg), () => this._drawAndScaleCursor(), (): void => {
+            this.cursorDiv = anewCanvas(cursorDiv);
+            this.cursorImg = this.cursorDiv.getContext('2d')!;
+            cursorDiv.replaceWith(this.cursorDiv);
+            this._mendCursor();
+            this._drawAndScaleCursor();
+        });
     }
 
     /** Paints the server cursor at the displayed stream scale and rebases its hotspot into CSS pixels. */
@@ -7774,6 +7790,7 @@ export class Input {
         }
         Input._attachedInstance = this;
         if (!this.cursorDiv.isConnected) document.body.appendChild(this.cursorDiv);
+        this._mendCursor();
         this._watchCursorScale();
         this._applyKeysOnly();
         this._readLayoutKeys();
@@ -7929,6 +7946,8 @@ export class Input {
         this.setGamepadMotion(false);
         this._watchScreenGeometry(false);
         this.detach_context();
+        this._unwatchCursor?.();
+        this._unwatchCursor = null;
         this.cursorDiv.remove();
     }
 

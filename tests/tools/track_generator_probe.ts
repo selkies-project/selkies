@@ -178,7 +178,7 @@ const sink = runWorker({ withGenerator: false, globals: {
     },
 } });
 const tell = (data: object): void => sink.onmessage!({ data });
-tell({ canvas: { width: 300, height: 150, getContext: () => ({
+tell({ canvas: { width: 300, height: 150, addEventListener: () => {}, getContext: () => ({
     // A browser refuses to draw a closed frame.
     drawImage: (f: CountedFrame) => {
         if (f.closes) throw new Error(`frame ${f.id} drawn after its close`);

@@ -20,6 +20,7 @@ import { resolveLocale } from '@/i18n';
 import { translations } from '@/translations';
 import { clientTranslations } from '@/translations-client';
 import { isSecondaryDisplay } from '@/utils';
+import { anewCanvas, mendLostCanvas } from '../../../selkies-web-core/lib/lost-canvas.ts';
 import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouchGamepad.ts';
 import { CoreBridge, fetchPresetsJson, focusStream, resolveRustShell } from './core-bridge';
@@ -285,7 +286,7 @@ function readVisualViewportBox(): {
  */
 export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boolean) => void): Promise<MountedRustUi> {
   const initialBox = readVisualViewportBox();
-  const canvas = document.createElement('canvas');
+  let canvas = document.createElement('canvas');
   canvas.id = 'selkies-rust-ui-canvas';
   canvas.className = 'allow-native-input';
   canvas.tabIndex = -1;
@@ -306,24 +307,31 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   dashboardRoot.appendChild(canvas);
 
   let coreBridge: CoreBridge | null = null;
-  let gpuPicture: InterfacePicture | null = null;
-  let cpuPicture: CpuPicture | null = null;
-  let onGpuRestored: () => void = () => {};
-
-  if (detectRealGpu()) {
-    try {
-      gpuPicture = new InterfacePicture(canvas, () => {
-        onGpuRestored();
-      });
-    } catch (err) {
-      console.warn('WebGL 2 overlay init failed, falling back to 2D canvas:', err);
-      gpuPicture = null;
+  /** Puts a new canvas in the place of one that is of no use any more, with the focus that one had. */
+  const renewCanvas = (): void => {
+    const old = canvas;
+    const focused = document.activeElement === old;
+    canvas = anewCanvas(old);
+    old.replaceWith(canvas);
+    if (focused) canvas.focus({ preventScroll: true });
+  };
+  /** What draws on the canvas: the graphics card where there is one, or the processor. */
+  const makePicture = (): InterfacePicture | CpuPicture => {
+    let made: InterfacePicture | CpuPicture | null = null;
+    if (detectRealGpu()) {
+      try {
+        made = new InterfacePicture(canvas);
+      } catch (err) {
+        console.warn('WebGL 2 overlay init failed, falling back to 2D canvas:', err);
+        // A canvas that was refused one kind of context gets no other, and may be painted as lost.
+        renewCanvas();
+      }
     }
-  }
-  if (!gpuPicture) {
-    cpuPicture = new CpuPicture(canvas);
-  }
-  console.info(`[selkies-ui] renderer: ${gpuPicture ? 'webgl2' : 'canvas2d'}`);
+    made ??= new CpuPicture(canvas);
+    console.info(`[selkies-ui] renderer: ${made instanceof InterfacePicture ? 'webgl2' : 'canvas2d'}`);
+    return made;
+  };
+  let picture = makePicture();
 
   const locale = resolveLocale(navigator.language || 'en');
   const strings = JSON.stringify(flattenDictionary(translations[locale] ?? {}, clientTranslations[locale] ?? {}));
@@ -347,7 +355,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   canvas.style.left = `${initialVp.left}px`;
   canvas.style.top = `${initialVp.top}px`;
-  (gpuPicture ?? cpuPicture)?.resize(initialWidth, initialHeight, initialScale);
+  picture.resize(initialWidth, initialHeight, initialScale);
 
   bridge.init({
     shell: initialShell,
@@ -373,9 +381,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     return [clientX - rect.left, clientY - rect.top];
   };
 
-  const field = new FieldInput(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
+  const field = new FieldInput(bridge, () => canvas, (input) => { coreBridge?.dispatchInput(input); });
 
-  const spoken = new SpokenInterface(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); },
+  const spoken = new SpokenInterface(bridge, () => canvas, (input) => { coreBridge?.dispatchInput(input); },
     (shows) => { coreBridge?.followDeviceLists(shows); });
 
   /**
@@ -602,9 +610,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   let givesBack = false;
   coreBridge = new CoreBridge({
     bridge,
-    canvas,
-    gpuPicture,
-    cpuPicture,
+    canvas: () => canvas,
+    picture: () => picture,
     allowedShells,
     onSettled: () => {
       field.sync();
@@ -637,7 +644,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       const insets = readSafeInsets();
       canvas.style.left = `${box.left}px`;
       canvas.style.top = `${box.top}px`;
-      (gpuPicture ?? cpuPicture)?.resize(w, h, scale);
+      picture.resize(w, h, scale);
       bridge.setInsets(insets[0], insets[1], insets[2], insets[3]);
       bridge.resize(w, h, scale, fingerSized());
       coreBridge?.scheduleFrame();
@@ -660,11 +667,24 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   };
   document.addEventListener('fullscreenchange', onFullscreenChange);
 
-  onGpuRestored = (): void => {
+  const redraw = (): void => {
     bridge.invalidateGpu();
     syncViewport();
     coreBridge?.scheduleFrame();
   };
+  let unwatchCanvas = (): void => {};
+  /** Sees to the canvas where the browser takes its context back, and gives the focus back where something that shuts hands it to one whose interface is shut by now. */
+  const watchCanvas = (): void => {
+    canvas.addEventListener('focus', () => { if (!bridge.inputCaptured()) focusStream(); });
+    unwatchCanvas = mendLostCanvas(canvas, () => picture.lost(), redraw, () => {
+      picture.dispose();
+      renewCanvas();
+      picture = makePicture();
+      watchCanvas();
+      redraw();
+    });
+  };
+  watchCanvas();
 
   const resizeObserver = new ResizeObserver(syncViewport);
   resizeObserver.observe(document.documentElement);
@@ -1258,8 +1278,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     else coreBridge?.dispatchInput({ kind: 'key_press', key, mods });
   };
 
-  // What closes over the page gives the focus back to what had it, which may be the canvas of an interface that is shut by now.
-  canvas.addEventListener('focus', () => { if (!bridge.inputCaptured()) focusStream(); });
   // Of a button let go over another window the page is told nothing.
   const onBlur = (): void => { sessionHolds = false; };
   window.addEventListener('blur', onBlur);
@@ -1330,8 +1348,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       window.removeEventListener('touchcancel', onTouchCancel, { capture: true });
       window.removeEventListener('keydown', onKeyDown, { capture: true });
       coreBridge?.dispose();
-      gpuPicture?.dispose();
-      cpuPicture?.dispose();
+      unwatchCanvas();
+      picture.dispose();
       field.dispose();
       spoken.dispose();
       unfollowType();

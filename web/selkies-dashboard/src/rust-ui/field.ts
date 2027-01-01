@@ -35,7 +35,7 @@ export class FieldInput {
   /** The one that is written in, or was last. */
   element: HTMLInputElement | HTMLTextAreaElement = this.line;
   private readonly bridge: WasmUiBridge;
-  private readonly canvas: HTMLCanvasElement;
+  private readonly canvas: () => HTMLCanvasElement;
   private readonly send: (input: WasmUiInput) => void;
   private readonly encoder = new TextEncoder();
   private field: WasmField | null = null;
@@ -44,10 +44,10 @@ export class FieldInput {
   /**
    * Makes the inputs, hidden until a field is written in.
    * @param bridge The interface.
-   * @param canvas What it is drawn on.
+   * @param canvas What it is drawn on now.
    * @param send Hands it an input.
    */
-  constructor(bridge: WasmUiBridge, canvas: HTMLCanvasElement, send: (input: WasmUiInput) => void) {
+  constructor(bridge: WasmUiBridge, canvas: () => HTMLCanvasElement, send: (input: WasmUiInput) => void) {
     this.bridge = bridge;
     this.canvas = canvas;
     this.send = send;
@@ -60,7 +60,7 @@ export class FieldInput {
         position: 'fixed', display: 'none', margin: '0', padding: '0', border: '0', outline: 'none',
         background: 'transparent', zIndex: '2051', boxSizing: 'border-box',
       });
-      canvas.after(element);
+      canvas().after(element);
       element.addEventListener('input', () => { this.tell(); });
       element.addEventListener('select', () => { this.tell(); });
       element.addEventListener('compositionstart', () => { this.composing = true; });
@@ -91,13 +91,13 @@ export class FieldInput {
       const had = document.activeElement === element;
       element.style.display = 'none';
       if (!had) return;
-      if (this.bridge.inputCaptured()) this.canvas.focus({ preventScroll: true });
+      if (this.bridge.inputCaptured()) this.canvas().focus({ preventScroll: true });
       else focusStream();
       return;
     }
     const other = next.id !== this.field?.id;
     this.field = next;
-    const box = this.canvas.getBoundingClientRect();
+    const box = this.canvas().getBoundingClientRect();
     const [x, y, w, h] = next.rect;
     Object.assign(element.style, {
       display: 'block', left: `${box.left + x}px`, top: `${box.top + y}px`, width: `${w}px`, height: `${h}px`,
