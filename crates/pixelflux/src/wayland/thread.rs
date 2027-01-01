@@ -4503,6 +4503,17 @@ impl Drop for ScreenshotReadbacks {
     }
 }
 
+/// Whether a readback names the buffer it reads, which OpenGL ES can from 3.0 on, the version
+/// smithay has its blit from. Its `copy_framebuffer`, which a `wlr-screencopy` into shared memory
+/// runs, leaves the target with no read buffer, and `glReadPixels` refuses a target without one,
+/// so each direct readback selects the color attachment again. An older context has neither the
+/// call nor a way to lose the buffer.
+fn selects_read_buffer(renderer: &GlesRenderer) -> bool {
+    renderer
+        .capabilities()
+        .contains(&smithay::backend::renderer::gles::Capability::Blit)
+}
+
 /// Start reading `rect` of the bound target of `width` x `height` back into a pixel-pack buffer
 /// and return the readback the caller waits for, or `None` where the buffers are unavailable.
 fn read_back_rgba_async(
@@ -4519,14 +4530,16 @@ fn read_back_rgba_async(
     let slot = renderer
         .with_context(|gl| readbacks.acquire(gl, len, now))
         .ok()??;
+    let select = selects_read_buffer(renderer);
     Some((|| {
         let mut frame = renderer
             .render(target, (width, height).into(), Transform::Normal)
             .map_err(|e| format!("Screenshot readback failed: {e:?}"))?;
         let error = frame
             .with_context(|gl| unsafe {
-                // Smithay's copy_framebuffer leaves GL_READ_BUFFER set to GL_NONE on the FBO.
-                gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
+                if select {
+                    gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
+                }
                 gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, slot.id);
                 gl.ReadPixels(
                     rect.loc.x,
@@ -4600,13 +4613,15 @@ fn read_back_rgba_result(
     {
         return Err("Screenshot readback buffer is too small".to_string());
     }
+    let select = selects_read_buffer(renderer);
     let error = renderer
         .render(target, (width, height).into(), Transform::Normal)
         .and_then(|mut frame| {
             frame.with_context(|gl| unsafe {
                 use smithay::backend::renderer::gles::ffi;
-                // Smithay's copy_framebuffer leaves GL_READ_BUFFER set to GL_NONE on the FBO.
-                gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
+                if select {
+                    gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
+                }
                 gl.ReadPixels(
                     0,
                     0,

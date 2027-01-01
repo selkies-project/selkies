@@ -60,8 +60,9 @@ use crate::wayland::wlclient::wake_pipe;
 /// evdev keycodes carry an 8-count offset from xkb keycodes.
 const EVDEV_OFFSET: u32 = 8;
 
-/// How long a silent or stalled EIS peer has to finish its handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a silent or stalled EIS peer has to finish its handshake. The injector is asked for
+/// once a session, so a desktop that answers late under load has to fit in it too.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long input is held for a keymap change before the change counts as failed. Mutter
 /// 50.1 resumed the replacement keyboard 12 ms after the call at the median and 25 ms at most
@@ -2881,7 +2882,7 @@ mod tests {
             let result = EiInjector::spawn(OwnedFd::from(client), None);
             tx.send(result.is_err()).unwrap();
         });
-        let result = rx.recv_timeout(Duration::from_secs(5));
+        let result = rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(3));
         if result == Ok(true) {
             use std::io::Read;
             let mut fd = libc::pollfd {
@@ -2917,7 +2918,7 @@ mod tests {
             let result = EiInjector::spawn(OwnedFd::from(client), None);
             tx.send(result.is_err()).unwrap();
         });
-        let result = rx.recv_timeout(Duration::from_secs(5));
+        let result = rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(3));
         drop(context);
         thread.join().unwrap();
         assert_eq!(result, Ok(true));
