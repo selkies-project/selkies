@@ -208,7 +208,7 @@ const readHidpiStored = readExplicitStored(HIDPI_SPEC);
 const readPaintOverPick = readExplicitStored(USE_PAINT_OVER_QUALITY_SPEC);
 /** Default `video_bitrate` in kbps, the unit the slider and the wire share. */
 const DEFAULT_VIDEO_BITRATE = 8000;
-/** How long the manual video refresh button stays disabled after a click, matching the server's recovery floor. */
+/** Client-side cooldown (ms) keeping the manual video refresh button disabled after a click, independent of server-side rate limiting. */
 const REFRESH_VIDEO_COOLDOWN_MS = 1000;
 
 const roundDownToEven = (num: number) => {

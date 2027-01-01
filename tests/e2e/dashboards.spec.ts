@@ -4110,11 +4110,10 @@ async function refreshVideoBlock(host: Host, dashboard: string, mode: 'websocket
             const page = await ctx.newPage();
             await page.goto(url, { waitUntil: 'load' });
             res.check(`${mode}: video flows`, Boolean(await waitVideo(page, mode)), '');
-            await sleep(1500);
-
             res.check(`${mode}: video settings open`, await openVideoSettings(page, dashboard, '#refreshVideoButton'), '');
             const button = await control(page, '#refreshVideoButton');
-            res.check(`${mode}: refresh video button starts enabled`, (await button.count()) === 1 && await button.isEnabled(), '');
+            const buttonReady = await waitUntil(() => button.isEnabled(), 5000);
+            res.check(`${mode}: refresh video button starts enabled`, (await button.count()) === 1 && buttonReady, '');
 
             const wireCount = (): Promise<number> =>
                 ev<number>(page, "(window.__wireSent || []).filter((m) => m === 'REQUEST_KEYFRAME').length");

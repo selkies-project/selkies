@@ -11,9 +11,11 @@
  * one `useStreamSettings` instance `state/settings-context` holds, so a
  * layout paints them where it likes (three sections of a sidebar, three tabs
  * of a card, `settings-card.tsx`) and a switch between layouts keeps every
- * value and every pending push. A control renders only while the server's
+ * value and every pending push. Most controls render only while the server's
  * constraints leave something to change (`show`), and a card none of whose
- * controls is shown renders nothing.
+ * controls is shown renders nothing — except `FormatSettings`, which always
+ * renders the manual refresh video button (`#refreshVideoButton`) so the Format
+ * card stays reachable.
  * @module
  */
 import * as React from "react";

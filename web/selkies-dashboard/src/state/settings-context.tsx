@@ -28,7 +28,10 @@ export function useSettings(): StreamSettings {
   return settings;
 }
 
-/** Which settings panels have anything to show, and which halves of the video panel do. */
+/**
+ * Which settings panels have anything to show, and which halves of the video panel do.
+ * `format` is always `true` because `FormatSettings` always renders the manual refresh video button.
+ */
 export function useSettingsPanels() {
   const s = useSettings();
   const performance = s.show.framerate || s.show.rateControl || s.show.bitrate || s.show.crf || s.show.turbo || s.show.jpegQuality
