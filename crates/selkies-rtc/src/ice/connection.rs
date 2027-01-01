@@ -84,6 +84,8 @@ pub(super) const MAX_AUTHENTICATED: usize = 64;
 /// How long a request's transaction stays registered on a shared socket, past the longest
 /// retransmission schedule of a check.
 const TRANSACTION_MEMORY: Duration = Duration::from_secs(40);
+/// How long after a check its answer counts, as the agent counts it.
+const CHECK_ANSWER_WAIT: Duration = Duration::from_secs(4);
 /// How a UDP socket of the connection's own reads, as the mux sockets do.
 const UDP_CHUNK: usize = 128 * 1024;
 const UDP_MAX_DATAGRAM: usize = 65_536;
@@ -195,7 +197,10 @@ impl LocalPoint {
     }
 }
 
-/// The pair media rides: the point to send from and the peer to send to.
+/// The pair media rides: the point to send from and the peer to send to. Before one is selected it
+/// is the pair the peer's DTLS came in on, where this side's own check of it was answered: a pair
+/// may carry data as soon as it is valid (RFC 8445 12.1), and a relayed one waits half a second
+/// and up to two to be selected, for a direct one to answer.
 #[derive(Clone)]
 pub struct SelectedPath {
     pub point: Arc<LocalPoint>,
@@ -223,6 +228,12 @@ pub struct IceConnection {
     lookups_out: usize,
     outstanding: VecDeque<(Instant, usize, [u8; 12])>,
     authenticated: HashMap<SocketAddr, Instant>,
+    /// The checks sent and not answered yet, until a pair is selected: when, from where, to where.
+    checks: HashMap<[u8; 12], (Instant, SocketAddr, Protocol, SocketAddr)>,
+    /// The pairs whose checks the peer answered, until one is selected.
+    answered: HashSet<(SocketAddr, Protocol, SocketAddr)>,
+    /// The pair the peer's DTLS last came in on, until one is selected.
+    wanted: Option<(SocketAddr, Protocol, SocketAddr)>,
     early: Vec<Packet>,
     deferred: Vec<Inbound>,
     started: bool,
@@ -298,6 +309,9 @@ impl IceConnection {
             lookups_out: 0,
             outstanding: VecDeque::new(),
             authenticated: HashMap::new(),
+            checks: HashMap::new(),
+            answered: HashSet::new(),
+            wanted: None,
             early: Vec::new(),
             deferred: Vec::new(),
             started: false,
@@ -921,15 +935,15 @@ impl IceConnection {
             return None;
         }
         let packet = match inbound {
-            Inbound::TcpStreamLost { peer, .. } => {
+            Inbound::TcpStreamLost { local, peer } => {
                 // A UDP pair can hold the same address and port.
-                if self
-                    .agent
-                    .selected_pair()
-                    .is_some_and(|(local, _)| local.transport == Protocol::Tcp)
-                {
-                    self.agent.peer_stream_lost(Instant::now(), peer);
-                    self.drain();
+                match self.agent.selected_pair() {
+                    Some((local, _)) if local.transport == Protocol::Tcp => {
+                        self.agent.peer_stream_lost(Instant::now(), peer);
+                        self.drain();
+                    }
+                    Some(_) => {}
+                    None => self.leave_lost_stream(local, peer),
                 }
                 return None;
             }
@@ -979,6 +993,10 @@ impl IceConnection {
             self.last_received = packet.now;
             self.agent
                 .note_received(packet.now, packet.local, packet.peer, packet.protocol);
+            if matches!(packet.data.first(), Some(20..=63)) {
+                self.wanted = Some((packet.local, packet.protocol, packet.peer));
+                self.ride_before_selection();
+            }
             return Some(packet);
         }
         let mut message = match stun::parse(&packet.data) {
@@ -1057,6 +1075,16 @@ impl IceConnection {
                 self.last_received = packet.now;
                 self.authenticate(packet.peer, packet.now);
                 self.points[local_index].learn_peer(packet.peer);
+                // Only the answer to a check, from where it went, says the peer wants data there.
+                if let Some((at, local, protocol, peer)) =
+                    self.checks.remove(&message.transaction_id.0)
+                    && stun::class(&message) == Class::Success
+                    && packet.now.saturating_duration_since(at) < CHECK_ANSWER_WAIT
+                    && (local, protocol, peer) == (packet.local, packet.protocol, packet.peer)
+                {
+                    self.answered.insert((local, protocol, peer));
+                    self.ride_before_selection();
+                }
                 let at = Arrival {
                     index: local_index,
                     local: packet.local,
@@ -1069,6 +1097,37 @@ impl IceConnection {
         }
         self.drain();
         None
+    }
+
+    /// Take the pair the peer's DTLS came in on as the path until one is selected, where the peer
+    /// answered this side's check of it, before the DTLS or after, and no other is taken.
+    fn ride_before_selection(&self) {
+        let Some(pair) = self.wanted.filter(|pair| self.answered.contains(pair)) else {
+            return;
+        };
+        let (local, protocol, peer) = pair;
+        let mut selected = self.selected.lock().unwrap();
+        if selected.is_none()
+            && let Some(index) = self.point_index(local, protocol)
+        {
+            debug!(target: "ice", "{} rides the pair to {peer} until one is selected", self.name);
+            *selected = Some(SelectedPath {
+                point: self.points[index].clone(),
+                peer,
+            });
+        }
+    }
+
+    /// Before a pair is selected, give up the one over the stream from `peer` to `local` that
+    /// closed, which would swallow what is sent on it.
+    fn leave_lost_stream(&mut self, local: SocketAddr, peer: SocketAddr) {
+        self.answered.remove(&(local, Protocol::Tcp, peer));
+        let mut selected = self.selected.lock().unwrap();
+        if selected.as_ref().is_some_and(|path| {
+            (path.point.bound, path.point.protocol, path.peer) == (local, Protocol::Tcp, peer)
+        }) {
+            *selected = None;
+        }
     }
 
     fn answer_error(
@@ -1102,7 +1161,7 @@ impl IceConnection {
         {
             return;
         }
-        let selected = self.agent.selected_peer();
+        let selected = self.selected.lock().unwrap().as_ref().map(|path| path.peer);
         let stale = self
             .authenticated
             .iter()
@@ -1111,6 +1170,7 @@ impl IceConnection {
             .map(|(addr, _)| *addr);
         if let Some(stale) = stale {
             self.authenticated.remove(&stale);
+            self.answered.retain(|&(_, _, peer)| peer != stale);
             for point in &self.points {
                 point.forget_peer(stale);
             }
@@ -1172,6 +1232,29 @@ impl IceConnection {
         }
     }
 
+    /// Keep a check about to leave, so its answer can be told from one nobody asked for, and
+    /// forget those long past answering. An ICE-lite agent sends none before a pair is selected.
+    fn remember_check(
+        &mut self,
+        local: SocketAddr,
+        protocol: Protocol,
+        peer: SocketAddr,
+        data: &[u8],
+    ) {
+        if self.agent.selected_peer().is_some() {
+            return;
+        }
+        if let Ok(message) = stun::parse(data)
+            && stun::class(&message) == Class::Request
+        {
+            let now = Instant::now();
+            self.checks
+                .retain(|_, (at, ..)| now.saturating_duration_since(*at) < CHECK_ANSWER_WAIT);
+            self.checks
+                .insert(message.transaction_id.0, (now, local, protocol, peer));
+        }
+    }
+
     /// Send the agent's datagrams and translate its events.
     fn drain(&mut self) {
         while let Some(Outbound {
@@ -1184,6 +1267,7 @@ impl IceConnection {
             match self.point_index(local, protocol) {
                 Some(index) => {
                     self.register_transaction(index, &data);
+                    self.remember_check(local, protocol, peer, &data);
                     if let Err(e) = self.points[index].send(peer, &data) {
                         debug!(target: "ice.agent", "{} send to {peer} failed: {e}", self.name);
                     }
@@ -1212,6 +1296,9 @@ impl IceConnection {
                         (Some(index), Some(peer)) => {
                             let point = self.points[index].clone();
                             *self.selected.lock().unwrap() = Some(SelectedPath { point, peer });
+                            self.checks.clear();
+                            self.answered.clear();
+                            self.wanted = None;
                             self.events.push_back(ConnectionEvent::SelectedPair {
                                 local,
                                 remote: *remote,
@@ -1231,10 +1318,10 @@ impl IceConnection {
         self.events.pop_front()
     }
 
-    /// Send `data` to the peer on the selected pair.
+    /// Send `data` to the peer on the [`SelectedPath`].
     ///
     /// # Errors
-    /// `NotConnected` before a pair is selected; the socket's error otherwise.
+    /// `NotConnected` before there is one; the socket's error otherwise.
     pub fn send(&self, data: &[u8]) -> Result<Instant, IceError> {
         send_on(&self.selected, data)
     }

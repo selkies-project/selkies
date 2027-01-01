@@ -2895,6 +2895,139 @@ async fn a_page_behind_a_router_is_not_kept_waiting() {
     );
 }
 
+/// The DTLS of a page behind a relay is answered over its pair while that still waits to be
+/// selected, and only where the page answered the server's own check of the pair.
+#[tokio::test]
+async fn a_relayed_pair_carries_data_before_it_is_selected() {
+    for answers in [true, false] {
+        let mut server = Harness::new(loopback_config(true, false)).await;
+        let peer = FakePeer::new(&server.conn).await;
+        if !answers {
+            *peer.answer_delay.lock().unwrap() = None;
+        }
+        server.conn.set_remote_parameters(peer.parameters());
+        let relayed = Candidate {
+            kind: CandidateType::Relay,
+            related_address: Some("0.0.0.0".into()),
+            related_port: Some(0),
+            ..peer.candidate()
+        };
+        server
+            .conn
+            .add_remote_candidate(Instant::now(), Some(relayed));
+        server.conn.add_remote_candidate(Instant::now(), None);
+        server.start();
+        let addr = server_addr(&server);
+        let (answer, _) = tokio::join!(
+            peer.check(addr, false, false),
+            server.run_for(Duration::from_millis(200))
+        );
+        assert!(answer.is_some() && peer.requests_seen.load(Ordering::SeqCst) > 0);
+        assert!(server.conn.send(b"early").is_err(), "no data came yet");
+        // An answer to a check never sent counts for nothing, rightly signed or not.
+        let unasked = stun::binding_request(
+            &peer.server_ufrag,
+            &peer.ufrag,
+            1,
+            Role::Controlled(1),
+            false,
+            &peer.pwd,
+        )
+        .unwrap();
+        let forged = stun::binding_success(&unasked, addr, &peer.pwd).unwrap();
+        peer.socket.send_to(&forged, addr).await.unwrap();
+        peer.socket.send_to(&[22, 1], addr).await.unwrap();
+        assert!(server.recv(Duration::from_secs(3)).await.is_some());
+        assert!(server.conn.selected_pair().is_none(), "still waiting");
+        assert_eq!(server.conn.send(b"early").is_ok(), answers);
+        if answers {
+            assert!(
+                server
+                    .run_until(Harness::completed, Duration::from_secs(3))
+                    .await,
+                "the pair is selected after its wait"
+            );
+            server.conn.send(b"late").unwrap();
+        }
+        server.conn.close();
+    }
+}
+
+/// The peer's DTLS can overtake its answer to the check of the pair: the answer then opens it.
+#[tokio::test]
+async fn a_pair_carries_data_once_the_answer_follows_the_dtls() {
+    let mut server = Harness::new(loopback_config(true, false)).await;
+    let peer = FakePeer::new(&server.conn).await;
+    *peer.answer_delay.lock().unwrap() = Some(Duration::from_millis(300));
+    server.conn.set_remote_parameters(peer.parameters());
+    let relayed = Candidate {
+        kind: CandidateType::Relay,
+        related_address: Some("0.0.0.0".into()),
+        related_port: Some(0),
+        ..peer.candidate()
+    };
+    server
+        .conn
+        .add_remote_candidate(Instant::now(), Some(relayed));
+    server.conn.add_remote_candidate(Instant::now(), None);
+    server.start();
+    let addr = server_addr(&server);
+    let (answer, _) = tokio::join!(
+        peer.check(addr, false, false),
+        server.run_for(Duration::from_millis(100))
+    );
+    assert!(answer.is_some());
+    peer.socket.send_to(&[22, 1], addr).await.unwrap();
+    assert!(server.recv(Duration::from_secs(3)).await.is_some());
+    assert!(server.conn.send(b"early").is_err(), "no check is answered");
+    let handle = server.conn.selected_handle();
+    assert!(
+        server
+            .run_until(
+                |_| handle.lock().unwrap().is_some(),
+                Duration::from_millis(350)
+            )
+            .await,
+        "the answer opens the pair"
+    );
+    assert!(server.conn.selected_pair().is_none(), "still waiting");
+    server.conn.close();
+}
+
+/// A pair over a stream that closed before ICE selected it would swallow what is sent on it.
+#[tokio::test]
+async fn a_closed_stream_ends_the_pair_that_carried_data_before_selection() {
+    let _no_fork = FORK.read().await;
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(tcp_config(&mux, false, false)).await;
+    server
+        .conn
+        .add_remote_candidate(Instant::now(), Some(active_candidate()));
+    let mut peer = ActivePeer::open(&server.conn, port).await;
+    server.conn.set_remote_parameters(peer.parameters());
+    server.start();
+    let (answer, _) = tokio::join!(
+        peer.check(false, true),
+        server.run_for(Duration::from_millis(300))
+    );
+    assert!(answer.is_some() && peer.requests_seen.load(Ordering::SeqCst) > 0);
+    peer.send_frame(&[22, 1]).await;
+    assert!(server.recv(Duration::from_secs(3)).await.is_some());
+    assert!(server.conn.selected_pair().is_none(), "nothing nominated");
+    server.conn.send(b"early").unwrap();
+    drop(peer);
+    let handle = server.conn.selected_handle();
+    assert!(
+        server
+            .run_until(|_| handle.lock().unwrap().is_none(), Duration::from_secs(3))
+            .await,
+        "the closed stream is no path"
+    );
+    server.conn.close();
+}
+
 /// A relay that lands after the checks began joins them: the server's host candidate and the
 /// client's are kept apart, so only the trickled relay can carry the pair, which the client
 /// learns as a candidate after the server's end of gathering.
