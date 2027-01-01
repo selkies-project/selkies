@@ -8445,6 +8445,16 @@ mod tests {
         let (mut engine, _) = engine();
         engine.backend = Backend::X11;
         let mut out = Vec::new();
+        engine.handle(
+            Event::Outputs(vec![OutputInfo {
+                id: 0,
+                rect: Rect::new(0, 0, 1280, 800),
+                workarea: Rect::new(0, 0, 1280, 800),
+                scale: 1.0,
+                primary: true,
+            }]),
+            &mut out,
+        );
         let mut dock = info(2);
         dock.window_type = WindowType::Dock;
         dock.decoration = pixelflux::wm::Decoration::None;
@@ -8482,6 +8492,14 @@ mod tests {
 
         engine.out.clear();
         engine.set_maximized(1, true);
+        assert!(
+            engine.out.iter().any(|c| matches!(
+                c,
+                Command::Configure { id: 1, rect, states }
+                    if *rect == Rect::new(0, 0, 1280, 800) && states.maximized
+            )),
+            "maximizing should keep the 1280x800 rect unchanged while updating maximized state"
+        );
         assert!(
             engine
                 .out
