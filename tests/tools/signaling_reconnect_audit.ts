@@ -12,7 +12,8 @@
  * (lib/signaling.ts) runs over a stand-in WebSocket, so it is pinned that
  * either is answered with one new socket: a second would register with the
  * session of the first, which the server then closes, and that close would be
- * answered with another.
+ * answered with another. It also pins what the client says first: its hello
+ * and its request for a session together, or the hello alone where it resumes.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -36,8 +37,11 @@ class FakeWebSocket extends EventTarget {
   readyState = 0;
   onmessage: ((event: { data: string }) => void) | null = null;
   constructor() { super(); sockets.push(this); }
+  /** The lines the client sent. */
   sent: string[] = [];
   send(line: string): void { this.sent.push(line); }
+  /** The first word of each. */
+  words(): string { return this.sent.map((line) => line.split(' ')[0]).join(); }
   close(): void { this.readyState = 3; }
   /** The server takes the session on. */
   async accept(...lines: string[]): Promise<void> {
@@ -78,17 +82,21 @@ newest().fail();
 await wait(700);
 check('a handshake that failed is tried again once', sockets.length === 2, sockets.length);
 
-await newest().accept('HELLO', 'SESSION_OK 7');
+await newest().accept();
+check('a session is asked for along with the hello', newest().words() === 'HELLO,SESSION', newest().words());
+for (const data of ['HELLO', 'SESSION_OK 7']) newest().onmessage?.({ data });
 const before = sockets.length;
 console.log = () => {};
 newest().fail();
 console.log = said;
 await newest().accept('RESUMED 7');
+check('a client that resumes sends its hello alone', newest().words() === 'HELLO', newest().words());
 await wait(700);
 check('a session the network cut is resumed over one socket', sockets.length === before + 1 && newest().readyState === 1, sockets.length - before);
 
 const old = newest();
 await old.accept('ERROR peer server not found');
+old.sent = [];
 await wait(1100);
 check('a missing server peer is retried on the same open socket', old.sent.includes('SESSION server'), old.sent);
 old.sent = [];

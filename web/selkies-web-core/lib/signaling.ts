@@ -28,11 +28,11 @@
  * strict-viewer flag, secure-mode token, display id, display position, tab,
  * the start rate congestion control last held its display at, and the
  * session's resume key;
- * `SESSION server` asks for the server peer and is answered with
- * `SESSION_OK <peer id>`; from then on the SDP and the ICE candidates travel
- * as `<peer id> {"sdp": ...}` and `<peer id> {"ice": ...}` lines, and
- * `ERROR ...` lines report server-side failures. The server always offers
- * and the client answers.
+ * `SESSION server`, sent right behind it, asks for the server peer and is
+ * answered with `SESSION_OK <peer id>`; from then on the SDP and the ICE
+ * candidates travel as `<peer id> {"sdp": ...}` and `<peer id> {"ice": ...}`
+ * lines, and `ERROR ...` lines report server-side failures. The server always
+ * offers and the client answers.
  *
  * A socket cut while the app's media still runs (`resumable`) reopens at
  * once with the same resume key: the server, which holds a cut client's
@@ -248,7 +248,9 @@ export class WebRTCSignaling {
 
     /**
      * Registers with the server once the socket opens: sends `HELLO` with
-     * the client metadata and resets the retry count.
+     * the client metadata and resets the retry count. The request for a
+     * session follows at once, as the server reads the lines in turn and its
+     * answer to the first decides nothing here, except where it resumes.
      */
     async _onServerOpen(): Promise<void> {
         this.state = 'connected';
@@ -280,6 +282,7 @@ export class WebRTCSignaling {
         this._setStatus("Registering with server, peer type: " + this.peer_type + ", client type: " + this.client_type);
         this.retry_count = 0;
         this._backoff = 0;
+        if (!this._resuming) this._setupCall();
     }
 
     /**
@@ -341,12 +344,11 @@ export class WebRTCSignaling {
     }
 
     /**
-     * Dispatches a server line: `HELLO` (registered, so request the session;
-     * during a resume, the server held none, so a new one starts), `RESUMED
-     * <peer id>` (the session carries on), `SESSION_OK <peer id>` (session
-     * established), `ERROR ...` (the missing server peer is retried after a
-     * second), and otherwise a `<peer id> {"sdp": ...}` or `<peer id>
-     * {"ice": ...}` line.
+     * Dispatches a server line: `HELLO` (registered; during a resume, the
+     * server held none, so a new one starts), `RESUMED <peer id>` (the
+     * session carries on), `SESSION_OK <peer id>` (session established),
+     * `ERROR ...` (the missing server peer is retried after a second), and
+     * otherwise a `<peer id> {"sdp": ...}` or `<peer id> {"ice": ...}` line.
      * @param event
      */
     _onServerMessage(event: MessageEvent): void {
@@ -364,7 +366,6 @@ export class WebRTCSignaling {
                 return;
             }
             this._setStatus("Registered with server.");
-            this._setupCall();
             return;
         }
 
