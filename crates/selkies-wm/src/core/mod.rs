@@ -3784,10 +3784,11 @@ impl Engine {
         Verdict::Consumed
     }
 
-    /// A modifier's release ends a cycle whose modifiers are no longer held.
+    /// A modifier's release ends a cycle whose modifiers are no longer held. X11 reports them as
+    /// they were before the release, the released one among them.
     fn after_modifier_release(&mut self, event: &KeyEvent) {
         if let Some(cycle) = &self.cycle {
-            let held = bind_modifiers(event.modifiers);
+            let held = without_own_modifier(bind_modifiers(event.modifiers), event.keysym);
             let needed = cycle.modifiers;
             let still = (!needed.alt || held.alt)
                 && (!needed.logo || held.logo)

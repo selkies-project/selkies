@@ -1646,3 +1646,34 @@ fn a_menu_opened_by_a_key_after_a_drag_is_at_the_pointer() {
     assert!((590..620).contains(&x) && (200..225).contains(&y), "at {x},{y}");
     manager.stop();
 }
+
+/// The switch of windows ends as the key that holds it is let go.
+#[test]
+fn alt_tab_ends_as_alt_is_let_go() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let first = client.map_unflushed("first", Some((40, 40)), 360, 300);
+    client.conn.flush().expect("flush");
+    client.holds_focus(first, "first window");
+    let second = client.map_unflushed("second", Some((460, 40)), 360, 300);
+    client.conn.flush().expect("flush");
+    client.holds_focus(second, "second window");
+    let before = overlays(&client);
+    let key = |kind, keysym| {
+        let code = keycode_for(&client, keysym);
+        client
+            .conn
+            .xtest_fake_input(kind, code, x11rb::CURRENT_TIME, client.root, 0, 0, 0)
+            .expect("key");
+        client.conn.flush().expect("flush");
+    };
+    key(xproto::KEY_PRESS_EVENT, 0xffe9);
+    key(xproto::KEY_PRESS_EVENT, 0xff09);
+    assert!(client.until(Duration::from_secs(2), |c| overlays(c) > before));
+    key(xproto::KEY_RELEASE_EVENT, 0xff09);
+    key(xproto::KEY_RELEASE_EVENT, 0xffe9);
+    client.holds_focus(first, "the window switched to");
+    assert!(client.until(Duration::from_secs(2), |c| overlays(c) == before));
+    manager.stop();
+}
