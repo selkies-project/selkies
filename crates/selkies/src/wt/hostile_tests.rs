@@ -893,8 +893,11 @@ async fn a_path_that_loses_much_at_random_carries_the_picture() {
     let mut soon = 0;
     let began = Instant::now();
     let due = |number: u32| began + Duration::from_micros(16_667) * number;
+    // A machine that falls behind sends late, which is no delay of the path
+    let mut sent = Vec::new();
     for number in 0..FRAMES + 12 {
         if number < FRAMES {
+            sent.push(Instant::now());
             client.fire(Out::Binary(frame.clone()));
         }
         let until = due(number + 1).into();
@@ -904,7 +907,7 @@ async fn a_path_that_loses_much_at_random_carries_the_picture() {
             if body[0] == OPCODE_SHARD
                 && let Ok(Some(whole)) = joiner.push(&body, now)
                 && whole.number >= COUNTED
-                && now < due(whole.number) + Duration::from_millis(100)
+                && now < sent[whole.number as usize] + Duration::from_millis(100)
             {
                 soon += 1;
             }

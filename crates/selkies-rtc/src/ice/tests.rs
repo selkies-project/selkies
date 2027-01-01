@@ -2224,13 +2224,12 @@ fn port_range_bounds_are_rejected_rather_than_clamped() {
     );
 }
 
-/// A window whose `taken` lowest ports are held, with its highest free.
+/// A window whose `taken` lowest ports are held, with its highest free. It lies below the ports a
+/// system gives to sockets that name none: those of the tests beside this one would take the free
+/// port, which Windows hands out in turn.
 fn occupied_window(taken: u16) -> ((u16, u16), Vec<std::net::UdpSocket>, u16) {
     for _ in 0..20 {
-        let base = free_udp_port();
-        if base.checked_add(taken).is_none() {
-            continue;
-        }
+        let base = rand::random_range(20_000..32_000);
         let mut held = Vec::new();
         let mut ok = true;
         for offset in 0..=taken {
