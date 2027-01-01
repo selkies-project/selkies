@@ -1315,7 +1315,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			if (videoElement === video && preferredOutputDeviceId && preferredOutputDeviceId !== device) await applyOutputDevice();
 			else if (videoElement === video && preferredOutputDeviceId === device && attempt === outputDeviceAttempt) console.log(`Playback output set to device: ${device}`);
 		} catch (err) {
-			if (videoElement === video && attempt === outputDeviceAttempt) console.error(`Failed to set audio output device: ${String(errorName(err))}, ${String(messageOf(err))}`);
+			if (videoElement === video && preferredOutputDeviceId === device && attempt === outputDeviceAttempt) console.error(`Failed to set audio output device: ${String(errorName(err))}, ${String(messageOf(err))}`);
 		}
 	}
 

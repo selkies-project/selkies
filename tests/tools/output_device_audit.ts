@@ -184,7 +184,7 @@ const wrLifecycleLoad: unknown = vm.runInThisContext(`(function (initial, HTMLMe
   return {
     pick: (id) => { preferredOutputDeviceId = id; return applyOutputDevice(); },
     replace: (element) => { videoElement = element; },
-    clear: () => { videoElement = null; preferredOutputDeviceId = null; },
+    clear: () => { preferredOutputDeviceId = null; },
   };
 })`);
 if (typeof wrLifecycleLoad !== 'function') throw new Error('WebRTC lifecycle did not load');
