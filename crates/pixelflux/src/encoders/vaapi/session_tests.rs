@@ -3169,6 +3169,43 @@ fn ihd_refuses_mtl_rc_ccs_cc_dmabuf_before_va_create_surfaces() {
     );
 }
 
+/// On iHD, an external dmabuf carrying Battlemage's single-plane compressed Tile 4 modifier
+/// (`0x100000000000011`) is rejected before `vaCreateSurfaces` is called (so Wayland direct
+/// scanout falls back to compositing instead of binding FlatCCS memory with an uncompressed PAT
+/// index), while an uncompressed Tile 4 buffer (`0x100000000000009`) still imports through PRIME 2.
+#[test]
+fn ihd_refuses_bmg_ccs_dmabuf_before_va_create_surfaces() {
+    const TILE4: u64 = 0x0100_0000_0000_0009;
+    mock::reset(Driver::generous());
+    mock::with(|d| {
+        d.vendor = Some(c"Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()");
+    });
+    let mut enc = VaapiEncoder::on_device(
+        device(),
+        &settings(Codec::H264, false),
+        Codec::H264,
+        Input::Dmabuf,
+    )
+    .unwrap();
+    let err = enc
+        .encode_dmabuf(&tiled_dmabuf(I915_FORMAT_MOD_4_TILED_BMG_CCS), 0, 25, true)
+        .expect_err("BMG_CCS must be refused on iHD");
+    assert!(
+        err.contains("0x100000000000011"),
+        "error should name the refused modifier: {err}"
+    );
+    assert!(
+        mock::with(|d| d.imported.is_empty()),
+        "refused modifier must not reach vaCreateSurfaces"
+    );
+    enc.encode_dmabuf(&tiled_dmabuf(TILE4), 0, 25, true)
+        .expect("uncompressed Tile 4 still imports on iHD");
+    assert_eq!(
+        mock::with(|d| d.imported.clone()),
+        vec![VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2]
+    );
+}
+
 /// On radeonsi, a dmabuf of a DCC modifier (GFX9 64K_S_X with DCC and retile) is refused before
 /// `vaCreateSurfaces`, so a client's buffer is composited and a host frame composed rather than
 /// converted from its compressed bytes, while the same layout without DCC imports through
