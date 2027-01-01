@@ -66,6 +66,11 @@ impl Arm {
         1 << (4 + LOG2_MAX_FRAME_NUM_MINUS4)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_idr_pic_id(&mut self, id: u16) {
+        self.idr_pic_id = id;
+    }
+
     pub(super) fn slices(&self) -> (u32, u32) {
         self.slices
     }
@@ -251,7 +256,11 @@ impl Arm {
     /// default list puts first, to the front: a short-term one by its distance in frame numbers,
     /// an anchor by its long-term index. In a session keeping anchors the key frame is marked
     /// long-term under index 0 and each anchor after it under its index (memory management
-    /// operation 6), the one it is marked over leaving the buffer.
+    /// operation 6), the one it is marked over leaving the buffer. Across adjacent key frames,
+    /// `idr_pic_id` alternates between `0` and `1`: H.264 §7.4.3 asks only that back-to-back IDR
+    /// access units carry distinct values, and toggling keeps `ue(idr_pic_id)` at 1–3 bits
+    /// instead of growing to 33 bits and overflowing Intel VDEnc's 128-bit inline packed slice
+    /// header buffer over long-running sessions.
     pub(super) fn picture(
         &mut self,
         n: &Negotiated,
@@ -260,10 +269,8 @@ impl Arm {
     ) -> Result<(), String> {
         let frame_num = ((frame.pts - frame.key_pts) % u64::from(self.frame_num_range())) as u32;
         let poc = 2 * (frame.pts - frame.key_pts) as i32;
-        if frame.key {
-            self.idr_pic_id = self
-                .idr_pic_id
-                .wrapping_add(if frame.pts == 0 { 0 } else { 1 });
+        if frame.key && frame.pts > 0 {
+            self.idr_pic_id ^= 1;
         }
         let long_term = |pts: u64| frame.long_term.iter().find(|l| l.0 == pts).map(|l| l.1);
         let picture = |pts: u64, surface: VASurfaceID| VAPictureH264 {
@@ -400,9 +407,12 @@ impl Arm {
                     w.ue(0);
                 }
                 w.se(slice_qp_delta);
-                let header = nal_unit(if frame.key { &[0x65] } else { &[0x41] }, w.as_bytes());
-                let bits = 8 * (header.len() as u32 - w.as_bytes().len() as u32) + w.len() as u32;
-                out.push_packed(VAEncPackedHeaderSlice, &header, bits);
+                out.push_packed_slice(
+                    if frame.key { &[0x65] } else { &[0x41] },
+                    w.as_bytes(),
+                    w.len() as u32,
+                    n.unescaped_slice_headers,
+                );
             }
 
             let mut slice: VAEncSliceParameterBufferH264 = unsafe { std::mem::zeroed() };

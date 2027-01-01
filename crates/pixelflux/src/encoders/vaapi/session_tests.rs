@@ -3170,6 +3170,177 @@ fn a_refinement_ends_at_the_lowest_quantizer_a_picture_is_coded_at() {
     }
 }
 
+/// On a picture whose width and height are not multiples of an H.264 macroblock (`2508x1402`,
+/// padded to `2512x1408`), regions of interest covering the right and bottom edges span whole
+/// `16x16` macroblocks over the aligned encode surface rather than partial `12`- or `10`-pixel
+/// strips clipped to the cropped picture size.
+#[test]
+fn regions_of_interest_span_whole_macroblocks_on_an_unaligned_picture() {
+    use crate::ledger::{BlockLedger, Refinement};
+    let (uw, uh) = (2508, 1402);
+    let mut driver = Driver::generous();
+    driver.attributes.push((VAConfigAttribEncROI, 0x210));
+    mock::reset(driver);
+    let s = CaptureSettings {
+        width: uw,
+        height: uh,
+        ..settings(Codec::H264, false)
+    };
+    let mut enc = open(Codec::H264, &s).expect("unaligned H.264 session");
+    assert_eq!((enc.surface_width, enc.surface_height), (2512, 1408));
+    let refiner = enc.refines().expect("the driver takes regions");
+    let mut ledger = BlockLedger::new(uw, uh);
+    // Hold only the last row (y = 1392..1402) and rightmost block (x = 2496..2508) still while
+    // damaging the interior rows above so the first refinement plan covers the unaligned edges.
+    ledger.frame([&smithay::utils::Rectangle::new(
+        (0, 0).into(),
+        (uw, 1392).into(),
+    )]);
+    ledger.frame([&smithay::utils::Rectangle::new(
+        (0, 0).into(),
+        (uw, 1392).into(),
+    )]);
+    let plan = ledger.plan(1, 256, refiner.runs).expect("edge plan");
+    let refinement = Refinement {
+        plan,
+        target: 16,
+        from: 20,
+        reach: refiner.reach,
+    };
+    let raw = vec![0x40; (uw * uh * 4) as usize];
+    enc.encode_host(&raw, (uw * 4) as usize, false, 0, 20, true)
+        .expect("key frame");
+    enc.refine_blocks(&refinement);
+    enc.encode_host(&raw, (uw * 4) as usize, false, 1, 20, false)
+        .expect("refined delta frame");
+    let regions = regions_of_interest().expect("edge regions");
+    assert_eq!(regions.len(), 1, "{regions:?}");
+    let (x, y, w, h, _) = regions[0];
+    assert_eq!(
+        (x, y, w, h),
+        (0, 1392, 2512, 16),
+        "bottom-edge run spans the full 2512x16 macroblock row on the 2512x1408 surface"
+    );
+    assert_eq!(w % 16, 0);
+    assert_eq!(h % 16, 0);
+}
+
+/// Intel's iHD driver is handed `VAEncPackedHeaderSlice` buffers without emulation-prevention
+/// bytes (`has_emulation_bytes = 0`) so its four-bit hardware `SkipEmulationByteCount` skips only
+/// the start code (`4` bytes) rather than overflowing once a slice header passes 15 bytes (such
+/// as H.264 slice 1 at `2496x1392` once `idr_pic_id` reaches `127`), while Mesa's radeonsi keeps
+/// pre-escaped slice headers (`has_emulation_bytes = 1`).
+#[test]
+fn ihd_gets_unescaped_packed_slice_headers_and_others_get_escaped_ones() {
+    for (vendor, want_emulation_flag, want_escaped) in [
+        (
+            c"Intel iHD driver for Intel(R) Gen Graphics - 26.1.2 ()",
+            0u8,
+            false,
+        ),
+        (
+            c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)",
+            1u8,
+            true,
+        ),
+    ] {
+        let mut driver = Driver::generous();
+        driver.vendor = Some(vendor);
+        mock::reset(driver);
+        let s = CaptureSettings {
+            width: 2496,
+            height: 1392,
+            video_crf: 20,
+            ..settings(Codec::H264, false)
+        };
+        let mut enc = open(Codec::H264, &s).expect("H.264 session");
+        let raw = vec![0x40; 2496 * 1392 * 4];
+        for (t, want_id) in [(0u64, 0u32), (1, 1), (2, 0), (3, 1)] {
+            enc.encode_host(&raw, 2496 * 4, false, t, 20, true)
+                .expect("toggled IDR");
+            mock::with(|d| {
+                let header = d
+                    .last_packed()
+                    .into_iter()
+                    .find(|p| p.0 == VAEncPackedHeaderSlice)
+                    .unwrap()
+                    .1;
+                let rbsp = nal(&header, 5, false);
+                let mut r = Reader {
+                    bytes: &rbsp,
+                    pos: 0,
+                };
+                assert_eq!(r.ue(), 0);
+                assert_eq!(r.ue(), 7);
+                assert_eq!(r.ue(), 0);
+                assert_eq!(r.u(16), 0);
+                assert_eq!(r.ue(), want_id, "{vendor:?} t={t}");
+            });
+        }
+        if let Arm::H264(arm) = &mut enc.arm {
+            arm.set_idr_pic_id(126);
+        }
+        enc.encode_host(&raw, 2496 * 4, false, 4, 20, true)
+            .expect("key frame at idr_pic_id 127");
+        mock::with(|d| {
+            let params: Vec<VAEncPackedHeaderParameterBuffer> = d
+                .last_buffers(VAEncPackedHeaderParameterBufferType)
+                .into_iter()
+                .map(|b| unsafe { ptr::read_unaligned(b.as_ptr() as *const _) })
+                .filter(|p: &VAEncPackedHeaderParameterBuffer| p.type_ == VAEncPackedHeaderSlice)
+                .collect();
+            assert_eq!(params.len(), 4, "{vendor:?}");
+            for p in &params {
+                assert_eq!(p.has_emulation_bytes, want_emulation_flag, "{vendor:?}");
+            }
+            let slices: Vec<Vec<u8>> = d
+                .last_packed()
+                .into_iter()
+                .filter(|p| p.0 == VAEncPackedHeaderSlice)
+                .map(|p| p.1)
+                .collect();
+            assert_eq!(slices.len(), 4, "{vendor:?}");
+            let slice1 = &slices[1];
+            let has_00000302 = slice1.windows(4).any(|w| w == [0x00, 0x00, 0x03, 0x02]);
+            let has_00000200 = slice1.windows(4).any(|w| w == [0x00, 0x00, 0x02, 0x00]);
+            assert_eq!(has_00000302, want_escaped, "{vendor:?}: {slice1:02x?}");
+            assert_eq!(has_00000200, !want_escaped, "{vendor:?}: {slice1:02x?}");
+            assert_eq!(
+                slice1.len(),
+                if want_escaped { 16 } else { 15 },
+                "{vendor:?}: {slice1:02x?}"
+            );
+            assert_eq!(
+                params[1].bit_length.div_ceil(8) as usize,
+                slice1.len(),
+                "{vendor:?}"
+            );
+        });
+
+        let mut driver = Driver::generous();
+        driver.vendor = Some(vendor);
+        mock::reset(driver);
+        let s_hevc = settings(Codec::H265, false);
+        let mut hevc = open(Codec::H265, &s_hevc).expect("HEVC session");
+        encode(&mut hevc, 0, true);
+        mock::with(|d| {
+            let slice_params: Vec<VAEncPackedHeaderParameterBuffer> = d
+                .last_buffers(VAEncPackedHeaderParameterBufferType)
+                .into_iter()
+                .map(|b| unsafe { ptr::read_unaligned(b.as_ptr() as *const _) })
+                .filter(|p: &VAEncPackedHeaderParameterBuffer| p.type_ == VAEncPackedHeaderSlice)
+                .collect();
+            assert!(!slice_params.is_empty(), "{vendor:?}");
+            for p in slice_params {
+                assert_eq!(
+                    p.has_emulation_bytes, want_emulation_flag,
+                    "{vendor:?} HEVC"
+                );
+            }
+        });
+    }
+}
+
 /// A driver offering HEVC temporal motion-vector prediction is told it on predicted frames, with
 /// the reference it takes the co-located picture from, and never on a key frame, whose reference
 /// list holds none: iHD reads the reference the index names whatever the frame's type, past the

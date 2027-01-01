@@ -615,9 +615,12 @@ impl Arm {
                     w.flag(true);
                 }
                 w.trailing_bits();
-                let header = nal_unit(&[(pic.nal_unit_type << 1), 0x01], w.as_bytes());
-                let bits = 8 * header.len() as u32;
-                out.push_packed(VAEncPackedHeaderSlice, &header, bits);
+                out.push_packed_slice(
+                    &[(pic.nal_unit_type << 1), 0x01],
+                    w.as_bytes(),
+                    w.len() as u32,
+                    n.unescaped_slice_headers,
+                );
             }
 
             let mut slice: VAEncSliceParameterBufferHEVC = unsafe { std::mem::zeroed() };
