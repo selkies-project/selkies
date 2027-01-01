@@ -1699,10 +1699,18 @@ export class WebRTCClient {
 	/**
 	 * Creates the peer connection (relay-only when `forceTurn` is set) and
 	 * connects the signaling client, which starts the offer/answer exchange.
+	 * The browser asks the STUN and TURN servers for its addresses meanwhile,
+	 * rather than once the offer is there, which a relay takes two round trips
+	 * to answer.
 	 */
 	connect(): void {
 		if (this._closed) return;
-		this.peerConnection = new RTCPeerConnection(this.rtcPeerConfig);
+		const config: RTCConfiguration = { ...this.rtcPeerConfig, iceCandidatePoolSize: 1 };
+		if (this.forceTurn) {
+			this._setStatus("forcing use of TURN server");
+			config.iceTransportPolicy = "relay";
+		}
+		this.peerConnection = new RTCPeerConnection(config);
 		this.peerConnection.ontrack = this._ontrack.bind(this);
 		this.peerConnection.onicecandidate = this._onPeerICE.bind(this);
 		this.peerConnection.ondatachannel = this._onPeerdDataChannel.bind(this);
@@ -1711,13 +1719,6 @@ export class WebRTCClient {
 			this._handleConnectionStateChange(this.peerConnection!.connectionState);
 			this._setConnectionState(this.peerConnection!.connectionState);
 		};
-
-		if (this.forceTurn) {
-			this._setStatus("forcing use of TURN server");
-			const config = this.peerConnection.getConfiguration();
-			config.iceTransportPolicy = "relay";
-			this.peerConnection.setConfiguration(config);
-		}
 
 		this.signaling.peer_id = this.peer_id;
 		this.signaling.connect();
