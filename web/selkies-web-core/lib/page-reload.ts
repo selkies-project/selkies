@@ -17,7 +17,7 @@
  * @module
  */
 import type { Plugin } from 'vite';
-import { serverUnavailable } from './util.ts';
+import { serverUnavailable } from './server-unavailable.ts';
 
 /**
  * Loads the page again when a module script or a stylesheet of its own failed.

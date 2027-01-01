@@ -86,7 +86,8 @@ await newest().accept('RESUMED 7');
 await wait(700);
 check('a session the network cut is resumed over one socket', sockets.length === before + 1 && newest().readyState === 1, sockets.length - before);
 
-const { serverAnswers, serverUnavailable } = await import('../../web/selkies-web-core/lib/util.ts');
+const { serverAnswers } = await import('../../web/selkies-web-core/lib/util.ts');
+const { serverUnavailable } = await import('../../web/selkies-web-core/lib/server-unavailable.ts');
 for (const status of [520, 521, 522, 523, 524, 525, 526, 530]) {
   Object.assign(globalThis, { fetch: () => Promise.resolve(new Response(null, { status })) });
   check(`Cloudflare ${status} does not count as an answering server`, await serverAnswers('https://session/') === null);

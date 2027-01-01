@@ -18,6 +18,7 @@ import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
 import { keepForReload, outlastsPage } from './page-storage.ts';
 import { queryViewOnly } from './page-url.ts';
+import { serverUnavailable } from './server-unavailable.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -442,15 +443,6 @@ export function getRoutePrefix(): string {
     const pathname = window.location.pathname;
     const dirPath = pathname.substring(0, pathname.lastIndexOf('/') + 1);
     return dirPath.replace(/\/$/, '');
-}
-
-/**
- * Whether a response indicates that a gateway cannot serve the origin.
- * @param status The HTTP status.
- * @returns True for a gateway or Cloudflare origin error.
- */
-export function serverUnavailable(status: number): boolean {
-    return [502, 503, 504, 530].includes(status) || (status >= 520 && status <= 526);
 }
 
 /** How long `serverAnswers` and `entryPageTag` wait for an answer. */
