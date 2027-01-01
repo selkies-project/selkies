@@ -430,6 +430,8 @@ export class WebRTCClient {
     forceTurn!: boolean;
     /** Whether `close` ended it, after which nothing connects it again. */
     _closed = false;
+    /** Identifies the latest playback request on the current connection. */
+    _playGeneration = 0;
     rtcPeerConfig!: PeerConfig;
     peerConnection!: RTCPeerConnection | null;
     _micTransceiver!: RTCRtpTransceiver | null | undefined;
@@ -1675,11 +1677,15 @@ export class WebRTCClient {
 
 	/**
 	 * Starts playback of the element. Engines refuse autoplay before a user
-	 * gesture; that refusal is reported through `onplaystreamrequired`. An
+	 * gesture; that refusal is reported through `onplaystreamrequired` only if
+	 * the request still belongs to the current connection and no newer play
+	 * request has superseded it. An
 	 * element whose source is the peer's stream is not reloaded: `load()` drops
 	 * what it decoded, and WebKit asks for no key frame to start again from.
 	 */
 	playStream(): void {
+		if (this._closed) return;
+		const generation = ++this._playGeneration;
 		if (!(this.element.srcObject instanceof MediaStream)) this.element.load();
 
 		var playPromise = this.element.play();
@@ -1687,6 +1693,7 @@ export class WebRTCClient {
 			playPromise.then((): void => {
 				this._setDebug("Stream is playing.");
 			}).catch((): void => {
+				if (this._closed || generation !== this._playGeneration) return;
 				if (this.onplaystreamrequired !== null) {
 					this.onplaystreamrequired();
 				} else {
@@ -1741,6 +1748,7 @@ export class WebRTCClient {
 	 * the next connection (`_resumeUplinks`).
 	 */
 	reset(): void {
+		this._playGeneration++;
 		this.cursor_cache = new Map();
 		this._uplinksReserved = false;
 
