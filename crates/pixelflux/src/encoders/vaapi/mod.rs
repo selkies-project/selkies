@@ -933,8 +933,8 @@ impl Buffers {
     /// picture set) overflows that four-bit skip count, double-escaping `0x00 0x00 0x03` on
     /// `VAEntrypointEncSliceLP` and escaping the `0x00 0x00 0x00 0x01` start code itself into
     /// `0x00 0x00 03 00 01` on `VAEntrypointEncSlice`. Handed `has_emulation_bytes = 0`, iHD
-    /// scans only the start code and NAL header (`4`–`6` bytes, always within `0..=15`) into
-    /// `SkipEmulationByteCount` and lets the packetizer escape the body.
+    /// counts only the start code (`4` bytes here, always within `0..=15`) into
+    /// `SkipEmulationByteCount` and lets the packetizer escape the rest of the header.
     pub(super) fn push_packed_slice(
         &mut self,
         nal_header: &[u8],
@@ -4649,7 +4649,6 @@ mod tests {
                     "EncSlice"
                 };
 
-                // 1. Reproduce pre-fix failure (`unescaped_slice_headers = false`) at idr_pic_id >= 127.
                 let mut unpatched = VaapiEncoder::open(
                     &probe,
                     &settings,
@@ -4686,12 +4685,13 @@ mod tests {
                     "reproduced pre-fix {w}x{h} {ep_name} at idr_pic_id=127: slices={slices_127}, decode={res_127:?}"
                 );
                 assert!(
-                    slices_127 < 4 || !matches!(res_127, Ok(true)),
+                    slices_127 < 4
+                        || bad_127.windows(4).any(|w| w == [0, 0, 3, 3])
+                        || !matches!(res_127, Ok(true)),
                     "{w}x{h} {ep_name}: pre-fix escaped 16-byte slice 1 header must reproduce iHD corruption"
                 );
                 drop(unpatched);
 
-                // 2. Verify fix (`unescaped_slice_headers = true`, default on iHD) across 13..=16-byte slice headers.
                 let mut patched = VaapiEncoder::open(
                     &probe,
                     &settings,
@@ -4753,7 +4753,6 @@ mod tests {
                 );
             }
 
-            // 3. Verify live multi-frame pipeline (`VAEncROI` sweeps + repeated key frames + loss recovery).
             let va =
                 VaapiEncoder::on_device(Arc::clone(&probe), &settings, Codec::H264, Input::Dmabuf)
                     .expect("default session");

@@ -256,7 +256,11 @@ impl Arm {
     /// default list puts first, to the front: a short-term one by its distance in frame numbers,
     /// an anchor by its long-term index. In a session keeping anchors the key frame is marked
     /// long-term under index 0 and each anchor after it under its index (memory management
-    /// operation 6), the one it is marked over leaving the buffer.
+    /// operation 6), the one it is marked over leaving the buffer. Across adjacent key frames,
+    /// `idr_pic_id` alternates between `0` and `1`: H.264 §7.4.3 asks only that back-to-back IDR
+    /// access units carry distinct values, and toggling keeps `ue(idr_pic_id)` at 1–3 bits
+    /// instead of growing to 33 bits and overflowing Intel VDEnc's 128-bit inline packed slice
+    /// header buffer over long-running sessions.
     pub(super) fn picture(
         &mut self,
         n: &Negotiated,
@@ -266,10 +270,6 @@ impl Arm {
         let frame_num = ((frame.pts - frame.key_pts) % u64::from(self.frame_num_range())) as u32;
         let poc = 2 * (frame.pts - frame.key_pts) as i32;
         if frame.key && frame.pts > 0 {
-            // H.264 §7.4.3 asks only that two back-to-back IDR access units carry distinct
-            // `idr_pic_id` values; toggling `0` and `1` keeps `ue(idr_pic_id)` at 1–3 bits
-            // rather than growing to 33 bits and overflowing Intel VDEnc's 128-bit inline
-            // packed-slice-header buffer after thousands of key frames.
             self.idr_pic_id ^= 1;
         }
         let long_term = |pts: u64| frame.long_term.iter().find(|l| l.0 == pts).map(|l| l.1);
