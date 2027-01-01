@@ -352,12 +352,14 @@ impl StillTiles {
     /// [`Self::miss`] clears `held` but leaves the queue in place. The next restart resets
     /// the page and drops any tiles still queued.
     ///
+    /// Dropping an overflowing replay leaves a refresh already started on the page
+    /// open. If a clear drops the next tile too, [`Self::part`] still owes that refresh its end.
+    ///
     /// A page that has not taken `QUEUED_MAX` of them is left the video in their place.
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let mut queue = self.queue.lock();
         if std::mem::take(&mut queue.discard_on_push) {
             queue.tiles.clear();
-            queue.open = None;
         }
         let ends = !more && queue.begun == Some(stamp);
         let mut tile = queue.tile(message, stamp, rect, more);
@@ -977,6 +979,19 @@ mod tests {
         );
         assert_eq!(taken(&page, &[restart(7)]).0, [2]);
         assert!(page.part(200).is_none());
+    }
+
+    #[test]
+    fn a_replay_still_ends_when_a_clear_drops_the_next_edit() {
+        let (page, _) = full_replay();
+        assert!(page.part(QUEUED_MAX).is_some());
+        assert_eq!(&page.part(200).unwrap()[3..], &wire(4, 16, true)[..]);
+        let rect = [0, 32, 64, 16];
+        taken(
+            &page,
+            &[damage(5, rect), tile(6, 32, false), damage(7, rect)],
+        );
+        assert_eq!(rest(&page, 200), [end_message(4)]);
     }
 
     #[test]
