@@ -444,6 +444,15 @@ export function getRoutePrefix(): string {
     return dirPath.replace(/\/$/, '');
 }
 
+/**
+ * Whether a response indicates that a gateway cannot serve the origin.
+ * @param status The HTTP status.
+ * @returns True for a gateway or Cloudflare origin error.
+ */
+export function serverUnavailable(status: number): boolean {
+    return [502, 503, 504, 530].includes(status) || (status >= 520 && status <= 526);
+}
+
 /** How long `serverAnswers` and `entryPageTag` wait for an answer. */
 const SERVER_ANSWER_MS = 5000;
 
@@ -451,8 +460,8 @@ const SERVER_ANSWER_MS = 5000;
  * The server's answer to a plain GET on one of its endpoints, or null where it
  * gave none: nothing answered within SERVER_ANSWER_MS (a path that swallows
  * packets holds a fetch open for minutes), or the answer says it is not up
- * (502, 503, 504: a gateway in front of a stopped server, or the server itself
- * still starting). A page reloaded into a server stopping or starting lands on
+ * (502, 503, 504, or Cloudflare 520–526 and 530: a gateway in front of a
+ * stopped or unreachable server, or the server itself still starting). A page reloaded into a server stopping or starting lands on
  * an error page with nothing left to retry, so a core reloads only once this
  * returns an answer.
  * @param url
@@ -463,7 +472,7 @@ export async function serverAnswers(url: string, headers?: Record<string, string
     try {
         const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(SERVER_ANSWER_MS) : undefined;
         const res = await fetch(url, { cache: 'no-store', headers, signal });
-        return [502, 503, 504].includes(res.status) ? null : res;
+        return serverUnavailable(res.status) ? null : res;
     } catch (e) {
         return null;
     }

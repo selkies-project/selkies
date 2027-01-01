@@ -86,5 +86,45 @@ await newest().accept('RESUMED 7');
 await wait(700);
 check('a session the network cut is resumed over one socket', sockets.length === before + 1 && newest().readyState === 1, sockets.length - before);
 
+const { serverAnswers, serverUnavailable } = await import('../../web/selkies-web-core/lib/util.ts');
+for (const status of [520, 521, 522, 523, 524, 525, 526, 530]) {
+  Object.assign(globalThis, { fetch: () => Promise.resolve(new Response(null, { status })) });
+  check(`Cloudflare ${status} does not count as an answering server`, await serverAnswers('https://session/') === null);
+}
+Object.assign(globalThis, { fetch: () => Promise.resolve(new Response(null, { status: 409 })) });
+check('a transport mode response still counts as an answer', (await serverAnswers('https://session/'))?.status === 409);
+
+// Drive the inline lost-file handler through its DOM events and first probe.
+const { reloadOnLostFile } = await import('../../web/selkies-web-core/lib/page-reload.ts');
+class Script {
+  src = 'https://session/assets/core.js';
+  matches(): boolean { return true; }
+}
+const script = new Script();
+const listeners = new Map<string, (event: object) => void>();
+let timer: (() => void) | undefined;
+let reloads = 0;
+const originalTimer = globalThis.setTimeout;
+Object.assign(globalThis, {
+  HTMLScriptElement: Script, HTMLLinkElement: class {},
+  history: { state: null, replaceState: () => {} },
+  location: { href: 'https://session/', origin: 'https://session', reload: () => { reloads++; } },
+  document: { readyState: 'complete', querySelectorAll: () => [script], addEventListener: (type: string, handler: (event: object) => void) => { listeners.set(type, handler); } },
+  setTimeout: (handler: () => void, delay: number) => { if (delay === 1000 || delay === 2000) timer = handler; return 1; },
+  fetch: () => Promise.resolve(new Response(null, { status: 521 })),
+});
+reloadOnLostFile(serverUnavailable);
+listeners.get('error')?.({ type: 'error', target: script });
+timer?.();
+await Promise.resolve();
+await Promise.resolve();
+check('a lost-file reload waits through a Cloudflare 521', reloads === 0, reloads);
+Object.assign(globalThis, { fetch: () => Promise.resolve(new Response(null, { status: 200 })) });
+timer?.();
+await Promise.resolve();
+await Promise.resolve();
+check('a lost-file reload proceeds when the server returns', reloads === 1, reloads);
+Object.assign(globalThis, { setTimeout: originalTimer });
+
 console.log(`[signaling-reconnect] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);

@@ -17,6 +17,7 @@
  * @module
  */
 import type { Plugin } from 'vite';
+import { serverUnavailable } from './util.ts';
 
 /**
  * Loads the page again when a module script or a stylesheet of its own failed.
@@ -28,8 +29,8 @@ import type { Plugin } from 'vite';
  * dashboard has come, and Chromium holds `load` back for a `<video>` without a
  * frame, which on a still screen is until something moves on it.
  *
- * The page is reloaded only once the server answers for it (502, 503 and 504
- * are a gateway saying that it does not, and five seconds of silence are no
+ * The page is reloaded only once the server answers for it (gateway and
+ * Cloudflare origin errors say that it does not, and five seconds of silence are no
  * answer either), since the browser's error page would have nothing left to
  * retry. The first wait is a second, which mostly keeps the new page's
  * connection more than `RECONNECT_DEBOUNCE_MS` behind that of a page that
@@ -41,9 +42,10 @@ import type { Plugin } from 'vite';
  * the reloads, which outlives them also where storage is refused; a page that
  * loads whole starts the count over.
  *
- * The pages carry this function's source, so it uses nothing outside itself.
+ * The pages carry this function's source and the status predicate it takes.
+ * @param unavailable Whether a response says the origin is unavailable.
  */
-function reloadOnLostFile(): void {
+export function reloadOnLostFile(unavailable: (status: number) => boolean): void {
     const MAX_RELOADS = 3;
     const FILES = 'script[type=module][src], script[type=after-core], link[rel=stylesheet]';
     const state: unknown = history.state;
@@ -60,7 +62,7 @@ function reloadOnLostFile(): void {
             setTimeout(() => { silence.abort(); }, 5000);
             try {
                 const res = await fetch(location.href, { method: 'HEAD', cache: 'no-store', redirect: 'manual', signal: silence.signal });
-                served = ![502, 503, 504].includes(res.status);
+                served = !unavailable(res.status);
             } catch { /* nothing answers yet */ }
         }
         count(reloads + 1);
@@ -109,7 +111,7 @@ export function pageReload(): Plugin {
         apply: 'build',
         transformIndexHtml: {
             order: 'pre',
-            handler: () => [{ tag: 'script', children: `(${reloadOnLostFile.toString()})()`, injectTo: 'head' }],
+            handler: () => [{ tag: 'script', children: `(${reloadOnLostFile.toString()})(${serverUnavailable.toString()})`, injectTo: 'head' }],
         },
     };
 }
