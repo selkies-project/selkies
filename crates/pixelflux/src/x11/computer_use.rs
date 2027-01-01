@@ -576,11 +576,11 @@ impl CuX11Backend {
     fn type_with_transient_binds(
         &self,
         keysyms: &[u32],
+        agent_ptr_id: Option<u16>,
         seq: &mut dyn FnMut(&HashMap<u32, u32>),
     ) -> Result<(), String> {
         let setup = self.conn.setup();
         let (lo, hi) = (setup.min_keycode, setup.max_keycode);
-        let agent_ptr_id = self.mpx_devices.get().master_ptr_id;
         let mut chosen: Vec<u32> = Vec::with_capacity(keysyms.len());
         let (span_lo, count, per, bound_syms, map, core_chosen) = {
             self.conn
@@ -721,9 +721,15 @@ impl CuX11Backend {
         // Settle: clients consume the queued MappingNotify + key events and re-fetch the
         // BOUND map before the spares disappear again.
         thread::sleep(TRANSIENT_BIND_SETTLE);
-        if let Err(e) =
-            self.restore_transient_binds(span_lo, count, per, &bound_syms, &chosen, &core_chosen)
-        {
+        if let Err(e) = self.restore_transient_binds(
+            span_lo,
+            count,
+            per,
+            &bound_syms,
+            &chosen,
+            &core_chosen,
+            agent_ptr_id,
+        ) {
             eprintln!("[ComputerUse] transient keysym restore failed: {e}");
         }
         Ok(())
@@ -776,6 +782,7 @@ impl CuX11Backend {
     /// grab and only spares still carrying OUR content are cleared; a keycode another
     /// client (selkies' allocator) claimed during the settle window keeps that client's
     /// content — this restore can never clobber a foreign binding.
+    #[allow(clippy::too_many_arguments)]
     fn restore_transient_binds(
         &self,
         span_lo: u32,
@@ -784,6 +791,7 @@ impl CuX11Backend {
         bound_syms: &[u32],
         chosen: &[u32],
         core_chosen: &[u32],
+        agent_ptr_id: Option<u16>,
     ) -> Result<(), String> {
         self.conn
             .grab_server()
@@ -791,7 +799,7 @@ impl CuX11Backend {
         let _guard = ServerGrabGuard { conn: &self.conn };
         let res =
             self.restore_transient_binds_on_current_kbd(span_lo, count, per, bound_syms, chosen);
-        if let Some(agent_ptr_id) = self.mpx_devices.get().master_ptr_id
+        if let Some(agent_ptr_id) = agent_ptr_id
             && !core_chosen.is_empty()
         {
             self.set_conn_client_pointer(CORE_MASTER_POINTER_ID);
@@ -1100,7 +1108,7 @@ impl CuBackend for CuX11Backend {
     }
 
     fn with_transient_keysyms(&self, keysyms: &[u32], seq: &mut dyn FnMut(&HashMap<u32, u32>)) {
-        let _ = self.active_mpx_devices();
+        let agent_ptr_id = self.active_mpx_devices().master_ptr_id;
         // Dedup defensively; a duplicate would burn a spare keycode for nothing.
         let mut unique: Vec<u32> = Vec::with_capacity(keysyms.len());
         for &s in keysyms {
@@ -1112,7 +1120,7 @@ impl CuBackend for CuX11Backend {
             seq(&HashMap::new());
             return;
         }
-        if let Err(e) = self.type_with_transient_binds(&unique, seq) {
+        if let Err(e) = self.type_with_transient_binds(&unique, agent_ptr_id, seq) {
             eprintln!("[ComputerUse] transient keysym bind failed ({e}); typing without it");
             seq(&HashMap::new());
         }
@@ -1733,6 +1741,43 @@ mod tests {
         assert_eq!(switch_be.conn_client_ptr.get(), agent_master_ptr);
         switch_be.mouse_move(160.0, 160.0);
         assert_eq!(switch_be.conn_client_ptr.get(), CORE_MASTER_POINTER_ID);
+        while obs.poll_for_event().unwrap().is_some() {}
+        let mut core_transient_kc = 0u32;
+        switch_be.with_transient_keysyms(&[0x20ac], &mut |map| {
+            assert_eq!(
+                switch_be.conn_client_ptr.get(),
+                CORE_MASTER_POINTER_ID,
+                "transient keysym bind after Agent -> Core switch must keep ClientPointer on Core"
+            );
+            core_transient_kc = *map
+                .get(&0x20ac)
+                .expect("transient keysym must bind on Core");
+            switch_be.key(core_transient_kc, true);
+            switch_be.key(core_transient_kc, false);
+        });
+        assert_eq!(
+            switch_be.conn_client_ptr.get(),
+            CORE_MASTER_POINTER_ID,
+            "transient keysym restore after Agent -> Core switch must keep ClientPointer on Core"
+        );
+        let _ = switch_be.sync();
+        let mut core_transient_user = false;
+        let mut core_transient_agent = false;
+        while let Some(ev) = obs.poll_for_event().unwrap() {
+            if let Event::KeyPress(e) = ev
+                && u32::from(e.detail) == core_transient_kc
+            {
+                if e.event == user_win {
+                    core_transient_user = true;
+                } else if e.event == agent_win {
+                    core_transient_agent = true;
+                }
+            }
+        }
+        assert!(
+            core_transient_user && !core_transient_agent,
+            "transient keysym after Agent -> Core switch must type into user_win, not agent_win"
+        );
         switch_be.mouse_move(2150.0, 1250.0);
         let _ = switch_be.sync();
         assert_eq!(
