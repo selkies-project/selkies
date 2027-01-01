@@ -2761,6 +2761,7 @@ mod tests {
     async fn a_frame_too_long_for_a_paced_path_goes_in_pieces_with_audio_between() {
         let (client, written, _pings, writer) = logged_socket(12);
         client.set_frag();
+        stamp(&client, 0, 0);
         client.flight.lock().pace_at(100_000.0, now());
         let alone: Waiting = Arc::new(|| false);
         client
@@ -2775,6 +2776,10 @@ mod tests {
             .unwrap()
             .await
             .unwrap();
+        // The page counts the audio before the last piece, whose end it moves.
+        let end = (5000 + 2 * count) as u64;
+        stamp(&client, end, 0);
+        assert_ne!(client.flight.lock().counted_frame(), Some(1));
         client.reply(Frame::text("1234567"));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let lens = written.lock().clone();
@@ -2791,6 +2796,8 @@ mod tests {
             .sum();
         assert_eq!(pieces, 5000, "{lens:?}");
         assert_eq!(lens.len(), 2 + count, "{lens:?}");
+        stamp(&client, end + 100, 1);
+        assert_eq!(client.flight.lock().counted_frame(), Some(1));
         writer.abort();
     }
 
