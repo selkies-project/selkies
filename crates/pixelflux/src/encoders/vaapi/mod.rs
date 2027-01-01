@@ -75,8 +75,8 @@ use crate::CaptureSettings;
 /// AMD's VCE is the exception for H.264: it codes a picture cut into four slices at less than
 /// half its one-slice rate (Radeon Pro VII, 2160p: 44.6 against 20.4 ms a frame, 1080p: 8.7
 /// against 5.7), where its HEVC and every other engine measured here cost nothing for them.
-/// The low-power H.264 of Skylake and Broxton is the other (`whole_picture_vdenc`), one slice
-/// where a session takes it, which it does only where the driver offers no full entry point.
+/// Intel's Gen 9 and Gen 9.5 H.264 encoders (`whole_picture_vdenc`) are the other, kept as one
+/// slice on both entry points so neither engine corrupts a slice band across frames.
 const SLICES: u32 = 4;
 /// The bytes a coded buffer holds: the uncompressed picture and some, an upper bound on any
 /// frame.
@@ -307,16 +307,18 @@ pub(crate) struct Device {
     vendor: String,
     /// Whether the device encodes H.264 on AMD's VCE (`amd_vce`).
     vce: bool,
-    /// Whether the device's low-power H.264 encoder codes a picture as one slice only
-    /// (`whole_picture_vdenc`).
+    /// Whether the device is an Intel Gen 9 or Gen 9.5 part whose H.264 encoders are kept to one
+    /// slice a picture and no constant-quantizer regions of interest (`whole_picture_vdenc`).
     whole_picture_vdenc: bool,
 }
 
-/// Whether the render node `fd` is an Intel part whose low-power H.264 encoder walks a picture
-/// once, top to bottom, wherever its slices are cut: Skylake and Broxton, told by the PCI
-/// device the kernel names, since their drivers list the entry point, and iHD a slice
-/// structure, as they do for the later parts that code the cut. A picture of four slices came
-/// out corrupt below the first there (HD 530), and whole from the full entry point.
+/// Whether the render node `fd` is an Intel Gen 9 or Gen 9.5 part whose H.264 encoders are kept
+/// to a single slice a picture: Skylake, Broxton, Gemini Lake, Kaby Lake, Amber Lake, Coffee
+/// Lake, Whiskey Lake, and Comet Lake, told by the PCI device the kernel names, since their
+/// drivers list both entry points and iHD reports multi-slice structures on them. A four-slice
+/// H.264 picture corrupts slice bands below the first on Gen 9 and Gen 9.5 (measured on Skylake
+/// HD 530 and Comet Lake UHD 620, `0x9b41`, across both `VAEntrypointEncSliceLP` and
+/// `VAEntrypointEncSlice` at `2496x1392` and `2508x1402`).
 fn whole_picture_vdenc(fd: c_int) -> bool {
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
@@ -331,14 +333,27 @@ fn whole_picture_vdenc(fd: c_int) -> bool {
         let text = std::fs::read_to_string(path).ok()?;
         u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
     };
-    id("vendor") == Some(0x8086) && id("device").is_some_and(skylake_or_broxton)
+    id("vendor") == Some(0x8086) && id("device").is_some_and(gen9_or_broxton)
 }
 
-/// Whether an Intel PCI device id is a Skylake or a Broxton part's.
-fn skylake_or_broxton(device: u32) -> bool {
+/// Whether an Intel PCI device id belongs to a Gen 9 or Gen 9.5 part (Skylake, Broxton / Apollo
+/// Lake, Gemini Lake, Kaby Lake, Amber Lake, Coffee / Whiskey Lake, or Comet Lake).
+fn gen9_or_broxton(device: u32) -> bool {
     matches!(
         device,
-        0x1900..=0x19ff | 0x0a84 | 0x1a84 | 0x1a85 | 0x5a84 | 0x5a85
+        0x1900..=0x19ff
+            | 0x0a84
+            | 0x1a84
+            | 0x1a85
+            | 0x5a84
+            | 0x5a85
+            | 0x3184
+            | 0x3185
+            | 0x5900..=0x59ff
+            | 0x87c0
+            | 0x87ca
+            | 0x3e00..=0x3eff
+            | 0x9b00..=0x9bff
     )
 }
 
@@ -504,10 +519,10 @@ impl Device {
         self.vendor.contains("radeonsi") && !self.vce
     }
 
-    /// Whether an H.264 picture of `entrypoint` is left as one slice (`SLICES`): on AMD's VCE,
-    /// and on a low-power encoder that codes no other cut.
-    fn one_slice_h264(&self, entrypoint: VAEntrypoint) -> bool {
-        self.vce || (self.whole_picture_vdenc && entrypoint == VAEntrypointEncSliceLP)
+    /// Whether an H.264 picture is left as one slice (`SLICES`): on AMD's VCE, and on Intel's
+    /// Gen 9 and Gen 9.5 encoders across both entry points.
+    fn one_slice_h264(&self, _entrypoint: VAEntrypoint) -> bool {
+        self.vce || self.whole_picture_vdenc
     }
 
     /// Whether a session keeps anchors (`ReferenceWindow::with_anchors`): the driver codes a
@@ -1134,16 +1149,20 @@ const REFINE_REACH: u32 = 10;
 const INTEL_VDENC_NATIVE_ROI: u32 = 3;
 
 /// The regions of interest a frame may name (`Negotiated::roi_regions`), from the driver's
-/// `VAConfigAttribEncROI`: none where it reports none, or at a constant rate whose rate control
-/// takes no quantizer deltas (bit 9). On Intel's low-power entry point at a constant quantizer
-/// no more than `INTEL_VDENC_NATIVE_ROI`: iHD's VDEnc from Gen9 to Gen12 copies the delta of
-/// every region it is handed into a stack array of three when they share at most three deltas,
-/// which one refinement always does, so a fourth region writes past it and a frame naming a
-/// dozen aborted the process on `__stack_chk_fail` inside `vaEndPicture` (N97, a window dragged
+/// `VAConfigAttribEncROI`: none where it reports none, at a constant rate whose rate control
+/// takes no quantizer deltas (bit 9), or at a constant quantizer on Intel Gen 9 and Gen 9.5
+/// (`whole_picture_vdenc`), where iHD's H.264 quantizer-delta path corrupts slice bands across
+/// refreshes (`0x9b41` at `2496x1392` and `2508x1402`). On later Intel parts' low-power entry
+/// point at a constant
+/// quantizer no more than `INTEL_VDENC_NATIVE_ROI`: iHD's VDEnc from Gen9 to Gen12 copies the
+/// delta of every region it is handed into a stack array of three when they share at most three
+/// deltas, which one refinement always does, so a fourth region writes past it and a frame naming
+/// a dozen aborted the process on `__stack_chk_fail` inside `vaEndPicture` (N97, a window dragged
 /// at 144 fps). Its rate control hands the regions to the firmware instead.
 fn roi_regions(
     attribute: Option<u32>,
     hardware: Hardware,
+    whole_picture_vdenc: bool,
     entrypoint: VAEntrypoint,
     cbr: bool,
 ) -> u32 {
@@ -1152,6 +1171,9 @@ fn roi_regions(
     };
     let qp_deltas_under_rate_control = v & (1 << 9) != 0;
     if cbr && !qp_deltas_under_rate_control {
+        return 0;
+    }
+    if !cbr && whole_picture_vdenc {
         return 0;
     }
     let regions = v & 0xff;
@@ -1323,7 +1345,7 @@ impl VaapiEncoder {
                 .filter(|p| listed.contains(p))
                 .map(|p| (p, device.encode_entrypoints(p)))
                 .find(|(_, entrypoints)| !entrypoints.is_empty());
-            let Some((profile, mut entrypoints)) = served else {
+            let Some((profile, entrypoints)) = served else {
                 last.get_or_insert_with(|| {
                     format!(
                         "this VA-API driver encodes no {} {} at {bit_depth} bits",
@@ -1334,14 +1356,8 @@ impl VaapiEncoder {
                 continue;
             };
             if codec == Codec::H264 && device.whole_picture_vdenc {
-                entrypoints.sort_by_key(|&e| e == VAEntrypointEncSliceLP);
                 crate::log::debug!(
-                    "[vaapi] This device's low-power H.264 encoder codes one slice a picture: {}",
-                    if entrypoints[0] == VAEntrypointEncSliceLP {
-                        "the driver offers no full entry point, so the session codes one slice."
-                    } else {
-                        "H.264 tries the full entry point first."
-                    }
+                    "[vaapi] Intel Gen9/Gen9.5 H.264 device: coding one slice a picture."
                 );
             }
             for entrypoint in entrypoints {
@@ -1539,6 +1555,7 @@ impl VaapiEncoder {
                 roi_regions: roi_regions(
                     device.attribute(profile, entrypoint, VAConfigAttribEncROI),
                     device.hardware(),
+                    device.whole_picture_vdenc,
                     entrypoint,
                     rate.cbr,
                 ),
@@ -2294,11 +2311,14 @@ impl VaapiEncoder {
     }
 
     /// The regions of interest of `refinement` into `out`: a rectangle a run of its blocks
-    /// along a row, each at the quantizer delta from the rate control's last to the target,
-    /// within its reach, and neither end of it under the lowest quantizer a picture is coded at
-    /// (`h264::MIN_QP`): a paint-over quality of 10 or finer has its target there, and a region
-    /// ends at the floor. The driver reads the rectangles through the parameter's pointer when the
-    /// picture is issued, so they live in the session until then.
+    /// along a row, each spanning whole `BLOCK` x `BLOCK` blocks over the aligned encode surface
+    /// (whose margin past the picture the stream crops) at the quantizer delta from the rate
+    /// control's last to the target, within its reach, and neither end of it under the lowest
+    /// quantizer a picture is coded at (`h264::MIN_QP`): a paint-over quality of 10 or finer has
+    /// its target there, and a region ends at the floor. Clamping to the unaligned picture size
+    /// instead would hand the driver partial-macroblock rectangles along the right and bottom
+    /// edges. The driver reads the rectangles through the parameter's pointer when the picture is
+    /// issued, so they live in the session until then.
     fn roi_parameter(&mut self, refinement: &crate::ledger::Refinement, out: &mut Buffers) {
         use crate::ledger::BLOCK;
         let hw = |index: i32| {
@@ -2309,7 +2329,7 @@ impl VaapiEncoder {
         let reach = refinement.reach.min(i32::MAX as u32) as i32;
         let delta = (hw(refinement.target) - hw(refinement.from)).clamp(-reach, 0) as i8;
         let plan = &refinement.plan;
-        let (width, height) = (self.negotiated.width as i32, self.negotiated.height as i32);
+        let (width, height) = (self.surface_width as i32, self.surface_height as i32);
         self.roi.clear();
         for row in 0..plan.rows {
             let mut col = 0;
@@ -3615,18 +3635,22 @@ mod tests {
     }
 
     /// Intel's low-power H.264 encoder is named no more regions than its three native zones at a
-    /// constant quantizer, and every region it reports under its rate control.
+    /// constant quantizer on Gen 11 and later, none at a constant quantizer on Gen 9 and Gen 9.5,
+    /// and every region it reports under its rate control.
     #[test]
     fn intel_low_power_constant_quantizer_names_at_most_three_regions() {
         let lp = VAEntrypointEncSliceLP;
         let full = VAEntrypointEncSlice;
         let intel = Hardware::VaapiIntel;
-        assert_eq!(roi_regions(Some(0x210), intel, lp, false), 3);
-        assert_eq!(roi_regions(Some(0x210), intel, lp, true), 16);
-        assert_eq!(roi_regions(Some(0x010), intel, lp, true), 0);
-        assert_eq!(roi_regions(Some(0x210), intel, full, false), 16);
-        assert_eq!(roi_regions(Some(0x002), intel, lp, false), 2);
-        assert_eq!(roi_regions(None, intel, lp, false), 0);
+        assert_eq!(roi_regions(Some(0x210), intel, false, lp, false), 3);
+        assert_eq!(roi_regions(Some(0x210), intel, false, lp, true), 16);
+        assert_eq!(roi_regions(Some(0x010), intel, false, lp, true), 0);
+        assert_eq!(roi_regions(Some(0x210), intel, false, full, false), 16);
+        assert_eq!(roi_regions(Some(0x210), intel, true, lp, false), 0);
+        assert_eq!(roi_regions(Some(0x210), intel, true, full, false), 0);
+        assert_eq!(roi_regions(Some(0x210), intel, true, full, true), 16);
+        assert_eq!(roi_regions(Some(0x002), intel, false, lp, false), 2);
+        assert_eq!(roi_regions(None, intel, false, lp, false), 0);
     }
 
     /// A held key frame gets a second of the rate, and never less than 1.6 bits a pixel.

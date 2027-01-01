@@ -2425,24 +2425,30 @@ fn an_h264_picture_on_vce_is_one_slice() {
     }
 }
 
-/// A part whose low-power H.264 encoder codes one slice a picture encodes H.264 on the full
-/// entry point, in four slices, where the driver offers one, and on the low-power one in a
-/// single slice where it does not; its HEVC, and every other part, stay on the low-power one.
+/// An Intel Gen 9 or Gen 9.5 part (`whole_picture_vdenc`) encodes H.264 as a single slice on
+/// whichever entry point the session opens (`VAEntrypointEncSliceLP` at a constant quantizer, or
+/// `VAEntrypointEncSlice` where the low-power entry point is absent or lacks constant-rate mode),
+/// and takes no constant-quantizer regions of interest; its HEVC, and every later part, keep four
+/// slices on the low-power entry point.
 #[test]
-fn h264_avoids_a_low_power_encoder_that_codes_one_slice() {
+fn h264_on_gen9_codes_one_slice_on_both_entrypoints_without_cqp_roi() {
     let both = vec![VAEntrypointEncSliceLP, VAEntrypointEncSlice];
+    let full_only = vec![VAEntrypointEncSlice];
     let low_power_only = vec![VAEntrypointEncSliceLP];
-    for (whole_picture, entrypoints, codec, low_power, slices) in [
-        (true, &both, Codec::H264, false, 4),
-        (true, &low_power_only, Codec::H264, true, 1),
-        (true, &both, Codec::H265, true, 4),
-        (false, &both, Codec::H264, true, 4),
+    for (whole_picture, entrypoints, codec, cbr, low_power, slices, refines) in [
+        (true, &both, Codec::H264, false, true, 1, false),
+        (true, &full_only, Codec::H264, false, false, 1, false),
+        (true, &full_only, Codec::H264, true, false, 1, true),
+        (true, &low_power_only, Codec::H264, false, true, 1, false),
+        (true, &both, Codec::H265, false, true, 4, false),
+        (false, &both, Codec::H264, false, true, 4, true),
     ] {
         let mut driver = Driver::generous();
         driver.entrypoints = entrypoints.clone();
+        driver.attributes.push((VAConfigAttribEncROI, 0x208));
         mock::reset(driver);
         let node = std::fs::File::open("/dev/null").unwrap();
-        let mut device = Device::on(&mock::api(), node.into(), "stand-in").unwrap();
+        let mut device = Device::on(&mock::api(), node.into(), "Intel iHD stand-in").unwrap();
         assert!(
             !device.whole_picture_vdenc,
             "a node the kernel names no PCI device for is not such a part"
@@ -2450,13 +2456,14 @@ fn h264_avoids_a_low_power_encoder_that_codes_one_slice() {
         device.whole_picture_vdenc = whole_picture;
         let mut enc = VaapiEncoder::on_device(
             Arc::new(device),
-            &settings(codec, false),
+            &settings(codec, cbr),
             codec,
             Input::Host { rgba: false },
         )
         .unwrap();
-        let case = format!("{codec:?}, whole-picture {whole_picture}, {entrypoints:?}");
+        let case = format!("{codec:?}, whole-picture {whole_picture}, cbr {cbr}, {entrypoints:?}");
         assert_eq!(enc.low_power(), low_power, "{case}");
+        assert_eq!(enc.refines().is_some(), refines, "{case}");
         encode(&mut enc, 0, true);
         assert_eq!(
             mock::with(|d| d.last_buffers(VAEncSliceParameterBufferType).len()),
@@ -2466,14 +2473,18 @@ fn h264_avoids_a_low_power_encoder_that_codes_one_slice() {
     }
 }
 
-/// The PCI ids the kernel lists for Skylake and Broxton, and none of a later part's.
+/// The PCI ids the kernel lists for Intel Gen 9 and Gen 9.5 parts (Skylake, Broxton / Apollo
+/// Lake, Gemini Lake, Kaby Lake, Amber Lake, Coffee / Whiskey Lake, and Comet Lake), and none of
+/// Gen 11 or later.
 #[test]
-fn skylake_and_broxton_are_told_by_their_pci_ids() {
-    for id in [0x1902, 0x1912, 0x1916, 0x193b, 0x0a84, 0x5a85] {
-        assert!(skylake_or_broxton(id), "{id:#x}");
+fn gen9_and_broxton_are_told_by_their_pci_ids() {
+    for id in [
+        0x1902, 0x1912, 0x1916, 0x193b, 0x0a84, 0x5a85, 0x3185, 0x5912, 0x87c0, 0x3e92, 0x9b41,
+    ] {
+        assert!(gen9_or_broxton(id), "{id:#x}");
     }
-    for id in [0x5912, 0x3e92, 0x3185, 0x9a49, 0x46d1, 0x56a0] {
-        assert!(!skylake_or_broxton(id), "{id:#x}");
+    for id in [0x8a52, 0x9a49, 0x46d1, 0x56a0, 0xa780] {
+        assert!(!gen9_or_broxton(id), "{id:#x}");
     }
 }
 
@@ -3008,6 +3019,61 @@ fn a_refinement_ends_at_the_lowest_quantizer_a_picture_is_coded_at() {
         assert!(ledger.settled(), "{case}: blocks left to refine");
         assert_eq!(ledger.plan(1, usize::MAX, refiner.runs), None, "{case}");
     }
+}
+
+/// On a picture whose width and height are not multiples of an H.264 macroblock (`2508x1402`,
+/// padded to `2512x1408`), regions of interest covering the right and bottom edges span whole
+/// `16x16` macroblocks over the aligned encode surface rather than partial `12`- or `10`-pixel
+/// strips clipped to the cropped picture size.
+#[test]
+fn regions_of_interest_span_whole_macroblocks_on_an_unaligned_picture() {
+    use crate::ledger::{BlockLedger, Refinement};
+    let (uw, uh) = (2508, 1402);
+    let mut driver = Driver::generous();
+    driver.attributes.push((VAConfigAttribEncROI, 0x210));
+    mock::reset(driver);
+    let s = CaptureSettings {
+        width: uw,
+        height: uh,
+        ..settings(Codec::H264, false)
+    };
+    let mut enc = open(Codec::H264, &s).expect("unaligned H.264 session");
+    assert_eq!((enc.surface_width, enc.surface_height), (2512, 1408));
+    let refiner = enc.refines().expect("the driver takes regions");
+    let mut ledger = BlockLedger::new(uw, uh);
+    // Hold only the last row (y = 1392..1402) and rightmost block (x = 2496..2508) still while
+    // damaging the interior rows above so the first refinement plan covers the unaligned edges.
+    ledger.frame([&smithay::utils::Rectangle::new(
+        (0, 0).into(),
+        (uw, 1392).into(),
+    )]);
+    ledger.frame([&smithay::utils::Rectangle::new(
+        (0, 0).into(),
+        (uw, 1392).into(),
+    )]);
+    let plan = ledger.plan(1, 256, refiner.runs).expect("edge plan");
+    let refinement = Refinement {
+        plan,
+        target: 16,
+        from: 20,
+        reach: refiner.reach,
+    };
+    let raw = vec![0x40; (uw * uh * 4) as usize];
+    enc.encode_host(&raw, (uw * 4) as usize, false, 0, 20, true)
+        .expect("key frame");
+    enc.refine_blocks(&refinement);
+    enc.encode_host(&raw, (uw * 4) as usize, false, 1, 20, false)
+        .expect("refined delta frame");
+    let regions = regions_of_interest().expect("edge regions");
+    assert_eq!(regions.len(), 1, "{regions:?}");
+    let (x, y, w, h, _) = regions[0];
+    assert_eq!(
+        (x, y, w, h),
+        (0, 1392, 2512, 16),
+        "bottom-edge run spans the full 2512x16 macroblock row on the 2512x1408 surface"
+    );
+    assert_eq!(w % 16, 0);
+    assert_eq!(h % 16, 0);
 }
 
 /// A driver offering HEVC temporal motion-vector prediction is told it on predicted frames, with
