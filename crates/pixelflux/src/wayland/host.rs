@@ -3480,6 +3480,7 @@ fn place_keysyms(text: &str, layout: u32, keysyms: &[u32]) -> Vec<(u32, u32)> {
 
 /// Ask the portal for an EIS socket and bring an injector up on it, or `None` when the backend
 /// refuses `ConnectToEIS` (leaving the `Notify*` path live) or the EIS handshake binds nothing.
+/// A session that granted an EIS socket may refuse `Notify*` even if the handshake failed.
 fn open_eis(session: &PortalSession) -> Option<EiInjector> {
     let fd = match session.connect_to_eis() {
         Ok(fd) => fd,
@@ -3497,7 +3498,7 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(
-                "[HostCapture] EIS injector unavailable ({e}); input goes through the portal."
+                "[HostCapture] EIS injector unavailable ({e}); the portal may refuse input on this session."
             );
             None
         }

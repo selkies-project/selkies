@@ -50,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
-use reis::handshake::ei_handshake_blocking;
+use reis::handshake::{EiHandshaker, HandshakeResp};
 use smithay::input::keyboard::xkb;
 
 use crate::wayland::eikeymap::TextKeymap;
@@ -59,6 +59,9 @@ use crate::wayland::wlclient::wake_pipe;
 
 /// evdev keycodes carry an 8-count offset from xkb keycodes.
 const EVDEV_OFFSET: u32 = 8;
+
+/// How long a silent or stalled EIS peer has to finish its handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long input is held for a keymap change before the change counts as failed. Mutter
 /// 50.1 resumed the replacement keyboard 12 ms after the call at the median and 25 ms at most
@@ -152,7 +155,7 @@ type HostKeymap = Arc<Mutex<Option<(String, u32)>>>;
 impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
     /// only once the handshake has bound a keyboard or a pointer. The worker thread owns the
-    /// socket for the session's life.
+    /// socket for the session's life. A silent peer is bounded by the handshake deadline.
     pub(crate) fn spawn(
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
@@ -594,6 +597,49 @@ struct Worker {
     keymap: HostKeymap,
 }
 
+/// Bound the wait for a silent or stalled EIS handshake, including one begun but not finished.
+/// The blocking reis helper has no deadline and can hold session setup forever.
+fn handshake(context: &ei::Context) -> Result<HandshakeResp, String> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut handshaker = EiHandshaker::new("pixelflux", ei::handshake::ContextType::Sender);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out".into());
+        }
+        let timeout = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        let mut fd = libc::pollfd {
+            fd: context.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `fd` points to one initialized pollfd for the duration of the call.
+        let n = unsafe { libc::poll(&mut fd, 1, timeout) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll: {error}"));
+        }
+        if n == 0 {
+            continue;
+        }
+        context.read().map_err(|e| e.to_string())?;
+        while let Some(event) = context.pending_event() {
+            let event = match event {
+                reis::PendingRequestResult::Request(event) => event,
+                other => return Err(format!("event: {other:?}")),
+            };
+            if let Some(response) = handshaker.handle_event(event).map_err(|e| e.to_string())? {
+                return Ok(response);
+            }
+        }
+    }
+}
+
 impl Worker {
     fn run(
         context: ei::Context,
@@ -612,11 +658,7 @@ impl Worker {
             finished,
             keymap,
         } = ends;
-        let resp = match ei_handshake_blocking(
-            &context,
-            "pixelflux",
-            ei::handshake::ContextType::Sender,
-        ) {
+        let resp = match handshake(&context) {
             Ok(resp) => resp,
             Err(e) => {
                 Self::signal(&ready, Err(format!("EIS handshake: {e}")));
@@ -2828,6 +2870,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!injector.type_text("é"));
+    }
+
+    /// A peer that never begins its handshake cannot keep session setup waiting forever.
+    #[test]
+    fn a_silent_eis_socket_does_not_hold_up_the_portal_session() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = EiInjector::spawn(OwnedFd::from(client), None);
+            tx.send(result.is_err()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        if result == Ok(true) {
+            use std::io::Read;
+            let mut fd = libc::pollfd {
+                fd: server.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `fd` points to one initialized pollfd for the duration of the call.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 1000) }, 1);
+            assert_eq!(server.read(&mut [0; 1]).unwrap(), 0);
+        }
+        drop(server);
+        thread.join().unwrap();
+        assert_eq!(result, Ok(true));
+    }
+
+    /// A server that closes before the handshake is reported as unavailable.
+    #[test]
+    fn a_closed_eis_socket_fails_the_handshake() {
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(server);
+        assert!(EiInjector::spawn(OwnedFd::from(client), None).is_err());
+    }
+
+    /// A server that begins the handshake but never completes it is bounded too.
+    #[test]
+    fn a_partial_eis_handshake_does_not_hold_up_the_portal_session() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let context = eis::Context::new(server).unwrap();
+        let _handshaker = EisHandshaker::new(&context, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = EiInjector::spawn(OwnedFd::from(client), None);
+            tx.send(result.is_err()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(context);
+        thread.join().unwrap();
+        assert_eq!(result, Ok(true));
     }
 
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
