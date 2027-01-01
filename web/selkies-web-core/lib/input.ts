@@ -3123,15 +3123,16 @@ export class Input {
 
     /**
      * Releases every held key and pointer button, and a trackpad tap's pending
-     * release. A press whose release goes to another tab or app (a tab switched
-     * mid-press, a touch the system took for a gesture) left the remote button
-     * down: every motion after it dragged, and the next press went to a button
-     * already down and did nothing, until a motion over the stream stated the
-     * buttons again.
+     * release, and ends a touchpad scroll. A press whose release goes to another tab or app (a
+     * tab switched mid-press, a touch the system took for a gesture) left the remote button down:
+     * every motion after it dragged, and the next press went to a button already down and did
+     * nothing, until a motion over the stream stated the buttons again. A scroll's timer can be
+     * throttled in a hidden page, leaving its stop pending on the session.
      */
     releaseInput(): void {
         this.resetKeyboard();
         this._resetPointerState();
+        this._endFingerScroll();
     }
 
     /**

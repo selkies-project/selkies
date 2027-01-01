@@ -133,6 +133,41 @@ const sideways = (sent: string[]): number => notches(sent, 192);
 
 {
     const { input, sent } = makeInput(true);
+    wheel(input, 3.5);
+    input.releaseInput();
+    check('losing focus ends an active finger scroll immediately', fingers(sent).at(-1) === 'sfe', JSON.stringify(sent));
+    check('losing focus cancels the pending end timer', input._fingerScrollTimer === null);
+    advance(500);
+    check('the canceled end timer sends no second stop', sent.filter((m) => m === 'sfe').length === 1, JSON.stringify(sent));
+}
+
+{
+    const { input, sent } = makeInput(true);
+    wheel(input, 3.5);
+    Object.assign(document, { visibilityState: 'hidden' });
+    input._onVisibilityChange();
+    Object.assign(document, { visibilityState: 'visible' });
+    check('hiding the page ends an active finger scroll immediately', fingers(sent).at(-1) === 'sfe', JSON.stringify(sent));
+    input.releaseInput();
+    check('releasing input again sends no extra stop', sent.filter((m) => m === 'sfe').length === 1, JSON.stringify(sent));
+}
+
+{
+    const { input } = makeInput(true);
+    const oldSession: string[] = [];
+    const newSession: string[] = [];
+    let active = oldSession;
+    input.send = (message): void => { active.push(message); };
+    wheel(input, 3.5);
+    input.releaseInput();
+    active = newSession;
+    advance(500);
+    check('the old scroll ends before the transport changes', oldSession.at(-1) === 'sfe', JSON.stringify(oldSession));
+    check('the old scroll timer sends nothing to a replacement transport', newSession.length === 0, JSON.stringify(newSession));
+}
+
+{
+    const { input, sent } = makeInput(true);
     for (const d of [3.5, 6.25, 9, 4.75]) wheel(input, d);
     check('a touchpad stroke goes out as the finger travels, in stream pixels',
           JSON.stringify(fingers(sent)) === JSON.stringify(['sf,0.00,3.50', 'sf,0.00,6.25', 'sf,0.00,9.00', 'sf,0.00,4.75']),
