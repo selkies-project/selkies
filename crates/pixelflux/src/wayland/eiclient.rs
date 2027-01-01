@@ -60,6 +60,9 @@ use crate::wayland::wlclient::wake_pipe;
 /// evdev keycodes carry an 8-count offset from xkb keycodes.
 const EVDEV_OFFSET: u32 = 8;
 
+/// How long a silent or stalled EIS peer has to finish its handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long input is held for a keymap change before the change counts as failed. Mutter
 /// 50.1 resumed the replacement keyboard 12 ms after the call at the median and 25 ms at most
 /// (n=131).
@@ -597,12 +600,12 @@ struct Worker {
 /// Bound the wait for a silent or stalled EIS handshake, including one begun but not finished.
 /// The blocking reis helper has no deadline and can hold session setup forever.
 fn handshake(context: &ei::Context) -> Result<HandshakeResp, String> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut handshaker = EiHandshaker::new("pixelflux", ei::handshake::ContextType::Sender);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("EIS handshake timed out".into());
+            return Err("timed out".into());
         }
         let timeout = i32::try_from(remaining.as_millis())
             .unwrap_or(i32::MAX)
@@ -619,16 +622,16 @@ fn handshake(context: &ei::Context) -> Result<HandshakeResp, String> {
             if error.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            return Err(format!("EIS handshake poll: {error}"));
+            return Err(format!("poll: {error}"));
         }
         if n == 0 {
             continue;
         }
-        context.read().map_err(|e| format!("EIS handshake: {e}"))?;
+        context.read().map_err(|e| e.to_string())?;
         while let Some(event) = context.pending_event() {
             let event = match event {
                 reis::PendingRequestResult::Request(event) => event,
-                other => return Err(format!("EIS handshake event: {other:?}")),
+                other => return Err(format!("event: {other:?}")),
             };
             if let Some(response) = handshaker.handle_event(event).map_err(|e| e.to_string())? {
                 return Ok(response);
