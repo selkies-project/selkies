@@ -226,18 +226,48 @@ struct Pending {
     tiles: Encoded,
 }
 
-/// The smallest of `tiles`, up to one MiB together. One that takes more than a byte a pixel is
-/// of a photograph: a few exact strips of it are megabytes for what nobody sees.
-fn keep(mut tiles: Encoded) -> Encoded {
+/// The byte limit for PNGs saved from one rejected refresh.
+const SAVED_BYTES: usize = 1 << 20;
+
+/// The smallest PNGs of a rejected refresh without another plan to try.
+fn keep(tiles: Encoded) -> Encoded {
+    candidates(tiles, &[], None)
+}
+
+/// Keep the smallest PNGs that could fit alongside either retry, skipping photographs
+/// that cost more than a byte per pixel. Each plan needs at most one MiB. Keep the
+/// single change itself too if it would fit when neither retry succeeds.
+fn candidates(
+    mut tiles: Encoded,
+    damage: &[Rectangle<i32, Physical>],
+    change: Option<Rectangle<i32, Physical>>,
+) -> Encoded {
     tiles.retain(|(r, png)| png.len() as i64 <= i64::from(r.size.w) * i64::from(r.size.h));
     tiles.sort_unstable_by_key(|(_, png)| png.len());
-    let mut kept = 0;
-    tiles.retain_mut(|(_, png)| {
-        kept += png.len();
-        png.shrink_to_fit();
-        kept <= 1 << 20
+    let mut background = 0;
+    let mut fallback = 0;
+    tiles.retain_mut(|(rect, png)| {
+        let shared = includes(damage, *rect);
+        if !shared {
+            background += png.len();
+        }
+        let with_tile = fallback + png.len();
+        if Some(*rect) != change {
+            fallback = with_tile;
+        }
+        let keep = with_tile <= SAVED_BYTES || (!shared && background <= SAVED_BYTES);
+        if keep {
+            png.shrink_to_fit();
+        }
+        keep
     });
     tiles
+}
+
+/// A plan is in scan order. Only an exact match supplies a whole strip.
+fn includes(plan: &[Rectangle<i32, Physical>], rect: Rectangle<i32, Physical>) -> bool {
+    let key = |r: &Rectangle<i32, Physical>| (r.loc.y, r.loc.x, r.size.h, r.size.w);
+    plan.binary_search_by_key(&key(&rect), key).is_ok()
 }
 
 /// A page following a restart still needs clears for its old tiles. A joining
@@ -820,12 +850,12 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                 };
                 let (tiles, rejected) = match result {
                     Err(Skip::OverBudget(pngs)) => {
-                        let (mut tiles, saved) = if let Some((rect, plan)) = damage {
+                        let (mut tiles, mut saved) = if let Some((rect, plan)) = damage {
                             r = rect;
                             job.tiles = plan;
-                            damage_only(&job, pngs, max_bytes)
+                            damage_only(&job, pngs, max_bytes, change)
                         } else {
-                            (None, keep(pngs))
+                            (None, candidates(pngs, &[], change))
                         };
                         if tiles.is_none()
                             && let Some(tile) = change
@@ -835,6 +865,14 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
                             r = tile;
                             tiles = encode(&job, max_bytes).ok();
                         }
+                        let mut kept = 0;
+                        saved.retain(|(rect, png)| {
+                            if tiles.is_some() && includes(&job.tiles, *rect) {
+                                return false;
+                            }
+                            kept += png.len();
+                            kept <= SAVED_BYTES
+                        });
                         (tiles, Some(saved))
                     }
                     other => (other.ok(), None),
@@ -973,11 +1011,17 @@ fn size(tiles: &Encoded) -> usize {
     tiles.iter().map(|(_, png)| png.len()).sum()
 }
 
-/// The damage alone after the whole picture's `pngs` were too large, and those of them to keep.
+/// The damage alone after the whole picture's `pngs` were too large, and candidates to save.
 /// Both plans are in scan order. Reuse the PNGs if every requested tile
 /// has an exact match. Otherwise, encode that plan from the same read, which can stop early:
-/// nothing takes what it leaves.
-fn damage_only(job: &Job, pngs: Encoded, max_bytes: usize) -> (Option<Encoded>, Encoded) {
+/// nothing takes what it leaves. A shorter last strip can leave full strips in both plans.
+/// The worker drops their duplicates only once it knows which plan succeeded.
+fn damage_only(
+    job: &Job,
+    pngs: Encoded,
+    max_bytes: usize,
+    change: Option<Rectangle<i32, Physical>>,
+) -> (Option<Encoded>, Encoded) {
     let mut next = job.tiles.iter().peekable();
     let (mut same, rest): (Encoded, Encoded) = pngs
         .into_iter()
@@ -987,19 +1031,14 @@ fn damage_only(job: &Job, pngs: Encoded, max_bytes: usize) -> (Option<Encoded>, 
         return (Some(same), keep(rest));
     }
     same.extend(rest);
-    let mut saved = keep(same);
     if coincide {
-        return (None, saved);
+        return (None, candidates(same, &[], change));
     }
+    let saved = candidates(same, &job.tiles, change);
     let bytes = AtomicUsize::new(0);
     let retry = compress(job, |n| {
         bytes.fetch_add(n, Ordering::Relaxed) + n <= max_bytes
     });
-    if retry.is_ok() {
-        // A shorter last strip can leave full strips in both plans. Count those only once.
-        let key = |r: &Rectangle<i32, Physical>| (r.loc.y, r.loc.x, r.size.h, r.size.w);
-        saved.retain(|(rect, _)| job.tiles.binary_search_by_key(&key(rect), key).is_err());
-    }
     (retry.ok(), saved)
 }
 
@@ -1974,6 +2013,53 @@ mod tests {
             tiles_of(&updates, &frame, 1024),
             [[0, 0, 1024, 64], [0, 64, 1024, 16], [0, 448, 1024, 64]]
         );
+    }
+
+    /// Twenty cheaper strips leave too little room for either of the next two in one MiB.
+    #[test]
+    fn a_retry_keeps_room_for_background_strips_when_shared_ones_fill_the_cache() {
+        let (w, h) = (2048, 960);
+        let mut frame = noise(w, h);
+        for i in 0..22 {
+            let rows = if i < 20 { 6 } else { 7 };
+            frame[(i * 32 + rows) * 8192..(i + 1) * 32 * 8192].fill(42);
+        }
+        let mut s = StillRefresh::with_max_mib(2);
+        let t = Instant::now();
+        s.frame(w, h, None, None, false, t);
+        let t = t + STILL_AFTER;
+        s.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        s.settle();
+        assert!(s.frame(w, h, Some(&[]), None, false, t).is_empty());
+        frame[0] ^= 255;
+        s.frame(w, h, Some(&[rect(0, 0, w, 656)]), None, true, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(w, h, Some(&[]), pixels_of(&frame, w), false, t);
+        s.settle();
+        let updates = s.frame(w, h, Some(&[]), None, false, t);
+        let sent = tiles_of(&updates, &frame, w);
+        assert_eq!(
+            &sent[20..],
+            [[0, 640, 2048, 16], [0, 640, 2048, 32], [0, 672, 2048, 32]]
+        );
+    }
+
+    #[test]
+    fn a_single_tile_retry_does_not_save_the_change_again() {
+        let mut frame = noise(1024, 512);
+        let mut s = StillRefresh::with_max_mib(1);
+        let t = Instant::now();
+        s.frame(1024, 512, None, None, false, t);
+        let t = t + STILL_AFTER;
+        s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        frame[..64 * 4096].fill(42);
+        s.frame(1024, 512, Some(&[rect(0, 0, 1024, 64)]), None, false, t);
+        let t = t + REFRESH_EVERY;
+        s.frame(1024, 512, Some(&[]), pixels_of(&frame, 1024), false, t);
+        s.settle();
+        let updates = s.frame(1024, 512, Some(&[]), None, false, t);
+        assert_eq!(tiles_of(&updates, &frame, 1024), [[0, 0, 1024, 64]]);
     }
 
     #[test]
