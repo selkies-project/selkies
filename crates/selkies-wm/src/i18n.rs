@@ -110,6 +110,8 @@ mod tests {
                 "Resize",
                 "Always on top",
                 "Windows",
+                "Agent Screen",
+                "Send to Agent Screen",
                 "Send to desktop",
                 "All desktops",
                 "Desktop",

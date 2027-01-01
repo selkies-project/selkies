@@ -1188,38 +1188,12 @@ impl Manager {
         validate_agent_screen_prop(&vals, root_w, root_h)
     }
 
-    /// Whether `"Agent"` should be created persistently by the window manager rather than
-    /// burst-scoped by `CuX11Backend` (default `false` so Chromium `< M160` clients without
-    /// `SELKIES-CLIENTPOINTER-ORDER` never lose `virtual_core_keyboard_device_` at rest;
-    /// `crbug.com/573208179`).
-    fn persistent_agent_mpx_enabled() -> bool {
-        if std::env::var("SELKIES_AGENT_MPX_PERSISTENT")
-            .ok()
-            .is_some_and(|v| {
-                let t = v.trim();
-                t == "1"
-                    || t.eq_ignore_ascii_case("true")
-                    || t.eq_ignore_ascii_case("on")
-                    || t.eq_ignore_ascii_case("yes")
-            })
-        {
-            return true;
-        }
-        std::env::var("PIXELFLUX_MPX_MODE").ok().is_some_and(|v| {
-            let t = v.trim();
-            t.eq_ignore_ascii_case("persistent")
-                || t.eq_ignore_ascii_case("always")
-                || t.eq_ignore_ascii_case("keep")
-        })
-    }
-
     /// Refresh `_SELKIES_AGENT_SCREEN`, sync any active `"Agent"` MPX master seat, and inform
     /// the engine.
     fn refresh_agent_screen(&mut self) {
         let next = self.read_agent_screen_px();
         if next.is_some() {
-            let allow_create = Self::persistent_agent_mpx_enabled();
-            self.sync_agent_mpx_devices(allow_create);
+            self.sync_agent_mpx_devices(true);
         }
         if next == self.agent_screen_px {
             return;
@@ -1350,14 +1324,11 @@ impl Manager {
 
     /// Best-effort XI2 `XISetClientPointer` binding on a managed client window.
     ///
-    /// - GTK `3.24` (`gdkwindow-x11.c` / XLibre `dix/events.c`): core `XSetInputFocus`,
-    ///   `XGrabPointer`/`XGrabKeyboard`, and `XQueryPointer` on `override_redirect` menus resolve
-    ///   the active seat through `PickPointer(client)` / `PickKeyboard(client)` (`client->clientPtr`),
-    ///   so assigning `"Agent pointer"` on the agent screen and resetting to `Virtual core pointer`
-    ///   (`2`) on handover back keeps popup grabs isolated without patching GTK 3.
-    /// - Chromium / Electron `< M160` (`crbug.com/573208179`): paired with Selkies' `Xvfb`
-    ///   `SELKIES-CLIENTPOINTER-ORDER` bridge, this keeps `Agent keyboard` active for agent-screen
-    ///   processes while immediately switching back to Seat 0 on handover to a user screen.
+    /// GTK `3.24` (`gdkwindow-x11.c` / XLibre `dix/events.c`) resolves core `XSetInputFocus`,
+    /// `XGrabPointer`/`XGrabKeyboard`, and `XQueryPointer` on `override_redirect` menus through
+    /// `PickPointer(client)` / `PickKeyboard(client)` (`client->clientPtr`), so assigning
+    /// `"Agent pointer"` on the agent screen and resetting to `Virtual core pointer` (`2`) on
+    /// handover back keeps popup grabs isolated without patching GTK 3.
     fn set_client_pointer(&self, window: Window, device_id: u16) {
         if !self.has_xi2 {
             return;
@@ -1365,9 +1336,9 @@ impl Manager {
         let _ = self.conn.xinput_xi_set_client_pointer(window, device_id);
     }
 
-    /// Query XInput2 master devices (and create `"Agent"` only when `allow_create` is true for
-    /// persistent mode). When an `"Agent"` seat appears dynamically via `XI_HierarchyChanged`,
-    /// immediately binds `XISetFocus` and `XISetClientPointer` for current agent-screen windows.
+    /// Query XInput2 master devices (creating `"Agent"` once when `allow_create` is true). When an
+    /// `"Agent"` seat appears dynamically via `XI_HierarchyChanged`, immediately binds
+    /// `XISetFocus` and `XISetClientPointer` for current agent-screen windows.
     fn sync_agent_mpx_devices(&mut self, allow_create: bool) {
         if !self.has_xi2 {
             return;
@@ -1508,73 +1479,7 @@ impl Manager {
         by_conn
     }
 
-    /// Release Seat-1 `XISetFocus` and restore Seat-0 `XISetClientPointer` before applying WM
-    /// commands so Seat-0 `FocusIn` / `WM_TAKE_FOCUS` never races ahead of `ClientPointer = 2`
-    /// or behind a trailing `XI_FocusOut(Agent keyboard)`.
-    fn pre_sync_agent_release(&mut self) -> Option<Option<WindowId>> {
-        if self.agent_idle() {
-            return None;
-        }
-        let mut deferred_agent_focus = None;
-        if let Some(target) = self.engine.take_agent_focus_change() {
-            match target {
-                Some(id) if !self.is_client_x11_mapped(id) => {
-                    self.apply_agent_focus(None);
-                    deferred_agent_focus = Some(Some(id));
-                }
-                other => self.apply_agent_focus(other),
-            }
-        }
-        let by_conn = self.agent_conn_presence();
-        for (key, (sample_win, any_seat0, _)) in by_conn {
-            if any_seat0
-                && self
-                    .client_ptr_by_conn
-                    .get(&key)
-                    .copied()
-                    .is_some_and(|p| p != self.core_master_ptr)
-            {
-                self.set_client_pointer(sample_win, self.core_master_ptr);
-                self.client_ptr_by_conn.insert(key, self.core_master_ptr);
-            }
-        }
-        let _ = self.conn.flush();
-        deferred_agent_focus
-    }
-
-    /// Execute `commands` between pre-apply Seat-1 release and post-apply `sync_agent_state`.
-    fn apply_and_sync(&mut self, commands: Vec<Command>) {
-        let deferred_agent_focus = self.pre_sync_agent_release();
-        for command in commands {
-            self.apply(command);
-        }
-        if let Some(target) = deferred_agent_focus {
-            self.apply_agent_focus(target);
-        }
-        self.sync_agent_state();
-    }
-
-    /// Synchronize `Seat 1` XInput2 focus (`XISetFocus`), per-connection XI2 `XISetClientPointer`
-    /// binding, per-window `SKIP_TASKBAR`/`SKIP_PAGER` `_NET_WM_STATE`, and root
-    /// `_SELKIES_AGENT_WINDOWS`.
-    fn sync_agent_state(&mut self) {
-        if self.agent_idle() {
-            self.client_ptr_by_conn.clear();
-            return;
-        }
-        if let Some(target) = self.engine.take_agent_focus_change() {
-            self.apply_agent_focus(target);
-        }
-        let windows: Vec<(Window, bool)> = self
-            .clients
-            .iter()
-            .map(|(&w, c)| (w, self.engine.is_agent_window(c.id)))
-            .collect();
-        for (window, on_agent) in windows {
-            if self.client_agent_flags.insert(window, on_agent) != Some(on_agent) {
-                self.publish_states(window);
-            }
-        }
+    fn sync_client_pointers(&mut self) {
         let by_conn = self.agent_conn_presence();
         self.client_ptr_by_conn.retain(|k, _| by_conn.contains_key(k));
         for (key, (sample_win, any_seat0, any_agent)) in by_conn {
@@ -1591,6 +1496,73 @@ impl Manager {
             {
                 self.set_client_pointer(sample_win, agent_ptr);
                 self.client_ptr_by_conn.insert(key, agent_ptr);
+            }
+        }
+    }
+
+    /// Release Seat-1 `XISetFocus` and update per-connection `XISetClientPointer` before applying
+    /// WM commands so neither Seat-0 `FocusIn` nor Seat-1 `XI_FocusIn(Agent keyboard)` races
+    /// ahead of the target seat's `ClientPointer`.
+    fn pre_sync_agent_release(&mut self) -> Option<Option<WindowId>> {
+        if self.agent_idle() {
+            return None;
+        }
+        self.sync_client_pointers();
+        let mut deferred_agent_focus = None;
+        if let Some(target) = self.engine.take_agent_focus_change() {
+            match target {
+                Some(id) if !self.is_client_x11_mapped(id) => {
+                    self.apply_agent_focus(None);
+                    deferred_agent_focus = Some(Some(id));
+                }
+                other => self.apply_agent_focus(other),
+            }
+        }
+        let _ = self.conn.flush();
+        deferred_agent_focus
+    }
+
+    /// Execute `commands` between pre-apply Seat-1 release and post-apply `sync_agent_state`.
+    fn apply_and_sync(&mut self, commands: Vec<Command>) {
+        let deferred_agent_focus = self.pre_sync_agent_release();
+        for command in commands {
+            self.apply(command);
+        }
+        if let Some(target) = deferred_agent_focus {
+            self.sync_client_pointers();
+            self.apply_agent_focus(target);
+        }
+        self.sync_agent_state();
+    }
+
+    /// Synchronize `Seat 1` XInput2 focus (`XISetFocus`), per-connection XI2 `XISetClientPointer`
+    /// binding, per-window `SKIP_TASKBAR`/`SKIP_PAGER` `_NET_WM_STATE`, and root
+    /// `_SELKIES_AGENT_WINDOWS`.
+    fn sync_agent_state(&mut self) {
+        if self.agent_idle() {
+            if self.agent_master_ptr.is_some()
+                && self
+                    .client_ptr_by_conn
+                    .values()
+                    .any(|&p| p != self.core_master_ptr)
+            {
+                self.sync_client_pointers();
+            }
+            self.client_ptr_by_conn.clear();
+            return;
+        }
+        self.sync_client_pointers();
+        if let Some(target) = self.engine.take_agent_focus_change() {
+            self.apply_agent_focus(target);
+        }
+        let windows: Vec<(Window, bool)> = self
+            .clients
+            .iter()
+            .map(|(&w, c)| (w, self.engine.is_agent_window(c.id)))
+            .collect();
+        for (window, on_agent) in windows {
+            if self.client_agent_flags.insert(window, on_agent) != Some(on_agent) {
+                self.publish_states(window);
             }
         }
         let agent_wins: Vec<Window> = self
@@ -1632,10 +1604,7 @@ impl Manager {
             &[target, px, py],
         );
 
-        if self.agent_master_kbd.is_none()
-            && self.agent_screen_px.is_some()
-            && Self::persistent_agent_mpx_enabled()
-        {
+        if self.agent_master_kbd.is_none() && self.agent_screen_px.is_some() {
             self.sync_agent_mpx_devices(true);
         }
         let Some(kbd) = self.agent_master_kbd else {

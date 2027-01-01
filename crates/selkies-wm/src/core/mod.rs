@@ -132,6 +132,8 @@ const MENU_KEY: u32 = 100;
 pub const APPLICATIONS_MENU: &str = "selkies-applications";
 /// The menu id of the window menu's desktops submenu, built here.
 const SEND_TO_DESKTOP_MENU: &str = "client-send-to-desktop-menu";
+/// The menu id of the window list's agent-screen submenu, built here.
+const AGENT_LIST_MENU: &str = "client-list-agent-menu";
 
 /// Stable output id reserved for the headless agent screen (`_SELKIES_AGENT_SCREEN`, `Seat 1`).
 pub const AGENT_OUTPUT_ID: OutputId = 0xffff_fffe;
@@ -376,14 +378,18 @@ impl Win {
         Some(rect)
     }
 
-    /// Whether the window takes part in the taskbar and Alt-Tab.
-    fn listed(&self) -> bool {
-        !self.on_agent_screen
-            && !self.skip_taskbar
+    /// Whether the window's type and flags allow it in a taskbar or window list.
+    fn listed_type(&self) -> bool {
+        !self.skip_taskbar
             && matches!(
                 self.info.window_type,
                 WindowType::Normal | WindowType::Dialog | WindowType::Utility
             )
+    }
+
+    /// Whether the window takes part in the taskbar and Alt-Tab.
+    fn listed(&self) -> bool {
+        !self.on_agent_screen && self.listed_type()
     }
 
     fn states(&self, focused: bool) -> States {
@@ -1468,7 +1474,10 @@ impl Engine {
     fn added(&mut self, info: WindowInfo) {
         let id = info.id;
         let on_agent = self.should_open_on_agent_screen(&info);
-        if on_agent && let Some(pid) = info.pid.filter(|&p| p != 0) {
+        if on_agent
+            && info.window_type == WindowType::Splash
+            && let Some(pid) = info.pid.filter(|&p| p != 0)
+        {
             self.record_agent_pid(pid);
         }
         let output = self
@@ -1864,9 +1873,8 @@ impl Engine {
         let (closing, unmapped_agent_pid) = (
             win.shown().then_some(win.rect),
             win.on_agent_screen
-                .then_some(win.info.pid)
-                .flatten()
-                .filter(|&p| p != 0),
+                .then_some((win.info.window_type, win.info.pid))
+                .and_then(|(wtype, pid)| pid.filter(|&p| p != 0).map(|p| (wtype, p))),
         );
         win.mapped = false;
         win.frame_key = None;
@@ -1882,8 +1890,16 @@ impl Engine {
         }
         self.stack.retain(|w| *w != id);
         self.out.push(Command::Frame { id, frame: None });
-        if let Some(pid) = unmapped_agent_pid {
-            self.record_agent_pid(pid);
+        if let Some((wtype, pid)) = unmapped_agent_pid {
+            if wtype == WindowType::Splash {
+                self.record_agent_pid(pid);
+            } else if !self
+                .windows
+                .values()
+                .any(|w| w.mapped && w.on_agent_screen && w.info.pid == Some(pid))
+            {
+                self.agent_pids.remove(&pid);
+            }
         }
         if self.focus == Some(id) {
             self.focus_fallback();
@@ -3617,7 +3633,9 @@ impl Engine {
             win.sent = None;
             win.frame_key = None;
         }
-        if let Some(pid) = self.windows[&id].info.pid.filter(|&p| p != 0) {
+        if self.windows[&id].info.window_type == WindowType::Splash
+            && let Some(pid) = self.windows[&id].info.pid.filter(|&p| p != 0)
+        {
             self.record_agent_pid(pid);
         }
 
@@ -4996,6 +5014,11 @@ impl Engine {
                     self.send_to_agent_screen(id);
                 }
             }
+            Action::PullFromAgentScreen => {
+                if let Some(id) = target {
+                    self.pull_from_agent_screen(id);
+                }
+            }
             Action::GoToDesktop(to) => {
                 let index = self.resolve_desktop(*to);
                 self.switch_desktop(index);
@@ -5256,6 +5279,7 @@ impl Engine {
         match id {
             "client-menu" => (self.client_menu(window), false),
             SEND_TO_DESKTOP_MENU => (self.send_to_desktop_menu(window), false),
+            AGENT_LIST_MENU => (self.agent_client_list(), false),
             "client-list-combined-menu" | "client-list-menu" => (self.client_list(), false),
             APPLICATIONS_MENU => (self.applications_categories(), false),
             _ if id.starts_with(APPLICATIONS_CATEGORY_PREFIX) => {
@@ -5605,7 +5629,8 @@ impl Engine {
     }
 
     /// The window list: every listed window, the stack's top first and the minimized ones, in
-    /// parentheses, after; picking one activates it ([`Engine::activate`]).
+    /// parentheses, after; picking one activates it ([`Engine::activate`]). When windows exist on
+    /// the agent screen, appends an `"Agent Screen"` submenu so the user can fetch them back.
     fn client_list(&self) -> Vec<Entry> {
         let mut entries = vec![Entry::Separator {
             label: Some(tr("Windows").to_string()),
@@ -5643,6 +5668,51 @@ impl Engine {
         }
         if !any {
             entries.pop();
+        }
+        if !self.agent_client_list().is_empty() {
+            if any {
+                entries.push(Entry::Separator { label: None });
+            }
+            entries.push(Entry::Submenu {
+                label: tr("Agent Screen").to_string(),
+                icon: None,
+                target: Target::Menu(AGENT_LIST_MENU.to_string()),
+            });
+        }
+        entries
+    }
+
+    /// Windows currently on `_SELKIES_AGENT_SCREEN`, listed so the user can fetch one back.
+    fn agent_client_list(&self) -> Vec<Entry> {
+        let mut listed: Vec<&WindowId> = self.stack.iter().rev().collect();
+        for (id, win) in &self.windows {
+            if win.minimized && win.mapped && !listed.contains(&id) {
+                listed.push(id);
+            }
+        }
+        let mut entries = Vec::new();
+        for id in listed {
+            let win = &self.windows[id];
+            if !win.on_agent_screen || !win.listed_type() || !win.mapped {
+                continue;
+            }
+            let label = if win.info.title.is_empty() {
+                win.info.app_id.clone()
+            } else {
+                win.info.title.clone()
+            };
+            entries.push(Entry::Item {
+                label: if win.minimized {
+                    format!("({label})")
+                } else {
+                    label
+                },
+                icon: self.config.show_menu_icons.then(|| icon_name(&win.info.app_id)),
+                actions: vec![Action::PullFromAgentScreen],
+                window: Some(*id),
+                enabled: true,
+                checked: self.agent_focus == Some(*id),
+            });
         }
         entries
     }
@@ -9506,5 +9576,108 @@ mod tests {
         engine.grab_motion(1290.0, 14.0);
         let rect = engine.windows[&1].rect;
         assert_eq!((rect.x, rect.y), (1090, top));
+    }
+
+    #[test]
+    fn window_list_agent_submenu_fetches_window_back() {
+        let (mut engine, _) = engine();
+        let mut out = Vec::new();
+        engine.set_agent_screen(Some(Rect::new(1288, 808, 1920, 1080)), &mut out);
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+
+        // No agent windows yet -> no "Agent Screen" submenu in client_list.
+        assert!(!engine.client_list().iter().any(|e| matches!(
+            e,
+            Entry::Submenu { label, .. } if label == "Agent Screen"
+        )));
+
+        assert!(engine.send_to_agent_screen(2));
+        assert!(engine.is_agent_window(2));
+
+        // Window 2 is listed in the "Agent Screen" submenu with PullFromAgentScreen.
+        assert!(engine.client_list().iter().any(|e| matches!(
+            e,
+            Entry::Submenu { label, target: Target::Menu(id), .. }
+                if label == "Agent Screen" && id == AGENT_LIST_MENU
+        )));
+        let agent_entries = engine.agent_client_list();
+        assert!(agent_entries.iter().any(|e| matches!(
+            e,
+            Entry::Item { window: Some(2), actions, .. }
+                if actions == &vec![Action::PullFromAgentScreen]
+        )));
+
+        // Triggering PullFromAgentScreen brings window 2 back to Seat 0 and clears the submenu.
+        engine.run_action(&Action::PullFromAgentScreen, Some(2), (0.0, 0.0));
+        assert!(!engine.is_agent_window(2));
+        assert_eq!(engine.focus, Some(2));
+        assert!(!engine.client_list().iter().any(|e| matches!(
+            e,
+            Entry::Submenu { label, .. } if label == "Agent Screen"
+        )));
+    }
+
+    #[test]
+    fn post_close_agent_pid_grace_applies_only_to_splash_windows() {
+        let (mut engine, _) = engine();
+        let mut out = Vec::new();
+        let agent_rect = Rect::new(1288, 808, 1920, 1080);
+        engine.set_agent_screen(Some(agent_rect), &mut out);
+
+        // Normal window on agent screen closes -> next window with same PID opens on Seat 0.
+        engine.handle(
+            Event::Added(WindowInfo {
+                id: 1,
+                pid: Some(4242),
+                positioned: true,
+                requested: Some(Rect::new(1300, 820, 400, 300)),
+                ..WindowInfo::default()
+            }),
+            &mut out,
+        );
+        assert!(engine.is_agent_window(1));
+        engine.handle(Event::Removed { id: 1 }, &mut out);
+
+        engine.handle(
+            Event::Added(WindowInfo {
+                id: 2,
+                pid: Some(4242),
+                ..WindowInfo::default()
+            }),
+            &mut out,
+        );
+        assert!(
+            !engine.is_agent_window(2),
+            "normal close must not trap next window on agent screen"
+        );
+
+        // Splash window on agent screen closes -> delayed main window with same PID opens on agent screen.
+        engine.handle(
+            Event::Added(WindowInfo {
+                id: 3,
+                pid: Some(5353),
+                window_type: WindowType::Splash,
+                positioned: true,
+                requested: Some(Rect::new(1300, 820, 300, 200)),
+                ..WindowInfo::default()
+            }),
+            &mut out,
+        );
+        assert!(engine.is_agent_window(3));
+        engine.handle(Event::Removed { id: 3 }, &mut out);
+
+        engine.handle(
+            Event::Added(WindowInfo {
+                id: 4,
+                pid: Some(5353),
+                ..WindowInfo::default()
+            }),
+            &mut out,
+        );
+        assert!(
+            engine.is_agent_window(4),
+            "splash close must keep 60s agent placement for main window"
+        );
     }
 }

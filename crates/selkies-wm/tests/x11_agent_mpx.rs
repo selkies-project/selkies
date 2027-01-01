@@ -40,6 +40,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_SKIP_PAGER,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DIALOG,
+        _NET_WM_WINDOW_TYPE_SPLASH,
         _SELKIES_AGENT_SCREEN,
         _SELKIES_AGENT_WINDOWS,
         _SELKIES_AGENT_SEAT_STATE,
@@ -593,27 +594,6 @@ fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
         )
         .expect("set _SELKIES_AGENT_SCREEN");
     client.conn.flush().expect("flush");
-    thread::sleep(Duration::from_millis(120));
-    assert!(
-        client.mpx_devices().agent_kbd.is_none(),
-        "default ephemeral mode must not eagerly create Agent MPX master at rest: {:?}",
-        client.mpx_devices()
-    );
-
-    let add_master = xinput::HierarchyChange {
-        len: 4,
-        data: xinput::HierarchyChangeData::AddMaster(xinput::HierarchyChangeDataAddMaster {
-            send_core: true,
-            enable: true,
-            name: b"Agent".to_vec(),
-        }),
-    };
-    client
-        .conn
-        .xinput_xi_change_hierarchy(&[add_master])
-        .expect("add_master")
-        .check()
-        .expect("add_master");
     assert!(
         client.until(Duration::from_secs(3), |c| {
             let d = c.mpx_devices();
@@ -622,7 +602,7 @@ fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
                 && d.agent_xtest_ptr.is_some()
                 && d.agent_xtest_kbd.is_some()
         }),
-        "MPX Agent master seat was created dynamically: {:?}",
+        "MPX Agent master seat was created when _SELKIES_AGENT_SCREEN was set: {:?}",
         client.mpx_devices()
     );
     let mpx = client.mpx_devices();
@@ -994,10 +974,18 @@ fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
     }));
 
     // 5c. Post-splash main window retention on `screen_2` + workarea clamping.
-    let splash_win = client.create_window("Splash", None, 480, 480, Some(7777), None);
+    let splash_win = client.create_window("Splash", Some((2020, 1180)), 480, 480, Some(7777), None);
+    client
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            splash_win,
+            client.atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[client.atoms._NET_WM_WINDOW_TYPE_SPLASH],
+        )
+        .expect("set _NET_WM_WINDOW_TYPE_SPLASH");
     client.map_window(splash_win);
-    assert!(client.until(Duration::from_secs(2), |c| c.active_window() == Some(splash_win)));
-    client.send_move_to_agent(splash_win, true);
     assert!(client.until(Duration::from_secs(2), |c| {
         c.agent_windows().contains(&splash_win)
     }));
@@ -1411,12 +1399,37 @@ fn focused_agent_handover_and_minimized_to_agent_ordering() {
     assert_seat0_focus_clean(&trace, win, agent_kbd, true);
 
     // Send back to screen_2, then Path C: Seat-0 mouse drag-off handover.
+    let _ = agent_client.pump();
+    let _ = agent_client.take_focus_trace();
     client.send_move_to_agent(win, true);
-    assert!(client.until(Duration::from_secs(3), |c| {
-        c.agent_windows().contains(&win)
-            && c.agent_focus(agent_kbd) == win
-            && c.client_pointer(win) == Some((true, agent_ptr))
+    assert!(agent_client.until(Duration::from_secs(3), |ac| {
+        ac.agent_windows().contains(&win)
+            && ac.agent_focus(agent_kbd) == win
+            && ac.client_pointer(win) == Some((true, agent_ptr))
+            && ac.focus_trace.lock().unwrap().iter().any(|ev| {
+                matches!(
+                    ev,
+                    FocusTrace::FocusIn { win: w, dev, .. } if *w == win && *dev == agent_kbd
+                )
+            })
     }));
+    let to_agent_trace = agent_client.take_focus_trace();
+    let agent_focus_in = to_agent_trace
+        .iter()
+        .find_map(|ev| match ev {
+            FocusTrace::FocusIn {
+                win: w,
+                dev,
+                client_ptr,
+            } if *w == win && *dev == agent_kbd => Some(*client_ptr),
+            _ => None,
+        })
+        .expect("XI_FocusIn(agent_kbd) on Seat 0 -> Seat 1 handover");
+    assert_eq!(
+        agent_focus_in,
+        Some((true, agent_ptr)),
+        "XIGetClientPointer must already be agent_ptr at Seat-1 FocusIn: trace={to_agent_trace:?}"
+    );
     let frame = {
         let mut cur = win;
         for _ in 0..4 {
