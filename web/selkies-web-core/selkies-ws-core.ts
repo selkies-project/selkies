@@ -720,6 +720,8 @@ let isAudioPipelineActive = true;
 /** Audio paused only because this page streamed the second display; restored on primary. */
 let audioPausedForSecondary = false;
 let isMicrophoneActive = false;
+/** A device switch waiting to reopen the microphone. */
+let microphoneSwitchTimer: ReturnType<typeof setTimeout> | null = null;
 let isWebcamActive = false;
 let isGamepadEnabled: boolean;
 let lastReceivedVideoFrameId = -1;
@@ -6916,7 +6918,10 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         preferredInputDeviceId = deviceId;
         if (isMicrophoneActive) {
           stopMicrophoneCapture();
-          setTimeout(startMicrophoneCapture, 150);
+          microphoneSwitchTimer = setTimeout((): void => {
+            microphoneSwitchTimer = null;
+            void startMicrophoneCapture();
+          }, 150);
         }
       } else if (context === 'output') {
         preferredOutputDeviceId = deviceId;
@@ -12342,6 +12347,10 @@ function setAudioSessionType(type: string): void {
  *   latches instead of raising a dialog.
  */
 async function startMicrophoneCapture(askedByServer: boolean = false): Promise<void> {
+  if (microphoneSwitchTimer !== null) {
+    clearTimeout(microphoneSwitchTimer);
+    microphoneSwitchTimer = null;
+  }
   if (isSharedMode) {
     console.log("Shared mode: Microphone capture blocked.");
     isMicrophoneActive = false;
@@ -12470,6 +12479,10 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
  * prompt gives it is released at once.
  */
 function stopMicrophoneCapture(): void {
+  if (microphoneSwitchTimer !== null) {
+    clearTimeout(microphoneSwitchTimer);
+    microphoneSwitchTimer = null;
+  }
   if (micPending) micPending.withdrawn = true;
   if (!isMicrophoneActive && !micStream && !micAudioContext) {
     if (isMicrophoneActive) {
