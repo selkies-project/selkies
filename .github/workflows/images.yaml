@@ -143,11 +143,13 @@ jobs:
         run: |
           set -euo pipefail
           archive_date() { scripts/ci/retry.sh 5 30 curl --proto '=https' -fsSL "$1" | sed -n 's/^Date: //p' | head -n 1; }
+          # Asked for apart, so that a refusal ends the step; the last line, as gh prints a refusal where the tag goes
+          proot_apps="$(scripts/ci/retry.sh 5 30 gh api repos/linuxserver/proot-apps/releases/latest --jq .tag_name | tail -n 1)"
           {
             echo "archive=$(scripts/ci/retry.sh 5 30 docker run --rm "${DISTRIB}" sh -c \
               'apt-get update -qq > /dev/null && sed -n "s/^Date: //p" /var/lib/apt/lists/*Release | sort | sha256sum | cut -c1-16')"
             echo "browsers=$(archive_date https://packages.mozilla.org/apt/dists/mozilla/InRelease); $(archive_date https://dl.google.com/linux/chrome/deb/dists/stable/InRelease)"
-            echo "proot_apps=$(gh api repos/linuxserver/proot-apps/releases/latest --jq .tag_name)"
+            echo "proot_apps=${proot_apps}"
           } | tee -a "$GITHUB_OUTPUT"
       # The session without a desktop, which the desktop image is then built
       # on. Both are built in this one job so the desktop image can name the base it was

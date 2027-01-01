@@ -537,12 +537,14 @@ Invoke-Part {
 # From what people have: the newest pre-release with an installer, and the oldest that is still there
 Invoke-Part {
     $mine = [version]($expected -replace '^(\d+\.\d+\.\d+).*', '$1')
+    # Once this commit's own pre-release is out it has this very installer, which is no earlier one
+    $own = (Get-FileHash $first).Hash
     try {
         $all = Invoke-RestMethod 'https://api.github.com/repos/selkies-project/selkies/releases?per_page=100'
         $have = @($all | Where-Object { -not $_.draft } | Sort-Object created_at -Descending | ForEach-Object {
             # One of a higher version is not replaced
             $file = $_.assets | Where-Object { $_.name -match '^selkies-(\d+\.\d+\.\d+)[^-]*-x86_64\.msi$' -and [version]$Matches[1] -le $mine }
-            if ($file) { [pscustomobject]@{ Tag = $_.tag_name; Name = $file.name; Url = $file.browser_download_url; Sum = $file.digest -replace '^sha256:' } }
+            if ($file -and ($file.digest -replace '^sha256:') -ne $own) { [pscustomobject]@{ Tag = $_.tag_name; Name = $file.name; Url = $file.browser_download_url; Sum = $file.digest -replace '^sha256:' } }
         })
     } catch { Write-Host "::warning::GitHub does not list the releases, so no upgrade from one was tried: $_"; return }
     if (-not $have) { Write-Host '::warning::no release has an installer to upgrade from'; return }
