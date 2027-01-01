@@ -536,8 +536,7 @@ impl TestClient {
 #[test]
 fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
     let Some((_server, display)) = start_xvfb() else {
-        eprintln!("skipped: Xvfb binary not available");
-        return;
+        panic!("Xvfb is needed for this test");
     };
     let client = TestClient::connect(&display);
 
@@ -1277,8 +1276,7 @@ fn assert_seat0_focus_clean(trace: &[FocusTrace], win: Window, agent_kbd: u16, r
 #[test]
 fn start_minimized_handover_sets_client_pointer_before_seat0_focus_in() {
     let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
-        eprintln!("skipped: Xvfb binary not available");
-        return;
+        panic!("Xvfb is needed for this test");
     };
 
     let agent_client = TestClient::connect(&display);
@@ -1334,8 +1332,7 @@ fn start_minimized_handover_sets_client_pointer_before_seat0_focus_in() {
 #[test]
 fn focused_agent_handover_and_minimized_to_agent_ordering() {
     let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
-        eprintln!("skipped: Xvfb binary not available");
-        return;
+        panic!("Xvfb is needed for this test");
     };
     let remote = manager.remote();
 
@@ -1505,5 +1502,343 @@ fn focused_agent_handover_and_minimized_to_agent_ordering() {
     let trace = agent_client.take_focus_trace();
     assert_seat0_focus_clean(&trace, win, agent_kbd, true);
 
+    manager.stop();
+}
+
+/// Seat-1 input injector: its own connection whose XTEST events come from the `Agent` devices.
+struct AgentInput {
+    conn: RustConnection,
+    root: Window,
+    ptr: u8,
+    kbd: u8,
+}
+
+impl AgentInput {
+    fn new(display: &str, client: &TestClient, agent_ptr: u16) -> Self {
+        assert!(client.until(Duration::from_secs(3), |c| {
+            let d = c.mpx_devices();
+            d.agent_xtest_ptr.is_some() && d.agent_xtest_kbd.is_some()
+        }));
+        let d = client.mpx_devices();
+        let (conn, _) = x11rb::connect(Some(display)).expect("connect");
+        conn.xinput_xi_query_version(2, 0)
+            .expect("xi2")
+            .reply()
+            .expect("xi2");
+        conn.xinput_xi_set_client_pointer(x11rb::NONE, agent_ptr)
+            .expect("client pointer")
+            .check()
+            .expect("client pointer");
+        Self {
+            conn,
+            root: client.root,
+            ptr: d.agent_xtest_ptr.unwrap(),
+            kbd: d.agent_xtest_kbd.unwrap(),
+        }
+    }
+
+    fn fake(&self, kind: u8, detail: u8, x: i32, y: i32, device: u8) {
+        self.conn
+            .xtest_fake_input(
+                kind,
+                detail,
+                x11rb::CURRENT_TIME,
+                self.root,
+                x as i16,
+                y as i16,
+                device,
+            )
+            .expect("fake")
+            .check()
+            .expect("fake");
+    }
+
+    fn motion(&self, x: i32, y: i32) {
+        self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y, self.ptr);
+    }
+
+    fn button(&self, button: u8, down: bool) {
+        let kind = if down {
+            xproto::BUTTON_PRESS_EVENT
+        } else {
+            xproto::BUTTON_RELEASE_EVENT
+        };
+        self.fake(kind, button, 0, 0, self.ptr);
+    }
+
+    fn key(&self, keycode: u8, down: bool) {
+        let kind = if down {
+            xproto::KEY_PRESS_EVENT
+        } else {
+            xproto::KEY_RELEASE_EVENT
+        };
+        self.fake(kind, keycode, 0, 0, self.kbd);
+    }
+}
+
+impl TestClient {
+    /// The user's own input: the core seat's XTEST devices.
+    fn user_input(&self, kind: u8, detail: u8, x: i32, y: i32) {
+        self.conn
+            .xtest_fake_input(
+                kind,
+                detail,
+                x11rb::CURRENT_TIME,
+                self.root,
+                x as i16,
+                y as i16,
+                0,
+            )
+            .expect("fake")
+            .check()
+            .expect("fake");
+    }
+
+    fn settle(&self) {
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(15));
+            let _ = self.pump();
+        }
+    }
+}
+
+/// A user window and an agent window on their screens, each focused on its seat.
+fn two_windows(client: &TestClient, display: &str, agent_kbd: u16) -> (Window, TestClient, Window) {
+    let user_win = client.create_window("UserWin", Some((300, 200)), 400, 300, Some(1001), None);
+    client.map_window(user_win);
+    assert!(
+        client.until(Duration::from_secs(3), |c| c.active_window() == Some(user_win)
+            && c.core_focus() == user_win)
+    );
+    let agent_client = TestClient::connect(display);
+    let agent_win = agent_client.create_window("AgentWin", None, 500, 360, Some(2002), None);
+    agent_client.map_window(agent_win);
+    assert!(client.until(Duration::from_secs(3), |c| {
+        let _ = agent_client.pump();
+        c.active_window() == Some(agent_win)
+    }));
+    client.send_move_to_agent(agent_win, true);
+    assert!(client.until(Duration::from_secs(3), |c| {
+        let _ = agent_client.pump();
+        c.agent_windows() == vec![agent_win]
+            && c.active_window() == Some(user_win)
+            && c.core_focus() == user_win
+            && c.agent_focus(agent_kbd) == agent_win
+    }));
+    (user_win, agent_client, agent_win)
+}
+
+#[test]
+fn the_agents_pointer_leaves_a_window_the_user_drags() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (user_win, _agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
+    let agent = AgentInput::new(&display, &client, agent_ptr);
+    let (ux, uy, _, _) = client.root_origin(user_win);
+    let (ax, ay, _, _) = client.root_origin(agent_win);
+    agent.motion(ax + 100, ay + 100);
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 150, uy - 8);
+    client.user_input(xproto::BUTTON_PRESS_EVENT, 1, 0, 0);
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 180, uy + 12);
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 190, uy + 22);
+    client.settle();
+    let dragged = client.root_origin(user_win);
+    assert_eq!(
+        (dragged.0, dragged.1),
+        (ux + 40, uy + 30),
+        "the user's drag moves the window"
+    );
+    // The agent's pointer over its own window's title bar.
+    agent.motion(ax + 100, ay - 8);
+    agent.motion(ax + 120, ay - 9);
+    client.settle();
+    let after = client.root_origin(user_win);
+    agent.button(1, true);
+    agent.button(1, false);
+    client.settle();
+    let clicked = client.root_origin(user_win);
+    let on_agent = client.agent_windows();
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 200, uy + 32);
+    client.user_input(xproto::BUTTON_RELEASE_EVENT, 1, 0, 0);
+    client.settle();
+    assert_eq!(after, dragged, "agent motion moved the user's dragged window");
+    assert_eq!(clicked, dragged, "agent click moved the user's dragged window");
+    assert_eq!(
+        on_agent,
+        vec![agent_win],
+        "agent click sent the user's window away"
+    );
+    let end = client.root_origin(user_win);
+    assert_eq!(
+        (end.0, end.1),
+        (ux + 50, uy + 40),
+        "the drag goes on to its release"
+    );
+    manager.stop();
+}
+
+#[test]
+fn a_key_bind_the_agent_presses_leaves_the_users_window() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (user_win, agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
+    let agent = AgentInput::new(&display, &client, agent_ptr);
+    let (ax, ay, _, _) = client.root_origin(agent_win);
+    agent.motion(ax + 100, ay + 100);
+    let _ = client.pump();
+    let alt = client.keycode_for_keysym(0xffe9);
+    let f4 = client.keycode_for_keysym(0xffc1);
+    agent.key(alt, true);
+    agent.key(f4, true);
+    agent.key(f4, false);
+    agent.key(alt, false);
+    client.settle();
+    let _ = agent_client.pump();
+    let list = client.client_list();
+    assert!(
+        list.contains(&user_win),
+        "the agent's Alt+F4 closed the user's window (agent's there: {})",
+        list.contains(&agent_win)
+    );
+    manager.stop();
+}
+
+#[test]
+fn a_connection_back_from_the_agent_screen_gets_the_users_pointer() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (_user_win, agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
+    assert_eq!(client.client_pointer(agent_win), Some((true, agent_ptr)));
+    agent_client.conn.destroy_window(agent_win).unwrap();
+    agent_client.conn.flush().unwrap();
+    assert!(client.until(Duration::from_secs(3), |c| c.agent_windows().is_empty()));
+    let next = agent_client.create_window("Next", Some((500, 300)), 300, 200, Some(3003), None);
+    agent_client.map_window(next);
+    assert!(client.until(Duration::from_secs(3), |c| {
+        let _ = agent_client.pump();
+        c.client_list().contains(&next)
+    }));
+    client.settle();
+    assert!(!client.agent_windows().contains(&next));
+    assert_eq!(
+        client.client_pointer(next),
+        Some((true, 2)),
+        "a user's window keeps the agent's pointer"
+    );
+    manager.stop();
+}
+
+#[test]
+fn the_agents_click_leaves_the_users_menu_open() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (user_win, agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
+    let agent = AgentInput::new(&display, &client, agent_ptr);
+    let (ux, uy, _, _) = client.root_origin(user_win);
+    let (ax, ay, _, _) = client.root_origin(agent_win);
+    let menus = || manager.remote().view().map_or(0, |v| v.menus.len());
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 150, uy - 8);
+    client.user_input(xproto::BUTTON_PRESS_EVENT, 3, 0, 0);
+    client.user_input(xproto::BUTTON_RELEASE_EVENT, 3, 0, 0);
+    client.settle();
+    assert_eq!(menus(), 1, "the title bar's menu is open");
+    let _ = agent_client.pump();
+    agent.motion(ax + 100, ay + 100);
+    client.settle();
+    assert_eq!(menus(), 1, "agent motion closed the user's menu");
+    agent.button(1, true);
+    agent.button(1, false);
+    client.settle();
+    let got = agent_client
+        .pump()
+        .iter()
+        .any(|(w, ev)| *w == agent_win && matches!(ev, Event::ButtonPress(_)));
+    assert_eq!(
+        menus(),
+        1,
+        "agent click closed the user's menu (click delivered: {got})"
+    );
+    assert!(got, "the agent's click reached its window");
+    agent.motion(ax + 100, ay - 8);
+    agent.button(1, true);
+    agent.button(1, false);
+    client.settle();
+    assert_eq!(menus(), 1, "agent click on a title bar closed the user's menu");
+    manager.stop();
+}
+
+#[test]
+fn a_drag_an_agents_program_asks_for_leaves_the_users_pointer() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (user_win, agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
+    let agent = AgentInput::new(&display, &client, agent_ptr);
+    let (ux, uy, _, _) = client.root_origin(user_win);
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 100, uy + 100);
+    let (ax, ay, _, _) = client.root_origin(agent_win);
+    agent.motion(ax + 100, ay + 20);
+    agent.button(1, true);
+    client.settle();
+    let _ = agent_client.pump();
+    let moveresize = client
+        .conn
+        .intern_atom(false, b"_NET_WM_MOVERESIZE")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    agent_client
+        .conn
+        .send_event(
+            false,
+            client.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ClientMessageEvent::new(
+                32,
+                agent_win,
+                moveresize,
+                [(ax + 100) as u32, (ay + 20) as u32, 8, 1, 1],
+            ),
+        )
+        .unwrap();
+    agent_client.conn.flush().unwrap();
+    client.settle();
+    let grab = client
+        .conn
+        .grab_pointer(
+            false,
+            client.root,
+            EventMask::BUTTON_PRESS,
+            xproto::GrabMode::ASYNC,
+            xproto::GrabMode::ASYNC,
+            0u32,
+            0u32,
+            x11rb::CURRENT_TIME,
+        )
+        .unwrap()
+        .reply()
+        .unwrap()
+        .status;
+    client.conn.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, ux + 130, uy + 120);
+    client.settle();
+    let moved = client.root_origin(agent_win);
+    agent.button(1, false);
+    client.settle();
+    assert_eq!(
+        grab,
+        xproto::GrabStatus::SUCCESS,
+        "the user's pointer is held for the agent's drag"
+    );
+    assert_eq!(
+        (moved.0, moved.1),
+        (ax, ay),
+        "the user's pointer drags the agent's window"
+    );
     manager.stop();
 }

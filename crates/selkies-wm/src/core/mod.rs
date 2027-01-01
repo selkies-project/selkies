@@ -429,7 +429,7 @@ struct Cycle {
     modifiers: Modifiers,
 }
 
-/// The engine; see the module documentation.
+/// Whose pointer an event is: the user's, or the agent's on its own screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PointerSeat {
     #[default]
@@ -437,6 +437,7 @@ pub(crate) enum PointerSeat {
     Agent,
 }
 
+/// What the engine keeps of the agent's pointer; the user's is in the [`Engine`] itself.
 #[derive(Default)]
 struct SeatPointerState {
     pointer: (f64, f64),
@@ -447,6 +448,7 @@ struct SeatPointerState {
     paced_resize: Option<(f64, f64)>,
 }
 
+/// The engine; see the module documentation.
 pub struct Engine {
     config: Config,
     menus: Menus,
@@ -767,6 +769,11 @@ impl Engine {
         self.agent_seat.grab.as_ref().map(|g| g.window)
     }
 
+    /// The window the user is moving or resizing.
+    pub(crate) fn user_grab_window(&self) -> Option<WindowId> {
+        self.grab.as_ref().map(|g| g.window)
+    }
+
     pub(crate) fn agent_pointer(
         &mut self,
         event: PointerEvent,
@@ -1031,7 +1038,8 @@ impl Engine {
                 }
                 self.agent_pinned = None;
                 self.agent_pids.clear();
-                self.agent_mru.clear();
+                let returned = std::mem::take(&mut self.agent_mru);
+                self.mru.extend(returned);
                 self.emit_stack();
             }
         }
@@ -3433,6 +3441,9 @@ impl Engine {
         out.append(&mut self.out);
     }
 
+    /// The window a seat's focus falls back to: the last focused one still shown there. The
+    /// agent's seat takes its topmost window where none was, as its windows arrive unfocused; the
+    /// user's focus never goes to a window that did not have it before.
     fn next_focus_on_seat(&self, agent_seat: bool, excluded: Option<WindowId>) -> Option<WindowId> {
         let mru = if agent_seat { &self.agent_mru } else { &self.mru };
         let eligible = |w: &WindowId| {
@@ -3441,10 +3452,11 @@ impl Engine {
                     .win(*w)
                     .is_some_and(|c| c.on_agent_screen == agent_seat && c.shown() && c.focusable)
         };
-        mru.iter()
-            .copied()
-            .find(|w| eligible(w))
-            .or_else(|| self.ordered_stack().into_iter().rev().find(|w| eligible(w)))
+        mru.iter().copied().find(|w| eligible(w)).or_else(|| {
+            agent_seat
+                .then(|| self.ordered_stack().into_iter().rev().find(|w| eligible(w)))
+                .flatten()
+        })
     }
 
     fn next_seat0_focus(&self, excluded: Option<WindowId>) -> Option<WindowId> {
@@ -4075,13 +4087,9 @@ impl Engine {
         let wanted = grab::dragged(&grab, x, y);
         let rect = match grab.kind {
             GrabKind::Move => {
-                let pointer_output = self
-                    .outputs
-                    .iter()
-                    .find(|o| o.rect.contains_f64(x, y))
-                    .map(|o| o.id)
-                    .unwrap_or(output);
-                let area = self.workarea(pointer_output);
+                let onto = self.outputs.iter().find(|o| o.rect.contains_f64(x, y));
+                let onto = onto.filter(|o| self.is_agent_window(id) || Self::is_agent_output(o));
+                let area = self.workarea(onto.map_or(output, |o| o.id));
                 let others: Vec<Rect> = self
                     .stack
                     .iter()
@@ -9439,5 +9447,64 @@ mod tests {
         );
         assert!(!engine.grabbing());
         assert!(engine.is_agent_window(1));
+    }
+
+    /// Without an agent screen the focus is given back only to a window that had it, never to
+    /// one that merely is the topmost.
+    #[test]
+    fn focus_never_falls_back_to_a_window_that_did_not_have_it() {
+        let (mut engine, _) = engine();
+        open(&mut engine, 1, 400, 300);
+        engine.config.focus_new = false;
+        open(&mut engine, 2, 400, 300);
+        assert_eq!(engine.focus, Some(1));
+        engine.handle(Event::Removed { id: 1 }, &mut Vec::new());
+        assert_eq!(engine.focus, None);
+    }
+
+    /// The windows of an agent screen that ends are in the user's focus history again.
+    #[test]
+    fn a_window_back_from_an_ended_agent_screen_takes_the_focus_in_its_turn() {
+        let (mut engine, _) = engine();
+        let mut out = Vec::new();
+        engine.set_agent_screen(Some(Rect::new(1288, 808, 1920, 1080)), &mut out);
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        assert!(engine.send_to_agent_screen(1));
+        engine.set_agent_screen(None, &mut out);
+        assert_eq!(engine.focus, Some(2));
+        engine.handle(Event::Removed { id: 2 }, &mut out);
+        assert_eq!(engine.focus, Some(1));
+    }
+
+    /// A window dragged between two of the user's monitors keeps to the work area of the one it
+    /// is on, whichever the pointer has reached.
+    #[test]
+    fn a_drag_between_monitors_keeps_to_the_work_area_of_the_windows_own() {
+        let (mut engine, _) = engine();
+        let output = |id, rect, workarea| OutputInfo {
+            id,
+            rect,
+            workarea,
+            scale: 1.0,
+            primary: id == 0,
+            agent: false,
+        };
+        let first = Rect::new(0, 0, 1280, 800);
+        engine.handle(
+            Event::Outputs(vec![
+                output(0, first, first),
+                output(1, Rect::new(1280, 0, 1280, 800), Rect::new(1280, 40, 1280, 760)),
+            ]),
+            &mut Vec::new(),
+        );
+        open(&mut engine, 1, 400, 300);
+        engine.set_rect(1, Rect::new(300, 200, 400, 300));
+        let top = frame::extents(&engine.theme.look.style, false, false).top;
+        engine.pointer = (500.0, 190.0);
+        engine.begin_grab(1, GrabKind::Move, None);
+        engine.grab_motion(1290.0, 14.0);
+        let rect = engine.windows[&1].rect;
+        assert_eq!((rect.x, rect.y), (1090, top));
     }
 }

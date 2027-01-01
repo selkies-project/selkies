@@ -1487,6 +1487,12 @@ impl Manager {
             .is_some_and(|c| c.mapped && !c.states.minimized && !c.states.hidden && !c.client_hidden)
     }
 
+    /// Whether there is no agent screen and nothing left of one, so that a session without it
+    /// does no work for it on an event.
+    fn agent_idle(&self) -> bool {
+        self.agent_screen_px.is_none() && self.published_agent_windows.is_empty()
+    }
+
     fn agent_conn_presence(&self) -> HashMap<u32, (Window, bool, bool)> {
         let mut by_conn: HashMap<u32, (Window, bool, bool)> = HashMap::new();
         for (&window, client) in &self.clients {
@@ -1506,6 +1512,9 @@ impl Manager {
     /// commands so Seat-0 `FocusIn` / `WM_TAKE_FOCUS` never races ahead of `ClientPointer = 2`
     /// or behind a trailing `XI_FocusOut(Agent keyboard)`.
     fn pre_sync_agent_release(&mut self) -> Option<Option<WindowId>> {
+        if self.agent_idle() {
+            return None;
+        }
         let mut deferred_agent_focus = None;
         if let Some(target) = self.engine.take_agent_focus_change() {
             match target {
@@ -1549,6 +1558,10 @@ impl Manager {
     /// binding, per-window `SKIP_TASKBAR`/`SKIP_PAGER` `_NET_WM_STATE`, and root
     /// `_SELKIES_AGENT_WINDOWS`.
     fn sync_agent_state(&mut self) {
+        if self.agent_idle() {
+            self.client_ptr_by_conn.clear();
+            return;
+        }
         if let Some(target) = self.engine.take_agent_focus_change() {
             self.apply_agent_focus(target);
         }
@@ -1567,7 +1580,8 @@ impl Manager {
         for (key, (sample_win, any_seat0, any_agent)) in by_conn {
             let prev = self.client_ptr_by_conn.get(&key).copied();
             if any_seat0 {
-                if prev.is_some_and(|p| p != self.core_master_ptr) {
+                // A connection without a window is forgotten, yet keeps the agent's pointer.
+                if prev.map_or(self.agent_master_ptr.is_some(), |p| p != self.core_master_ptr) {
                     self.set_client_pointer(sample_win, self.core_master_ptr);
                 }
                 self.client_ptr_by_conn.insert(key, self.core_master_ptr);
@@ -1638,29 +1652,34 @@ impl Manager {
         child: Window,
         root_x: i16,
         root_y: i16,
-        is_press: bool,
     ) -> (crate::core::PointerSeat, Option<WindowId>, Under) {
         let under = self.under_at(event, child);
         let agent_win = under.window.filter(|id| self.engine.is_agent_window(*id));
         let pos_in_agent = self
             .agent_screen_px
             .is_some_and(|r| r.contains(i32::from(root_x), i32::from(root_y)));
-        let seat0_grab = if is_press {
-            self.grabbed || self.moveresize_grab
-        } else {
-            self.engine.grabbing() || self.grabbed || self.moveresize_grab
+        // The user's pointer gets there only with a grab: its events name the window it moves, or
+        // none where the grab is the root's. Every other event there is the agent's.
+        let users = match under.window {
+            Some(window) => self.engine.user_grab_window() == Some(window),
+            None => self.grabbed || self.moveresize_grab,
         };
-        let is_agent = self
-            .engine
-            .agent_grab_window()
-            .is_some_and(|w| under.window == Some(w))
-            || (!seat0_grab && (agent_win.is_some() || pos_in_agent));
+        let is_agent = under.window.is_some() && under.window == self.engine.agent_grab_window()
+            || (!users && (agent_win.is_some() || pos_in_agent));
         let seat = if is_agent {
             crate::core::PointerSeat::Agent
         } else {
             crate::core::PointerSeat::User
         };
         (seat, agent_win, under)
+    }
+
+    /// Whether a key event is from the agent's keyboard.
+    fn is_agent_key(&self, e: &xproto::KeyPressEvent) -> bool {
+        self.agent_master_kbd.is_some()
+            && self
+                .agent_screen_px
+                .is_some_and(|r| r.contains(i32::from(e.root_x), i32::from(e.root_y)))
     }
 
     fn dispatch_for_seat(
@@ -3174,8 +3193,7 @@ impl Manager {
                 }
             }
             XEvent::ButtonPress(e) => {
-                let (seat, agent_win, _) =
-                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, true);
+                let (seat, agent_win, _) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y);
                 if seat == crate::core::PointerSeat::Agent
                     && let Some(id) = agent_win
                 {
@@ -3197,7 +3215,7 @@ impl Manager {
                 );
             }
             XEvent::ButtonRelease(e) => {
-                let (seat, _, _) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
+                let (seat, _, _) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y);
                 self.last_time = e.time;
                 self.button_on_seat(
                     seat,
@@ -3215,8 +3233,7 @@ impl Manager {
                 }
             }
             XEvent::MotionNotify(e) => {
-                let (seat, _, under) =
-                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
+                let (seat, _, under) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y);
                 self.last_time = e.time;
                 self.dispatch_for_seat(
                     seat,
@@ -3232,7 +3249,7 @@ impl Manager {
             }
             XEvent::EnterNotify(e) => {
                 let (seat, agent_win, under) =
-                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
+                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y);
                 if seat == crate::core::PointerSeat::Agent
                     && self.engine.follow_mouse()
                     && e.mode == xproto::NotifyMode::NORMAL
@@ -3256,8 +3273,7 @@ impl Manager {
                 );
             }
             XEvent::LeaveNotify(e) => {
-                let (seat, _, under) =
-                    self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y, false);
+                let (seat, _, under) = self.pointer_seat_for_event(e.event, e.child, e.root_x, e.root_y);
                 self.last_time = e.time;
                 self.dispatch_for_seat(
                     seat,
@@ -3271,6 +3287,9 @@ impl Manager {
                     under,
                 );
             }
+            // A key's event carries the place of its own seat's pointer. The binds act on the user's
+            // windows, so a key the agent presses on its screen runs none.
+            XEvent::KeyPress(e) | XEvent::KeyRelease(e) if self.is_agent_key(&e) => {}
             XEvent::KeyPress(e) => {
                 self.last_time = e.time;
                 self.key(e.detail, e.state.into(), true);
@@ -3758,6 +3777,10 @@ impl Manager {
                 });
             }
         } else if e.type_ == a._NET_WM_MOVERESIZE {
+            // The drag holds the user's pointer, which is not the one that pressed there.
+            if self.engine.is_agent_window(id) && self.agent_master_ptr.is_some() {
+                return;
+            }
             let request = match data[2] {
                 0 => Request::Resize(ResizeEdge::TopLeft),
                 1 => Request::Resize(ResizeEdge::Top),
