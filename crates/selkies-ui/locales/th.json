@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "เฟรมต่อเนื่องของการปรับปรุงพื้นที่นิ่ง ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF การปรับปรุงพื้นที่นิ่ง ({crf}):",
  "sections.video.rateControlLabel": "โหมดควบคุมอัตราบิตของตัวเข้ารหัส",
+ "sections.video.refreshVideoButton": "รีเฟรชวิดีโอ",
+ "sections.video.refreshVideoTitle": "ขอคีย์เฟรมใหม่",
  "sections.video.streamingModeDetails": "โหมดเทอร์โบจะปิดการทำงานของ VNC ทั้งหมดและเข้ารหัสเฟรมทั้งหมดเหมือนตัวเข้ารหัสวิดีโอแบบดั้งเดิม",
  "sections.video.streamingModeLabel": "เทอร์โบ",
  "sections.video.tenBitLabel": "สี 10 บิต",

@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "静止領域補正バーストフレーム ({frames}):",
  "sections.video.paintoverCrfLabel": "静止領域補正 CRF ({crf}):",
  "sections.video.rateControlLabel": "エンコーダーレート制御モード",
+ "sections.video.refreshVideoButton": "映像を更新",
+ "sections.video.refreshVideoTitle": "新しいキーフレームを要求",
  "sections.video.streamingModeDetails": "ターボモードはすべてのVNCロジックを無効にし、すべてのフレームを従来のビデオエンコーダーのようにエンコードします。",
  "sections.video.streamingModeLabel": "ターボ",
  "sections.video.tenBitLabel": "10ビットカラー",

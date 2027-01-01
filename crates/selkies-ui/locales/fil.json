@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Burst Frames sa Paglilinis ng Static ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF sa Paglilinis ng Static ({crf}):",
  "sections.video.rateControlLabel": "Rate Control Mode ng Encoder",
+ "sections.video.refreshVideoButton": "I-refresh ang video",
+ "sections.video.refreshVideoTitle": "Humiling ng bagong keyframe",
  "sections.video.streamingModeDetails": "Ang Turbo mode ay hindi pinapagana ang lahat ng lohika ng VNC at ini-encode ang lahat ng mga frame tulad ng isang tradisyonal na video encoder.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10-bit na Kulay",

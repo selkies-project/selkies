@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Statische Verbetering Burst-frames ({frames}):",
  "sections.video.paintoverCrfLabel": "Statische Verbetering CRF ({crf}):",
  "sections.video.rateControlLabel": "Encoder Rate Control-modus",
+ "sections.video.refreshVideoButton": "Video vernieuwen",
+ "sections.video.refreshVideoTitle": "Nieuw sleutelframe aanvragen",
  "sections.video.streamingModeDetails": "De Turbo-modus schakelt alle VNC-logica uit en codeert alle frames zoals een traditionele video-encoder.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10-bits Kleur",

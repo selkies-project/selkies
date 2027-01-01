@@ -28,6 +28,7 @@ import {
     sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk, waitInterface,
 } from '../lib/dashboard.ts';
 import { isRust } from '../lib/rust-interface.ts';
+import { stats as wrStats } from '../lib/drops.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
@@ -4032,6 +4033,134 @@ const perLayout = (block: (host: Host, layout: string) => Promise<Checks | Check
     return out;
 };
 
+/** Records incoming WebSocket 0x04 video key frames in `window.__wsKeyframes`. */
+const WS_KEYFRAME_TAP_JS = `(() => {
+    window.__wsKeyframes = 0;
+    const tap = (e) => {
+        if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 2) return;
+        const bytes = new Uint8Array(e.data, 0, 2);
+        if (bytes[0] === 0x04 && (bytes[1] & 0x0f) === 0x01) window.__wsKeyframes++;
+    };
+    const WS = window.WebSocket;
+    if (WS) {
+        window.WebSocket = function(...a) {
+            const s = a.length === 1 ? new WS(a[0]) : new WS(a[0], a[1]);
+            s.addEventListener('message', tap);
+            return s;
+        };
+        window.WebSocket.prototype = WS.prototype;
+        Object.setPrototypeOf(window.WebSocket, WS);
+    }
+    let transport = null;
+    const prev = Object.getOwnPropertyDescriptor(window, 'selkiesTransport');
+    Object.defineProperty(window, 'selkiesTransport', {
+        configurable: true,
+        get: () => (prev && prev.get ? prev.get() : transport),
+        set: (v) => {
+            transport = v;
+            if (prev && prev.set) prev.set(v);
+            if (v && v.addEventListener && !v.__kfTapped) {
+                v.__kfTapped = true;
+                v.addEventListener('message', tap);
+            }
+        },
+    });
+})();`;
+
+/** Client-requested WebSocket keyframes counted at `/api/metrics`. */
+async function wsClientKeyframeMetric(url: string): Promise<number> {
+    const [, body] = await curl(url, '/api/metrics');
+    const match = /websockets_keyframe_requests\{display="primary",cause="client"\}\s+(\d+(?:\.\d+)?)/.exec(body);
+    return match ? Number(match[1]) : 0;
+}
+
+/**
+ * Poll `check` until it returns truthy or `timeoutMs` elapses.
+ * @param check Async predicate returning true when satisfied.
+ * @param timeoutMs Maximum wait time in milliseconds.
+ * @returns Whether the predicate succeeded before timing out.
+ */
+async function waitUntil(check: () => Promise<boolean>, timeoutMs: number): Promise<boolean> {
+    for (const until = Date.now() + timeoutMs; Date.now() < until;) {
+        if (await check()) return true;
+        await sleep(100);
+    }
+    return false;
+}
+
+/**
+ * Clicking "Refresh video" in Video settings disables the button for about a
+ * second, sends `REQUEST_KEYFRAME` over the active transport, and produces a
+ * fresh key frame over both WebSockets and WebRTC; stopping video disables the
+ * button until video resumes.
+ */
+async function refreshVideoBlock(host: Host, dashboard: string, mode: 'websockets' | 'webrtc'): Promise<Checks> {
+    const res = new Checks(`refresh-video-${dashboard}-${mode}`);
+    const url = await dashboardServer(host, `refresh-${dashboard}-${mode}`, dashboard, mode, {
+        SELKIES_ENCODER: 'h264enc',
+        SELKIES_KEYFRAME_INTERVAL: '0',
+        SELKIES_ENABLE_METRICS_HTTP: 'true',
+    });
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode);
+            await ctx.addInitScript({ content: WS_KEYFRAME_TAP_JS });
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            res.check(`${mode}: video flows`, Boolean(await waitVideo(page, mode)), '');
+            res.check(`${mode}: video settings open`, await openVideoSettings(page, dashboard, '#refreshVideoButton'), '');
+            const button = await control(page, '#refreshVideoButton');
+            const buttonReady = await waitUntil(() => button.isEnabled(), 5000);
+            res.check(`${mode}: refresh video button starts enabled`, (await button.count()) === 1 && buttonReady, '');
+
+            const wireCount = (): Promise<number> =>
+                ev<number>(page, "(window.__wireSent || []).filter((m) => m === 'REQUEST_KEYFRAME').length");
+            const keyframeCount = async (): Promise<number> =>
+                (mode === 'webrtc' ? (await wrStats(page)).keyframes : await ev<number>(page, 'window.__wsKeyframes ?? 0'));
+
+            const wireBefore = await wireCount();
+            const keyframesBefore = await keyframeCount();
+            const metricBefore = mode === 'websockets' ? await wsClientKeyframeMetric(url) : 0;
+
+            await button.click();
+            const disabledNow = await button.isDisabled();
+            await sleep(400);
+            const stillDisabled = await button.isDisabled();
+            const enabledAgain = await waitUntil(() => button.isEnabled(), 2000);
+            res.check(`${mode}: button stays disabled for ~1 s after click`, disabledNow && stillDisabled && enabledAgain,
+                { disabledNow, stillDisabled, enabledAgain });
+
+            const wireAfter = await wireCount();
+            res.check(`${mode}: click sends REQUEST_KEYFRAME`, wireAfter === wireBefore + 1, { wireBefore, wireAfter });
+
+            const gotKeyframe = await waitUntil(async () => (await keyframeCount()) > keyframesBefore, 8000);
+            const keyframesAfter = await keyframeCount();
+            res.check(`${mode}: click brings a key frame`, gotKeyframe, { keyframesBefore, keyframesAfter });
+
+            if (mode === 'websockets') {
+                const metricGot = await waitUntil(async () => (await wsClientKeyframeMetric(url)) > metricBefore, 3000);
+                const metricAfter = await wsClientKeyframeMetric(url);
+                res.check('websockets: server records client keyframe request', metricGot, { metricBefore, metricAfter });
+            }
+
+            await post(page, { type: 'pipelineControl', pipeline: 'video', enabled: false });
+            const disabledStopped = await waitUntil(() => button.isDisabled(), 3000);
+            res.check(`${mode}: button disables while video is stopped`, disabledStopped, '');
+
+            await post(page, { type: 'pipelineControl', pipeline: 'video', enabled: true });
+            const enabledResumed = await waitUntil(() => button.isEnabled(), 5000);
+            res.check(`${mode}: button re-enables when video resumes`, enabledResumed, '');
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 const RUNS: Record<string, Run> = {
     default: async (h) => [await dashBlock(h, 'default')],
     wish: async (h) => [await dashBlock(h, 'wish')],
@@ -4091,6 +4220,11 @@ const RUNS: Record<string, Run> = {
     'rust-keys-page': async (h) => [await streamHelpBlock(h, RUST), await playKeyBlock(h, RUST), await plainHttpCopyBlock(h, RUST), await typedClipboardBlock(h, RUST)],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
+    'refresh-video': async (h) => [
+        await refreshVideoBlock(h, 'default', 'websockets'),
+        await refreshVideoBlock(h, 'default', 'webrtc'),
+        await refreshVideoBlock(h, 'wish', 'websockets'),
+    ],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));

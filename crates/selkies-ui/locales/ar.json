@@ -621,6 +621,8 @@
  "sections.video.paintoverBurstLabel": "إطارات دفعة تحسين الصورة الثابتة ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF تحسين الصورة الثابتة ({crf}):",
  "sections.video.rateControlLabel": "وضع التحكم في معدل المُرمِّز",
+ "sections.video.refreshVideoButton": "تحديث الفيديو",
+ "sections.video.refreshVideoTitle": "طلب إطار مفتاحي جديد",
  "sections.video.streamingModeDetails": "يعطل وضع التوربو كل منطق VNC ويقوم بترميز جميع الإطارات مثل مرمّز الفيديو التقليدي.",
  "sections.video.streamingModeLabel": "توربو",
  "sections.video.tenBitLabel": "ألوان 10 بت",

@@ -35,7 +35,7 @@
  * (stream resolution), `s,DPI`, `vb,kbps`, `ab,bps`, `_arg_fps,N`, `_crf,N`,
  * `_rc,mode`, `_ebc,bool`, `cmd,command`, `kr` (release every key), `cr`
  * (cache-only clipboard fetch), `REQUEST_CLIPBOARD`, `START_VIDEO` /
- * `STOP_VIDEO` (this peer's feed), `SET_NATIVE_CURSOR_RENDERING,0|1`,
+ * `STOP_VIDEO` (this peer's feed), `REQUEST_KEYFRAME`, `SET_NATIVE_CURSOR_RENDERING,0|1`,
  * `vp,originX,originY,scaleX,scaleY` (this page's stream box on the user's
  * desktop, relayed to the other displays), the `midi,` verbs of
  * `lib/midi.ts`, the
@@ -67,7 +67,7 @@
  * `enable_resize`, `streamResolutionDiverged`, `webrtcInput`, and every server
  * setting as `window[key]`. Window messages handled (same origin):
  * `setScaleLocally`, `resetResolutionToWindow`, `setManualResolution`,
- * `setUseCssScaling`, `settings`, `command`, `pipelineControl`,
+ * `setUseCssScaling`, `settings`, `command`, `pipelineControl`, `requestKeyframe`,
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
@@ -2636,6 +2636,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 						stopWebcamCapture();
 					}
 				}
+				break;
+			case 'requestKeyframe':
+				if (!isSharedMode && !isVideoPipelineActive) break;
+				webrtc?.sendDataChannelMessage('REQUEST_KEYFRAME');
 				break;
 			case 'gamepadControl': {
 				console.log(`Received gamepad control message: enabled=${message.enabled}`);

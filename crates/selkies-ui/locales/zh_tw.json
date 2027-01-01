@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "覆蓋繪製爆裂影格 ({frames}):",
  "sections.video.paintoverCrfLabel": "覆蓋繪製 CRF ({crf}):",
  "sections.video.rateControlLabel": "位元率控制模式",
+ "sections.video.refreshVideoButton": "重新整理視訊",
+ "sections.video.refreshVideoTitle": "要求新的關鍵畫格",
  "sections.video.streamingModeDetails": "Turbo 模式會停用所有的 VNC 邏輯，並像傳統的影片編碼器一樣對所有畫面進行編碼。",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10 位元色彩",

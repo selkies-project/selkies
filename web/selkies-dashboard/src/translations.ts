@@ -86,6 +86,8 @@ const en: Dictionary = {
             usePaintOverQualityLabel: "Use Paint-Overs",
             losslessStillLabel: "Lossless Paint-Over",
             rateControlLabel: "Encoder Rate Control Mode",
+            refreshVideoButton: "Refresh video",
+            refreshVideoTitle: "Request a fresh key frame",
         },
         audio: {
             title: "Audio Settings",
@@ -656,6 +658,8 @@ const es: Dictionary = {
             usePaintOverQualityLabel: "Usar Mejora de Estáticos",
             losslessStillLabel: "Mejora de Estáticos sin Pérdida",
             rateControlLabel: "Modo de Control de Tasa del Codificador",
+            refreshVideoButton: "Actualizar vídeo",
+            refreshVideoTitle: "Solicitar un fotograma clave nuevo",
         },
         audio: {
             title: "Configuración de Audio",
@@ -1226,6 +1230,8 @@ const zh_cn: Dictionary = {
             usePaintOverQualityLabel: "使用静态区域优化",
             losslessStillLabel: "无损静态区域优化",
             rateControlLabel: "编码器码率控制模式",
+            refreshVideoButton: "刷新画面",
+            refreshVideoTitle: "请求新的关键帧",
         },
         audio: {
             title: "音频设置",
@@ -1796,6 +1802,8 @@ const zh_tw: Dictionary = {
             usePaintOverQualityLabel: "使用覆蓋繪製",
             losslessStillLabel: "無損覆蓋繪製",
             rateControlLabel: "位元率控制模式",
+            refreshVideoButton: "重新整理視訊",
+            refreshVideoTitle: "要求新的關鍵畫格",
         },
         audio: {
             title: "音訊設定",
@@ -2366,6 +2374,8 @@ const hi: Dictionary = {
             usePaintOverQualityLabel: "स्थिर छवि सुधार का उपयोग करें",
             losslessStillLabel: "हानिरहित स्थिर छवि सुधार",
             rateControlLabel: "एन्कोडर दर नियंत्रण मोड",
+            refreshVideoButton: "वीडियो रीफ़्रेश करें",
+            refreshVideoTitle: "नया कीफ़्रेम अनुरोध करें",
         },
         audio: {
             title: "ऑडियो सेटिंग्स",
@@ -2936,6 +2946,8 @@ const pt: Dictionary = {
             usePaintOverQualityLabel: "Usar Melhoria de Estáticos",
             losslessStillLabel: "Melhoria de Estáticos sem Perdas",
             rateControlLabel: "Modo de Controle de Taxa do Codificador",
+            refreshVideoButton: "Atualizar vídeo",
+            refreshVideoTitle: "Solicitar um novo quadro-chave",
         },
         audio: {
             title: "Configurações de Áudio",
@@ -3506,6 +3518,8 @@ const fr: Dictionary = {
             usePaintOverQualityLabel: "Utiliser le raffinage statique",
             losslessStillLabel: "Raffinage statique sans perte",
             rateControlLabel: "Mode de contrôle du débit de l'encodeur",
+            refreshVideoButton: "Actualiser la vidéo",
+            refreshVideoTitle: "Demander une nouvelle image clé",
         },
         audio: {
             title: "Paramètres audio",
@@ -4076,6 +4090,8 @@ const ru: Dictionary = {
             usePaintOverQualityLabel: "Использовать улучшение статики",
             losslessStillLabel: "Улучшение статики без потерь",
             rateControlLabel: "Режим управления битрейтом кодировщика",
+            refreshVideoButton: "Обновить видео",
+            refreshVideoTitle: "Запросить новый ключевой кадр",
         },
         audio: {
             title: "Настройки аудио",
@@ -4649,6 +4665,8 @@ const de: Dictionary = {
             usePaintOverQualityLabel: "Statische Bildverbesserung nutzen",
             losslessStillLabel: "Verlustfreie statische Bildverbesserung",
             rateControlLabel: "Raten\u00ADsteuerungs\u00ADmodus des Encoders",
+            refreshVideoButton: "Video aktualisieren",
+            refreshVideoTitle: "Neues Schlüsselbild anfordern",
         },
         audio: {
             title: "Audio\u00ADeinstellungen",
@@ -5219,6 +5237,8 @@ const tr: Dictionary = {
             usePaintOverQualityLabel: "Statik İyileştirme Kullan",
             losslessStillLabel: "Kayıpsız Statik İyileştirme",
             rateControlLabel: "Kodlayıcı Hız Kontrol Modu",
+            refreshVideoButton: "Videoyu yenile",
+            refreshVideoTitle: "Yeni bir ana kare iste",
         },
         audio: {
             title: "Ses Ayarları",
@@ -5789,6 +5809,8 @@ const it: Dictionary = {
             usePaintOverQualityLabel: "Usa Miglioramento Statico",
             losslessStillLabel: "Miglioramento Statico senza Perdita",
             rateControlLabel: "Modalità Controllo Bitrate dell'Encoder",
+            refreshVideoButton: "Aggiorna video",
+            refreshVideoTitle: "Richiedi un nuovo fotogramma chiave",
         },
         audio: {
             title: "Impostazioni Audio",
@@ -6359,6 +6381,8 @@ const nl: Dictionary = {
             usePaintOverQualityLabel: "Gebruik Statische Verbetering",
             losslessStillLabel: "Verliesvrije Statische Verbetering",
             rateControlLabel: "Encoder Rate Control-modus",
+            refreshVideoButton: "Video vernieuwen",
+            refreshVideoTitle: "Nieuw sleutelframe aanvragen",
         },
         audio: {
             title: "Audio-instellingen",
@@ -6929,6 +6953,8 @@ const ar: Dictionary = {
             usePaintOverQualityLabel: "استخدام تحسين الصورة الثابتة",
             losslessStillLabel: "تحسين الصورة الثابتة دون فقدان",
             rateControlLabel: "وضع التحكم في معدل المُرمِّز",
+            refreshVideoButton: "تحديث الفيديو",
+            refreshVideoTitle: "طلب إطار مفتاحي جديد",
         },
         audio: {
             title: "إعدادات الصوت",
@@ -7507,6 +7533,8 @@ const ko: Dictionary = {
             usePaintOverQualityLabel: "정적 영역 개선 사용",
             losslessStillLabel: "무손실 정적 영역 개선",
             rateControlLabel: "인코더 레이트 컨트롤 모드",
+            refreshVideoButton: "비디오 새로고침",
+            refreshVideoTitle: "새 키프레임 요청",
         },
         audio: {
             title: "오디오 설정",
@@ -8077,6 +8105,8 @@ const ja: Dictionary = {
             usePaintOverQualityLabel: "静止領域の補正を使用",
             losslessStillLabel: "静止領域のロスレス補正",
             rateControlLabel: "エンコーダーレート制御モード",
+            refreshVideoButton: "映像を更新",
+            refreshVideoTitle: "新しいキーフレームを要求",
         },
         audio: {
             title: "オーディオ設定",
@@ -8647,6 +8677,8 @@ const vi: Dictionary = {
             usePaintOverQualityLabel: "Sử dụng Cải thiện vùng tĩnh",
             losslessStillLabel: "Cải thiện vùng tĩnh không mất dữ liệu",
             rateControlLabel: "Chế độ điều khiển tốc độ bộ mã hóa",
+            refreshVideoButton: "Làm mới video",
+            refreshVideoTitle: "Yêu cầu khung hình chính mới",
         },
         audio: {
             title: "Cài đặt Âm thanh",
@@ -9217,6 +9249,8 @@ const th: Dictionary = {
             usePaintOverQualityLabel: "ใช้การปรับปรุงพื้นที่นิ่ง",
             losslessStillLabel: "การปรับปรุงพื้นที่นิ่งแบบไม่สูญเสีย",
             rateControlLabel: "โหมดควบคุมอัตราบิตของตัวเข้ารหัส",
+            refreshVideoButton: "รีเฟรชวิดีโอ",
+            refreshVideoTitle: "ขอคีย์เฟรมใหม่",
         },
         audio: {
             title: "การตั้งค่าเสียง",
@@ -9787,6 +9821,8 @@ const fil: Dictionary = {
             usePaintOverQualityLabel: "Gamitin ang Paglilinis ng Static",
             losslessStillLabel: "Lossless na Paglilinis ng Static",
             rateControlLabel: "Rate Control Mode ng Encoder",
+            refreshVideoButton: "I-refresh ang video",
+            refreshVideoTitle: "Humiling ng bagong keyframe",
         },
         audio: {
             title: "Mga Setting ng Audio",
@@ -10357,6 +10393,8 @@ const da: Dictionary = {
             usePaintOverQualityLabel: "Brug Statisk Forbedring",
             losslessStillLabel: "Tabsfri Statisk Forbedring",
             rateControlLabel: "Encoderens hastigheds\u00ADkontrol\u00ADtilstand",
+            refreshVideoButton: "Opdater video",
+            refreshVideoTitle: "Anmod om et nyt nøglebillede",
         },
         audio: {
             title: "Lydindstillinger",

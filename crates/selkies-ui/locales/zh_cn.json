@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "静态区域优化连发帧数 ({frames}):",
  "sections.video.paintoverCrfLabel": "静态区域优化 CRF ({crf}):",
  "sections.video.rateControlLabel": "编码器码率控制模式",
+ "sections.video.refreshVideoButton": "刷新画面",
+ "sections.video.refreshVideoTitle": "请求新的关键帧",
  "sections.video.streamingModeDetails": "Turbo 模式会禁用所有 VNC 逻辑，并像传统视频编码器一样对所有帧进行编码。",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10 位色彩",

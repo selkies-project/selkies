@@ -28,17 +28,19 @@ export function useSettings(): StreamSettings {
   return settings;
 }
 
-/** Which settings panels have anything to show, and which halves of the video panel do. */
+/**
+ * Which settings panels have anything to show, and which halves of the video panel do.
+ * `format` is always `true` because `FormatSettings` always renders the manual refresh video button.
+ */
 export function useSettingsPanels() {
   const s = useSettings();
-  const format = s.show.streamMode || s.webTransportMissing !== null || s.show.encoder || s.show.webcamEncoder || s.show.fullColor || s.show.tenBit;
   const performance = s.show.framerate || s.show.rateControl || s.show.bitrate || s.show.crf || s.show.turbo || s.show.jpegQuality
     || s.show.paintOver || s.show.paintoverCrf || s.show.paintoverBurst || s.show.paintOverJpeg || s.show.cpu || s.show.cpuThreading;
   return {
-    video: s.show.videoPanel && (format || performance),
+    video: s.show.videoPanel,
     audio: s.show.audioPanel,
     screen: s.show.screenPanel,
-    format,
+    format: true,
     performance,
   };
 }

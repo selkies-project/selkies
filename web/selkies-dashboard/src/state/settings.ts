@@ -208,6 +208,8 @@ const readHidpiStored = readExplicitStored(HIDPI_SPEC);
 const readPaintOverPick = readExplicitStored(USE_PAINT_OVER_QUALITY_SPEC);
 /** Default `video_bitrate` in kbps, the unit the slider and the wire share. */
 const DEFAULT_VIDEO_BITRATE = 8000;
+/** Client-side cooldown (ms) keeping the manual video refresh button disabled after a click, independent of server-side rate limiting. */
+const REFRESH_VIDEO_COOLDOWN_MS = 1000;
 
 const roundDownToEven = (num: number) => {
     const n = Number.parseInt(num.toString(), 10);
@@ -506,6 +508,20 @@ export function useStreamSettings() {
     const [isOutputSelectionSupported, setIsOutputSelectionSupported] = useState(false);
     const [audioDeviceError, setAudioDeviceError] = useState<string | null>(null);
     const [isLoadingAudioDevices, setIsLoadingAudioDevices] = useState(false);
+    const [refreshingVideo, setRefreshingVideo] = useState(false);
+    const refreshVideoTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    useEffect(() => () => clearTimeout(refreshVideoTimer.current), []);
+
+    /** Requests a fresh video keyframe and holds the action disabled briefly to rate-limit clicks. */
+    const refreshVideo = useCallback(() => {
+        if (refreshVideoTimer.current !== undefined) return;
+        setRefreshingVideo(true);
+        window.postMessage({ type: 'requestKeyframe' }, window.location.origin);
+        refreshVideoTimer.current = setTimeout(() => {
+            refreshVideoTimer.current = undefined;
+            setRefreshingVideo(false);
+        }, REFRESH_VIDEO_COOLDOWN_MS);
+    }, []);
 
     useEffect(() => onCoreMessage((message) => {
         if (message.type === "serverSettings") setServerSettings(serverSettingsOf(message.payload));
@@ -1044,6 +1060,7 @@ export function useStreamSettings() {
         setManualHeight: (value: string) => { setManualHeight(value); setPresetValue(""); },
         setManualResolution, choosePreset, resetResolution,
         scaleLocally, toggleScaleLocally,
+        refreshingVideo, refreshVideo,
     };
 }
 

@@ -616,6 +616,8 @@
  "sections.video.paintoverBurstLabel": "Кадры серии улучшения статики ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF улучшения статики ({crf}):",
  "sections.video.rateControlLabel": "Режим управления битрейтом кодировщика",
+ "sections.video.refreshVideoButton": "Обновить видео",
+ "sections.video.refreshVideoTitle": "Запросить новый ключевой кадр",
  "sections.video.streamingModeDetails": "Режим Турбо отключает всю логику VNC и кодирует все кадры как традиционный видеокодер.",
  "sections.video.streamingModeLabel": "Турбо",
  "sections.video.tenBitLabel": "10-битный цвет",

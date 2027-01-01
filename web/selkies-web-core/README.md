@@ -76,6 +76,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
         *   `'video'`: Sends `START_VIDEO` / `STOP_VIDEO` to the server. *(Ignored in shared mode).*
         *   `'audio'`: Sends `START_AUDIO` / `STOP_AUDIO`. *(Ignored on secondary displays).*
         *   `'microphone'`: Toggles local microphone capture. *(Ignored in shared mode).*
+*   **`requestKeyframe`**
+    *   **Payload:** `{ type: 'requestKeyframe' }`
+    *   **Description:** Asks the server for a fresh video keyframe (`REQUEST_KEYFRAME`) over the active transport (WebRTC data channel, WebSockets, or WebTransport). *(Ignored when not in shared mode and this page's video pipeline is stopped).*
 *   **`setVolume`**
     *   **Payload:** `{ type: 'setVolume', value: <number> }` (0.0 to 1.0)
     *   **Description:** Adjusts the local audio playback volume via the Web Audio API GainNode.

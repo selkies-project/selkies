@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "정적 영역 개선 버스트 프레임 ({frames}):",
  "sections.video.paintoverCrfLabel": "정적 영역 개선 CRF ({crf}):",
  "sections.video.rateControlLabel": "인코더 레이트 컨트롤 모드",
+ "sections.video.refreshVideoButton": "비디오 새로고침",
+ "sections.video.refreshVideoTitle": "새 키프레임 요청",
  "sections.video.streamingModeDetails": "터보 모드는 모든 VNC 로직을 비활성화하고 모든 프레임을 기존 비디오 인코더처럼 인코딩합니다.",
  "sections.video.streamingModeLabel": "터보",
  "sections.video.tenBitLabel": "10비트 색상",

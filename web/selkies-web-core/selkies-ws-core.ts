@@ -93,7 +93,7 @@
  * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
- * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
+ * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `requestKeyframe`, `audioDeviceSelected`,
  * `gamepadControl`, `requestFullscreen`, `command`, `touchinput:trackpad`,
  * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
  * answered with `pagePong` (lib/page-ping.ts), and
@@ -6977,6 +6977,10 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         websocket.send(`apps,${JSON.stringify(message.value)}`);
       }
       break;
+    case 'requestKeyframe':
+      if (!isSharedMode && !isVideoPipelineActive) break;
+      requestKeyframe(false, true);
+      break;
     case 'touchinput:trackpad':
       if (window.webrtcInput && typeof window.webrtcInput.setTrackpadMode === 'function') {
         trackpadMode = true;
@@ -12738,18 +12742,20 @@ let lastKeyframeRequestTime = -Infinity;
  * too; debounced here, harder for shared viewers, and rate-limited server-side.
  * @param [replaced] For a decoder just rebuilt in place of the stream's last
  *     one, which goes out at once.
+ * @param [manual] For an explicit user refresh action, which bypasses the
+ *     automatic recovery debounce window (still throttled by the UI cooldown
+ *     and server rate limit).
  */
-function requestKeyframe(replaced = false): void {
+function requestKeyframe(replaced = false, manual = false): void {
     // A stream this browser cannot decode, whose encoder it cannot change, is not helped by one,
     // short of a decoder that replaced the one refusing it.
     if (codecRefusalUnanswerable && !replaced) return;
+    if (!websocket || websocket.readyState !== WebSocket.OPEN) return;
     const now = performance.now();
-    if (!replaced && now - lastKeyframeRequestTime < (isSharedMode ? 1500 : 500)) return;
+    if (!replaced && !manual && now - lastKeyframeRequestTime < (isSharedMode ? 1500 : 500)) return;
     lastKeyframeRequestTime = now;
-    if (websocket && websocket.readyState === WebSocket.OPEN) {
-        websocket.send("REQUEST_KEYFRAME");
-        requests.keyframes++;
-    }
+    websocket.send("REQUEST_KEYFRAME");
+    requests.keyframes++;
 }
 
 /**

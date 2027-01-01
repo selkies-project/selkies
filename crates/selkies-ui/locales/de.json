@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Burst-Frames der Bildverbesserung ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF für Bildverbesserung ({crf}):",
  "sections.video.rateControlLabel": "Raten­steuerungs­modus des Encoders",
+ "sections.video.refreshVideoButton": "Video aktualisieren",
+ "sections.video.refreshVideoTitle": "Neues Schlüsselbild anfordern",
  "sections.video.streamingModeDetails": "Der Turbo-Modus deaktiviert die gesamte VNC-Logik und kodiert alle Frames wie ein herkömmlicher Video-Encoder.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "10-Bit-Farbe",

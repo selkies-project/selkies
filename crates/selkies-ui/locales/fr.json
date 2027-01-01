@@ -613,6 +613,8 @@
  "sections.video.paintoverBurstLabel": "Images en rafale du raffinage statique ({frames}):",
  "sections.video.paintoverCrfLabel": "CRF du raffinage statique ({crf}):",
  "sections.video.rateControlLabel": "Mode de contrôle du débit de l'encodeur",
+ "sections.video.refreshVideoButton": "Actualiser la vidéo",
+ "sections.video.refreshVideoTitle": "Demander une nouvelle image clé",
  "sections.video.streamingModeDetails": "Le mode Turbo désactive toute la logique VNC et encode toutes les trames comme un encodeur vidéo traditionnel.",
  "sections.video.streamingModeLabel": "Turbo",
  "sections.video.tenBitLabel": "Couleur 10 bits",

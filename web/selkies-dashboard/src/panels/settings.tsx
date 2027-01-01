@@ -11,9 +11,11 @@
  * one `useStreamSettings` instance `state/settings-context` holds, so a
  * layout paints them where it likes (three sections of a sidebar, three tabs
  * of a card, `settings-card.tsx`) and a switch between layouts keeps every
- * value and every pending push. A control renders only while the server's
+ * value and every pending push. Most controls render only while the server's
  * constraints leave something to change (`show`), and a card none of whose
- * controls is shown renders nothing.
+ * controls is shown renders nothing — except `FormatSettings`, which always
+ * renders the manual refresh video button (`#refreshVideoButton`) so the Format
+ * card stays reachable.
  * @module
  */
 import * as React from "react";
@@ -31,12 +33,14 @@ import { t, tl } from "@/i18n";
 const TOUCH_RANGE = "pointer-coarse:h-8";
 
 /**
- * The stream's format: transport, encoders, and the color switches. The note on
- * the transport describes the picker, and a screen reader says it as it changes,
- * which it does not of a region that comes up with its text.
+ * The stream's format: transport, encoders, the color switches, and manual
+ * video refresh (reads `video` from `useDashboard`). The note on the transport
+ * describes the picker, and a screen reader says it as it changes, which it
+ * does not of a region that comes up with its text.
  */
 export function FormatSettings() {
   const s = useSettings();
+  const { video } = useDashboard();
   return (
     <>
       {s.show.streamMode && (
@@ -78,6 +82,11 @@ export function FormatSettings() {
         <SwitchRow id="video10BitToggle" label={t('sections.video.tenBitLabel')} checked={s.video10Bit}
           onToggle={s.toggle10Bit} disabled={s.tenBitLocked} />
       )}
+      <ActionButton id="refreshVideoButton" className="w-full" onClick={s.refreshVideo}
+        disabled={!s.serverSettings || !video || s.refreshingVideo}
+        title={hint(t('sections.video.refreshVideoButton'), t('sections.video.refreshVideoTitle'))}>
+        <Clip>{t('sections.video.refreshVideoButton')}</Clip>
+      </ActionButton>
     </>
   );
 }
