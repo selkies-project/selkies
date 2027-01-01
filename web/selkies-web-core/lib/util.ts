@@ -18,6 +18,7 @@ import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
 import { keepForReload, outlastsPage } from './page-storage.ts';
 import { queryViewOnly } from './page-url.ts';
+import { serverUnavailable } from './server-unavailable.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -451,8 +452,8 @@ const SERVER_ANSWER_MS = 5000;
  * The server's answer to a plain GET on one of its endpoints, or null where it
  * gave none: nothing answered within SERVER_ANSWER_MS (a path that swallows
  * packets holds a fetch open for minutes), or the answer says it is not up
- * (502, 503, 504: a gateway in front of a stopped server, or the server itself
- * still starting). A page reloaded into a server stopping or starting lands on
+ * (502, 503, 504, or Cloudflare 520–526 and 530: a gateway in front of a
+ * stopped or unreachable server, or the server itself still starting). A page reloaded into a server stopping or starting lands on
  * an error page with nothing left to retry, so a core reloads only once this
  * returns an answer.
  * @param url
@@ -463,7 +464,7 @@ export async function serverAnswers(url: string, headers?: Record<string, string
     try {
         const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(SERVER_ANSWER_MS) : undefined;
         const res = await fetch(url, { cache: 'no-store', headers, signal });
-        return [502, 503, 504].includes(res.status) ? null : res;
+        return serverUnavailable(res.status) ? null : res;
     } catch (e) {
         return null;
     }

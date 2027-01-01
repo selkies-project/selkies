@@ -30,6 +30,7 @@
     "../selkies-web-core/lib/gamepad.ts",
     "../selkies-web-core/lib/narrow.ts",
     "../selkies-web-core/lib/page-reload.ts",
+    "../selkies-web-core/lib/server-unavailable.ts",
     "../universal-touch-gamepad/universalTouchGamepad.ts"
   ]
 }
