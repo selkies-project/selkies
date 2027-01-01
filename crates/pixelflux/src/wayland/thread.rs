@@ -4525,6 +4525,8 @@ fn read_back_rgba_async(
             .map_err(|e| format!("Screenshot readback failed: {e:?}"))?;
         let error = frame
             .with_context(|gl| unsafe {
+                // Smithay's copy_framebuffer leaves GL_READ_BUFFER set to GL_NONE on the FBO.
+                gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
                 gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, slot.id);
                 gl.ReadPixels(
                     rect.loc.x,
@@ -4602,13 +4604,16 @@ fn read_back_rgba_result(
         .render(target, (width, height).into(), Transform::Normal)
         .and_then(|mut frame| {
             frame.with_context(|gl| unsafe {
+                use smithay::backend::renderer::gles::ffi;
+                // Smithay's copy_framebuffer leaves GL_READ_BUFFER set to GL_NONE on the FBO.
+                gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
                 gl.ReadPixels(
                     0,
                     0,
                     width,
                     height,
-                    smithay::backend::renderer::gles::ffi::RGBA,
-                    smithay::backend::renderer::gles::ffi::UNSIGNED_BYTE,
+                    ffi::RGBA,
+                    ffi::UNSIGNED_BYTE,
                     dst.as_mut_ptr() as *mut std::ffi::c_void,
                 );
                 if check_error { gl.GetError() } else { 0 }
