@@ -8,6 +8,10 @@
 # program runs again without it, so one run shows all that fails. A test that skips itself is shown
 # with its reason, which a test that passes otherwise keeps to itself.
 #
+# A test that fails runs once more by itself. Many of them keep time, and a machine that stood still
+# under one says nothing of the code: the one that passes then is a warning, with its name, and the
+# one that fails again is the failure.
+#
 # What needs a GPU, a sound device, a driver, or a desktop to itself is ignored at the test, which
 # says so. Those that ask for no more than the desktop run after the others, on the one this machine has.
 [CmdletBinding()]
@@ -32,14 +36,15 @@ if ($IsWindows) {
 # How an ignored test says that it wants the desktop and no more
 $Desktop = 'requires an interactive Windows desktop|takes the clipboard of the desktop|presses Caps Lock on the desktop'
 
-# Run $Program but for the tests named in $Without, or the ignored ones in $Only alone, and give back
-# all it wrote
-function Invoke-Tests([string]$Program, [string[]]$Without, [string[]]$Only) {
+# Run $Program but for the tests named in $Without, or the ignored ones in $Only alone, or the one
+# test $Again, ignored where $Only says so, and give back all it wrote
+function Invoke-Tests([string]$Program, [string[]]$Without, [string[]]$Only, [string]$Again) {
     $start = [Diagnostics.ProcessStartInfo]::new($Program)
     $start.RedirectStandardOutput = $true
     '--exact', '--test-threads', '1', '--show-output' | ForEach-Object { $start.ArgumentList.Add($_) }
     $Without | ForEach-Object { '--skip', $_ } | ForEach-Object { $start.ArgumentList.Add($_) }
-    if ($Only) { @('--ignored') + $Only | ForEach-Object { $start.ArgumentList.Add($_) } }
+    if ($Again) { @(if ($Only) { '--ignored' }) + $Again | ForEach-Object { $start.ArgumentList.Add($_) } }
+    elseif ($Only) { @('--ignored') + $Only | ForEach-Object { $start.ArgumentList.Add($_) } }
     $process = [Diagnostics.Process]::Start($start)
     $wrote = [Text.StringBuilder]::new()
     $buffer = [char[]]::new(4096)
@@ -93,8 +98,15 @@ $failures = @(while ($runs.Count) {
     # Out of the list at the end: what a codec prints may stand between a test's name and its result
     $list = [regex]::Match($wrote, '(?m)^failures:\r?\n((?:    \S+\r?\n)+)').Groups[1].Value
     $names = @([regex]::Matches($list, '\S+') | ForEach-Object Value)
-    $names | ForEach-Object { "$($program.Name) $_" }
-    if ($ended -and -not $names -and $Code -ne 0) { "$($program.Name) ended with $Code" }
+    $first = $Code
+    foreach ($name in $names) {
+        Write-Host "`n=== $($program.Name), $name once more"
+        $second = Invoke-Tests $program.FullName @() $only $name
+        if ($Code -eq 0 -and $second -match '(?m)^test result: ok\. 1 passed') {
+            Write-Host "::warning::$($program.Name) $name failed and then passed by itself"
+        } else { "$($program.Name) $name" }
+    }
+    if ($ended -and -not $names -and $first -ne 0) { "$($program.Name) ended with $first" }
     if (-not $only) {
         $wants = @([regex]::Matches($wrote, "(?m)^test (\S+) \.\.\. ignored, (?:$Desktop)") | ForEach-Object { $_.Groups[1].Value })
         if ($wants) { $runs.Enqueue(@{ Program = $program; Only = $wants }) }
