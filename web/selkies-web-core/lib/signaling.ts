@@ -248,9 +248,12 @@ export class WebRTCSignaling {
 
     /**
      * Registers with the server once the socket opens: sends `HELLO` with
-     * the client metadata and resets the retry count.
+     * the client metadata and resets the retry count. The codec probes can
+     * finish after a reconnect, so their registration belongs only to the
+     * socket that opened.
      */
     async _onServerOpen(): Promise<void> {
+        const socket = this._ws_conn;
         this.state = 'connected';
         const meta: Record<string, unknown> = {
             'client_type': this.client_type,
@@ -275,8 +278,8 @@ export class WebRTCSignaling {
                 if (size) meta.page_size = size;
             } catch (e) { /* the server then waits for the first resize */ }
         }
-        if (!this._ws_conn || this._ws_conn.readyState !== WebSocket.OPEN) return;
-        this._ws_conn.send(`HELLO ${this.peer_type} ${JSON.stringify(meta)}`);
+        if (!socket || socket !== this._ws_conn || socket.readyState !== WebSocket.OPEN) return;
+        socket.send(`HELLO ${this.peer_type} ${JSON.stringify(meta)}`);
         this._setStatus("Registering with server, peer type: " + this.peer_type + ", client type: " + this.client_type);
         this.retry_count = 0;
         this._backoff = 0;

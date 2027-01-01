@@ -36,7 +36,8 @@ class FakeWebSocket extends EventTarget {
   readyState = 0;
   onmessage: ((event: { data: string }) => void) | null = null;
   constructor() { super(); sockets.push(this); }
-  send(): void {}
+  sent: string[] = [];
+  send(line: string): void { this.sent.push(line); }
   close(): void { this.readyState = 3; }
   /** The server takes the session on. */
   async accept(...lines: string[]): Promise<void> {
@@ -68,6 +69,28 @@ function newest(): FakeWebSocket {
   if (!socket) throw new Error('no socket was opened');
   return socket;
 }
+
+// A codec probe from a lost socket can finish after its replacement opens.
+const finish: ((codecs: string[]) => void)[] = [];
+const probing = new WebRTCSignaling(new URL('ws://session/signaling'), 'controller', 1, false, undefined, 'primary', 'right');
+probing.ondisconnect = (reconnect) => { if (reconnect) probing.connect(); };
+probing.capabilities = () => new Promise<string[]>((resolve) => { finish.push(resolve); });
+probing.connect();
+const oldKey = probing.resume_key;
+await newest().accept();
+console.log = () => {};
+newest().fail();
+console.log = said;
+await newest().accept();
+const replacement = newest();
+finish[0]([]);
+finish[1]([]);
+await wait(5);
+const hellos = replacement.sent.filter((line) => line.startsWith('HELLO '));
+check('an old codec probe cannot register a replacement with a stale resume key', oldKey !== probing.resume_key && hellos.length === 1 && hellos[0].includes(probing.resume_key) && !hellos[0].includes(oldKey), hellos);
+probing.leave();
+
+sockets.length = 0;
 
 const signaling = new WebRTCSignaling(new URL('ws://session/signaling'), 'controller', 1, false, undefined, 'primary', 'right');
 signaling.resumable = () => true;
