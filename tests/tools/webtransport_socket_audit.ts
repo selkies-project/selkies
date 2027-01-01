@@ -13,6 +13,7 @@
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
+import { standIn } from './stand_in.ts';
 import { FrameJoiner, LaneOrder, openWebTransport, type WebTransportSocket } from '../../web/selkies-web-core/lib/webtransport-socket.ts';
 
 let passed = 0;
@@ -326,6 +327,17 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
   };
   const early = [await begun(Session), await begun(Ended), await begun(Refused)];
   check('a session begun early is asked for again only where it had stood', early.join(' ') === 'opened,0 opened,1 blocked,0', early);
+
+  // An early offer arriving after the fallback has begun must not leave a session behind.
+  let deliver: (session: WebTransport | null) => void = () => {};
+  let lateClosed = false;
+  const delayed = { at: performance.now(), session: new Promise<WebTransport | null>((resolve) => { deliver = resolve; }) };
+  Object.assign(globalThis, { WebTransport: Session, fetch: offered });
+  const fallback = await openWebTransport('https://desk.example/api/webtransport', {}, 1000, false, delayed);
+  deliver(standIn<WebTransport>({ close: () => { lateClosed = true; } }));
+  await RESOLVED();
+  check('an early session arriving after fallback is closed', fallback.outcome === 'opened' && lateClosed, lateClosed);
+  fallback.session?._end(true);
 
   const timeout = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
   Reflect.deleteProperty(AbortSignal, 'timeout');

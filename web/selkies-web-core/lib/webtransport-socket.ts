@@ -697,7 +697,14 @@ function wtOpens(socket: WebTransportSocket, patience: number): Promise<'opened'
  */
 export async function openWebTransport(offerUrl: string, headers: Record<string, string>, patience: number, trial = false, early?: EarlySession): Promise<{ session: WebTransportSocket | null; outcome: WebTransportOutcome }> {
     if (typeof WebTransport === 'undefined') return { session: null, outcome: 'blocked' };
-    const begun = early ? await Promise.race([early.session, new Promise<null>((resolve) => { setTimeout(resolve, WT_OFFER_MS, null); })]) : null;
+    let expired = false;
+    const begun = early ? await Promise.race([
+        early.session.then((session) => {
+            if (expired && session) session.close();
+            return session;
+        }),
+        new Promise<null>((resolve) => { setTimeout(() => { expired = true; resolve(null); }, WT_OFFER_MS); }),
+    ]) : null;
     if (early && begun) {
         const socket = new WebTransportSocket(begun);
         // Its patience ran while the core loaded.
