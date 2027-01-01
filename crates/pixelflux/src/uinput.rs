@@ -145,17 +145,19 @@ struct InputEvent {
 }
 
 #[cfg(test)]
-pub(crate) fn test_event_types(bytes: &[u8]) -> Vec<(u16, u16)> {
+pub(crate) fn test_events(bytes: &[u8]) -> Vec<(u16, u16, i32)> {
     let kind = std::mem::offset_of!(InputEvent, kind);
     let code = std::mem::offset_of!(InputEvent, code);
+    let value = std::mem::offset_of!(InputEvent, value);
     bytes
         .as_chunks::<{ std::mem::size_of::<InputEvent>() }>()
         .0
         .iter()
-        .map(|c| {
+        .map(|e| {
             (
-                u16::from_ne_bytes([c[kind], c[kind + 1]]),
-                u16::from_ne_bytes([c[code], c[code + 1]]),
+                u16::from_ne_bytes(e[kind..kind + 2].try_into().unwrap()),
+                u16::from_ne_bytes(e[code..code + 2].try_into().unwrap()),
+                i32::from_ne_bytes(e[value..value + 4].try_into().unwrap()),
             )
         })
         .collect()

@@ -1332,6 +1332,8 @@ pub struct HostSession {
     alive: Arc<AtomicBool>,
     /// A finger's scroll the uinput wheels have not taken yet, in pixels (`pointer_scroll`).
     scroll_carry: Mutex<(f64, f64)>,
+    /// Fractional uinput wheel turns in axis units, horizontal and vertical, retained for this session.
+    wheel_carry: Mutex<(f64, f64)>,
     /// The union-layout point the last absolute motion went to, whose output's scale a
     /// finger's scroll is taken by (`pointer_scroll`).
     pointer_at: Mutex<(f64, f64)>,
@@ -1659,6 +1661,7 @@ impl HostSession {
             layouts,
             alive,
             scroll_carry: Mutex::new((0.0, 0.0)),
+            wheel_carry: Mutex::default(),
             pointer_at: Mutex::new((0.0, 0.0)),
         })
     }
@@ -2526,15 +2529,18 @@ impl HostSession {
         }
         let Some(vp) = &self.vptr else {
             if let Some(u) = &self.uinput {
+                let mut carry = self.wheel_carry.lock().unwrap();
                 // A wheel counts up where the axis counts down, so the vertical step is negated.
-                for (code, value, sign) in [
-                    (crate::uinput::REL_WHEEL, dy, -1),
-                    (crate::uinput::REL_HWHEEL, dx, 1),
+                let vertical = wheel_notches(&mut carry.1, dy);
+                let horizontal = wheel_notches(&mut carry.0, dx);
+                for (code, n) in [
+                    (crate::uinput::REL_WHEEL, -vertical),
+                    (crate::uinput::REL_HWHEEL, horizontal),
                 ] {
-                    match steps(value) {
+                    match n {
                         0 => {}
                         n => {
-                            let _ = u.pointer.emit(crate::uinput::EV_REL, code, n * sign);
+                            let _ = u.pointer.emit(crate::uinput::EV_REL, code, n);
                         }
                     }
                 }
@@ -2570,6 +2576,21 @@ impl HostSession {
         vp.frame();
         let _ = self.conn.flush();
     }
+}
+
+/// Whole wheel notches, retaining the signed fraction so a reverse turn cancels it. Partial
+/// turns wait for a whole notch, rather than each rounding separately. Non-finite inputs are
+/// ignored and large turns bounded so the carry and the vertical sign inversion stay valid.
+fn wheel_notches(carry: &mut f64, value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let units_per_notch = 120.0 / crate::wayland::thread::SCROLL_V120_PER_UNIT;
+    let limit = f64::from(i32::MAX) * units_per_notch;
+    *carry = (*carry + value).clamp(-limit, limit);
+    let whole = (*carry / units_per_notch).trunc();
+    *carry -= whole * units_per_notch;
+    whole as i32
 }
 
 /// Pixels of a finger's scroll per wheel notch where only notches exist (the uinput wheels):
@@ -5090,7 +5111,10 @@ mod tests {
         }
         let mut raw = Vec::new();
         let _ = reader.read_to_end(&mut raw);
-        crate::uinput::test_event_types(&raw)
+        crate::uinput::test_events(&raw)
+            .into_iter()
+            .map(|(kind, code, _)| (kind, code))
+            .collect()
     }
 
     #[test]
@@ -5116,6 +5140,60 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn fractional_wheel_reversals_and_extreme_values_keep_a_finite_carry() {
+        let mut carry = 0.0;
+        assert_eq!(wheel_notches(&mut carry, 6.0), 0);
+        assert_eq!(wheel_notches(&mut carry, -4.0), 0);
+        assert_eq!(wheel_notches(&mut carry, f64::NAN), 0);
+        assert_eq!(wheel_notches(&mut carry, f64::INFINITY), 0);
+        assert_eq!(wheel_notches(&mut carry, 8.0), 1);
+        assert_eq!(wheel_notches(&mut carry, -f64::MAX), -i32::MAX);
+        assert_eq!(carry, 0.0);
+        for _ in 0..9 {
+            assert_eq!(wheel_notches(&mut carry, 1.0), 0);
+        }
+        assert_eq!(wheel_notches(&mut carry, 1.0), 1);
+    }
+
+    #[test]
+    fn fractional_uinput_wheel_turns_accumulate_on_each_axis() {
+        use std::io::Read;
+        let (mut session, _, _, _host) = dmabuf_session();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        session.uinput = Some(crate::uinput::Pair {
+            keyboard: crate::uinput::Device::from_test_fd(File::open("/dev/null").unwrap().into()),
+            pointer: crate::uinput::Device::from_test_fd(writer.into()),
+        });
+        for _ in 0..2 {
+            session.pointer_axis(2.5, 0.0);
+        }
+        for _ in 0..2 {
+            session.pointer_axis(0.0, 2.5);
+        }
+        for _ in 0..2 {
+            session.pointer_axis(2.5, 0.0);
+        }
+        for _ in 0..2 {
+            session.pointer_axis(0.0, 2.5);
+        }
+        let mut raw = Vec::new();
+        let _ = reader.read_to_end(&mut raw);
+        let events: Vec<_> = crate::uinput::test_events(&raw)
+            .into_iter()
+            .filter(|e| e.0 == crate::uinput::EV_REL)
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (crate::uinput::EV_REL, crate::uinput::REL_HWHEEL, 1),
+                (crate::uinput::EV_REL, crate::uinput::REL_WHEEL, -1)
+            ]
+        );
+    }
+
     /// A portal stream for radeonsi's frames offers the host every modifier but AMD's DCC
     /// ones, leaving a format whose every modifier is DCC with none; one for NVENC's or iHD's
     /// frames offers what the display imports.
@@ -5316,6 +5394,7 @@ mod tests {
             layouts: Arc::default(),
             alive: Arc::new(AtomicBool::new(true)),
             scroll_carry: Mutex::default(),
+            wheel_carry: Mutex::default(),
             pointer_at: Mutex::default(),
         };
         (session, told, sink, host)
