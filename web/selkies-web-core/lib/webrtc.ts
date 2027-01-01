@@ -858,8 +858,11 @@ export class WebRTCClient {
 			let stream: MediaStream;
 			try {
 				stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
+			} catch (e) {
+				if (pending.withdrawn) return null;
+				throw e;
 			} finally {
-				this._micPending = null;
+				if (this._micPending === pending) this._micPending = null;
 			}
 			if (pending.withdrawn) {
 				stream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
@@ -884,7 +887,10 @@ export class WebRTCClient {
 			}
 			return true;
 		}
-		if (this._micPending) this._micPending.withdrawn = true;
+		if (this._micPending) {
+			this._micPending.withdrawn = true;
+			this._micPending = null;
+		}
 		this._micStream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
 		this._micStream = null;
 		if (this._micTransceiver && this._micTransceiver.sender) {
