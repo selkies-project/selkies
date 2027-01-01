@@ -66,6 +66,82 @@ for (const [label, id, expected] of [
   check(label, JSON.stringify(sinks) === JSON.stringify(expected), sinks);
 }
 
+// A device choice can change while the browser is still applying the last one.
+class SlowContext extends FakeAudioContext {
+  finish: (() => void) | null = null;
+  override setSinkId(id: string): Promise<void> {
+    if (id === 'headset') return new Promise((resolve) => { this.finish = () => { this.sinkId = id; resolve(); }; });
+    this.sinkId = id;
+    return Promise.resolve();
+  }
+}
+const slow = new SlowContext();
+const slowPick: unknown = Reflect.apply(load, undefined, [SlowContext, slow, quiet]);
+if (typeof slowPick !== 'function') throw new Error('slow applyOutputDevice did not load');
+const pending: unknown = Reflect.apply(slowPick, undefined, ['headset']);
+await Reflect.apply(slowPick, undefined, ['default']);
+slow.finish?.();
+await pending;
+check('a late device switch honors the newer default selection', slow.sinkId === '', slow.sinkId);
+
+const other = new SlowContext();
+const otherPick: unknown = Reflect.apply(load, undefined, [SlowContext, other, quiet]);
+if (typeof otherPick !== 'function') throw new Error('slow applyOutputDevice did not load');
+const old: unknown = Reflect.apply(otherPick, undefined, ['headset']);
+await Reflect.apply(otherPick, undefined, ['speakers']);
+other.finish?.();
+await old;
+check('a late device switch honors a newer device selection', other.sinkId === 'speakers', other.sinkId);
+
+// A fallback media element can also finish its sink switch out of order.
+class FallbackElement {
+  sinkId = '';
+  srcObject: unknown = null;
+  finish: (() => void) | null = null;
+  fail: (() => void) | null = null;
+  setSinkId(id: string): Promise<void> {
+    if (id === 'headset') return new Promise((resolve, reject) => { this.finish = () => { this.sinkId = id; resolve(); }; this.fail = () => { reject(new Error('switch failed')); }; });
+    this.sinkId = id;
+    return Promise.resolve();
+  }
+  play(): Promise<void> { return Promise.resolve(); }
+  pause(): void {}
+}
+class FallbackContext {
+  destination = {};
+  createMediaStreamDestination(): object { return { stream: {}, channelCount: 2 }; }
+}
+const elements: FallbackElement[] = [];
+class NewAudio extends FallbackElement { constructor() { super(); elements.push(this); } }
+Object.assign(globalThis, { HTMLMediaElement: FallbackElement, Audio: NewAudio });
+const fallbackLoad: unknown = vm.runInThisContext(`(function (AudioContext, audioContext, console) {
+  let preferredOutputDeviceId = null, outputRoute = null;
+  const audioGainNode = { disconnect() {}, connect() {} }, getAudioChannelCount = () => 2, errorName = String;
+  ${declaration(readSource(CORE), 'releaseOutputRoute')}
+  async ${declaration(readSource(CORE), 'applyOutputDevice')}
+  return (id) => { preferredOutputDeviceId = id; return applyOutputDevice(); };
+})`);
+if (typeof fallbackLoad !== 'function') throw new Error('fallback did not load');
+const fallbackPick: unknown = Reflect.apply(fallbackLoad, undefined, [FallbackContext, new FallbackContext(), quiet]);
+if (typeof fallbackPick !== 'function') throw new Error('fallback pick did not load');
+const fallbackOld: unknown = Reflect.apply(fallbackPick, undefined, ['headset']);
+await Reflect.apply(fallbackPick, undefined, ['speakers']);
+elements[0].finish?.();
+await fallbackOld;
+check('a late media element switch honors a newer device selection', elements[0].sinkId === 'speakers', elements[0].sinkId);
+
+const fallbackDefault: unknown = Reflect.apply(fallbackPick, undefined, ['headset']);
+await Reflect.apply(fallbackPick, undefined, ['default']);
+elements[0].finish?.();
+await fallbackDefault;
+check('a late media element switch leaves the default route in place', elements[0].srcObject === null);
+
+const fallbackFailure: unknown = Reflect.apply(fallbackPick, undefined, ['headset']);
+await Reflect.apply(fallbackPick, undefined, ['speakers']);
+elements[1].fail?.();
+await fallbackFailure;
+check('an old media element failure leaves the newer route playing', elements[1].srcObject !== null && elements[1].sinkId === 'speakers', elements[1].sinkId);
+
 /** What playback was built of, in the order it happened. */
 const built: string[] = [];
 /** The timers that never came due, for the audit to run when it chooses. */
