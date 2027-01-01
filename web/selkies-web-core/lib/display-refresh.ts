@@ -177,15 +177,19 @@ export function snapRefresh(hz: number): number {
  * The frame rate that matches a display refreshing at `hz` inside a server's
  * span: the refresh itself, else its largest whole division the span holds, so
  * each frame still lasts a whole number of refreshes, else the span's nearer
- * end.
+ * end. The first possible division is calculated directly so a zero or very
+ * small ceiling from the server cannot leave the page searching forever.
  * @param hz The display's refresh.
  * @param min The span's minimum.
  * @param max The span's maximum.
  * @returns The matching rate.
  */
 export function matchDisplay(hz: number, min: number, max: number): number {
-  for (let k = 1; hz / k >= min; k++) {
-    if (hz / k <= max) return hz / k;
+  if (max > 0) {
+    let k = Math.max(1, Math.ceil(hz / max));
+    if (k > 1 && hz / (k - 1) <= max) k--;
+    const rate = hz / k;
+    if (rate >= min && rate <= max) return rate;
   }
   return hz < min ? min : max;
 }

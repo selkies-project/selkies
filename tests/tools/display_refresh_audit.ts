@@ -155,6 +155,9 @@ const measured = (hz: number, o?: FrameOptions): number | null => {
         `${matchDisplay(360, 8, 240)} ${matchDisplay(144, 8, 60)} ${matchDisplay(NTSC(120), 8, 60)}`);
     check('a display outside the span, no division inside it, takes the nearer end',
         matchDisplay(30, 60, 240) === 60 && matchDisplay(240, 100, 110) === 110);
+    check('a zero frame-rate span does not block the page', matchDisplay(60, 0, 0) === 0);
+    check('a very small positive frame-rate ceiling is matched without searching each division',
+        matchDisplay(60, 0, 0.000001) === 0.000001);
 }
 
 {
