@@ -104,6 +104,8 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     let creditOffered = false;
     /** The page's question whether to send its first larger file so, until it goes unanswered. */
     let asked: Promise<void> | null = null;
+    /** Whether the last question failed transiently and may be asked for the next file. */
+    let retryCredit = false;
     /** The worker the last upload on credit ran in, kept a moment for the next. */
     let worker: Worker | null = null;
     let idle = 0;
@@ -191,9 +193,12 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
      * larger ones on credit from the first on: it is where a proxy is in
      * front, whose connection is all the server could hold. A server that
      * does not know the question refuses it, and the file is posted.
+     * A transient failure is retried at the next large file, not on every drag event.
+     * @param retry Whether this is a new large file.
      * @returns Once it answered, or took too long.
      */
-    function askCredit(): Promise<void> {
+    function askCredit(retry = false): Promise<void> {
+        if (retry && retryCredit) { asked = null; retryCredit = false; }
         return (asked ??= ask());
     }
 
@@ -205,9 +210,9 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                 headers: sessionAuthHeaders({ 'X-Upload-Ask': 'credit' }),
             });
             if (answer.ok && answer.headers.get('X-Upload-Credit')) creditOffered = true;
+            else if (answer.status === 408 || answer.status === 429 || answer.status >= 500) retryCredit = true;
         } catch {
-            // This file is posted, and the next one asks again.
-            asked = null;
+            retryCredit = true;
         }
     }
 
@@ -275,7 +280,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         try {
             const url = new URL(endpoint, window.location.href).href;
             const larger = endpoint === UPLOAD_ENDPOINT && file.size >= UPLOAD_CREDIT_BYTES;
-            if (larger) await askCredit();
+            if (larger) await askCredit(true);
             if (creditOffered && larger) {
                 creditOffered = await uploadOnCredit(pathToSend, file, (arrived) => {
                     report('progress', { progress: percentOf(arrived) });
