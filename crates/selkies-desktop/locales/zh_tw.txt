@@ -327,3 +327,5 @@ Full = 已充滿
 Display = 顯示方式
 Percentage = 百分比
 Both = 兩者
+Focus = 焦點
+Focus follows mouse = 焦點跟隨滑鼠

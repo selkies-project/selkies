@@ -327,3 +327,5 @@ Full = Dolu
 Display = Görünüm
 Percentage = Yüzde
 Both = Her ikisi
+Focus = Odak
+Focus follows mouse = Odak fareyi takip eder

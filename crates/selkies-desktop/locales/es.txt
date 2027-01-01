@@ -327,3 +327,5 @@ Full = Completa
 Display = Visualización
 Percentage = Porcentaje
 Both = Ambos
+Focus = Foco
+Focus follows mouse = El foco sigue al ratón

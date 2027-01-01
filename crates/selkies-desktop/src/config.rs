@@ -234,6 +234,9 @@ pub struct Config {
     /// Whether the taskbar lists the windows of every desktop rather than
     /// the current one's.
     pub tasks_all_desktops: bool,
+    /// Whether moving the pointer over a window focuses it without clicking,
+    /// which the window manager reads from the same file.
+    pub follow_mouse: bool,
 }
 
 impl Default for Config {
@@ -285,6 +288,7 @@ impl Default for Config {
             toolkits: true,
             follow_browser: true,
             tasks_all_desktops: false,
+            follow_mouse: false,
         }
     }
 }
@@ -542,6 +546,7 @@ impl Config {
             };
         }
         config.tasks_all_desktops = truthy("tasks_all_desktops", config.tasks_all_desktops);
+        config.follow_mouse = truthy("follow_mouse", config.follow_mouse);
         config
     }
 
@@ -775,17 +780,19 @@ mod tests {
         save(&[
             ("clock_format", "%H:%M".to_string()),
             ("panel_position", "top".to_string()),
+            ("follow_mouse", "true".to_string()),
         ])
         .unwrap();
         let text = std::fs::read_to_string(config_file()).unwrap();
         assert_eq!(
             text,
-            "# mine\nclock_format = %H:%M\nfavorites = foot\npanel_position = top\n"
+            "# mine\nclock_format = %H:%M\nfavorites = foot\npanel_position = top\nfollow_mouse = true\n"
         );
         save(&[("favorites", String::new())]).unwrap();
         let values = parse(&std::fs::read_to_string(config_file()).unwrap());
         assert!(!values.contains_key("favorites"));
         assert_eq!(values.get("panel_position").map(String::as_str), Some("top"));
+        assert_eq!(values.get("follow_mouse").map(String::as_str), Some("true"));
     }
 
     #[test]
@@ -887,5 +894,16 @@ mod tests {
         assert_eq!(config.desktops, 1);
         let config = Config::from_values(&parse("desktops = four\n"));
         assert_eq!(config.desktops, DEFAULT_DESKTOPS);
+    }
+
+    #[test]
+    fn reads_follow_mouse_default_false_and_parses_truthy() {
+        let defaults = Config::from_values(&HashMap::new());
+        assert!(!defaults.follow_mouse);
+        assert!(Config::from_values(&parse("follow_mouse = true\n")).follow_mouse);
+        assert!(Config::from_values(&parse("follow_mouse = yes\n")).follow_mouse);
+        assert!(Config::from_values(&parse("follow-mouse = on\n")).follow_mouse);
+        assert!(!Config::from_values(&parse("follow_mouse = false\n")).follow_mouse);
+        assert!(!Config::from_values(&parse("follow_mouse = off\n")).follow_mouse);
     }
 }

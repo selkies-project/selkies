@@ -327,3 +327,5 @@ Full = 충전 완료
 Display = 표시
 Percentage = 백분율
 Both = 모두
+Focus = 포커스
+Focus follows mouse = 포커스가 마우스를 따름
