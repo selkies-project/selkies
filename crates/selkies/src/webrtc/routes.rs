@@ -36,6 +36,13 @@ use crate::ws::upgrade::{UpgradeRejection, WebSocket, WebSocketUpgrade};
 /// How long a page's socket has to take what was queued for it once its service ended.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a page's socket waits for a service that is starting, as its `/api/turn` beside it does.
+const START_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(15)
+};
+
 /// The routes this transport mounts: `/api/ws` and `/api/webrtc/signaling`. `/api/turn` is served by
 /// `crate::http`, which reads the service as its `TurnSource`.
 pub fn routes() -> Routes<Arc<WebRtcService>> {
@@ -43,6 +50,23 @@ pub fn routes() -> Routes<Arc<WebRtcService>> {
         .get("/api/ws", Access::Socket, signaling_handler)
         .get("/api/webrtc/signaling", Access::Socket, signaling_handler)
         .get("/api/webrtc/signaling/", Access::Socket, signaling_handler)
+}
+
+/// The registry of a service that is up, its RTC configuration known. While it starts this waits,
+/// up to [`START_WAIT`], and gives the registry as it is then, as long as the transport is this one.
+async fn started_registry(service: &WebRtcService) -> Option<Arc<PeerRegistry>> {
+    let until = tokio::time::Instant::now() + START_WAIT;
+    loop {
+        let registry = service.peer_registry();
+        let up = registry.as_ref().is_some_and(|r| r.rtc_config().is_some());
+        if up
+            || tokio::time::Instant::now() >= until
+            || service.current_mode().as_deref() != Some("webrtc")
+        {
+            return registry;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// `GET /api/ws`: refuse while this transport is inactive, answer the probe, and upgrade once
@@ -55,7 +79,17 @@ pub async fn signaling_handler(
     if service.current_mode().as_deref() != Some("webrtc") {
         return (StatusCode::CONFLICT, "WebRTC mode is inactive").into_response();
     }
-    let Some(registry) = service.peer_registry() else {
+    let wants_upgrade = parts
+        .headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let registry = if wants_upgrade {
+        started_registry(&service).await
+    } else {
+        service.peer_registry()
+    };
+    let Some(registry) = registry else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
@@ -63,11 +97,6 @@ pub async fn signaling_handler(
         )
             .into_response();
     };
-    let wants_upgrade = parts
-        .headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if !wants_upgrade {
         return StatusCode::NO_CONTENT.into_response();
     }

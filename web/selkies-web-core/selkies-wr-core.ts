@@ -4549,55 +4549,48 @@ perms = parsed;
 				clipboardStatus = 'enabled';
 			}
 
-			/**
-			 * Applies an RTC configuration and opens the connection. Shared by
-			 * the fetched and the fallback configuration, so a failed TURN fetch
-			 * still connects: the data channel delivers the server settings, and
-			 * without it the dashboard never renders its controls or the
-			 * transport toggle.
-			 */
-			const applyRtcConfigAndConnect = (config: PeerConfig): void => {
-				webrtc!.forceTurn = turnSwitch;
+			webrtc!.forceTurn = turnSwitch;
 
-				windowResolution = input!.getWindowResolution();
-				signaling.currRes = windowResolution;
+			windowResolution = input!.getWindowResolution();
+			signaling.currRes = windowResolution;
 
-				if (scaleLocal === false) {
-						// Already CSS pixels; dividing by devicePixelRatio again would leave the
-						// element too small until the first restyle.
-						webrtc!.element.style.width = windowResolution[0]+'px';
-						webrtc!.element.style.height = windowResolution[1]+'px';
-				}
+			if (scaleLocal === false) {
+				// Already CSS pixels; dividing by devicePixelRatio again would leave the
+				// element too small until the first restyle.
+				webrtc!.element.style.width = windowResolution[0]+'px';
+				webrtc!.element.style.height = windowResolution[1]+'px';
+			}
 
-				if (config.iceServers && config.iceServers.length > 1) {
+			// A failed fetch still connects: the data channel delivers the server settings, and
+			// without it the dashboard never renders its controls or the transport toggle.
+			const rtcConfig = fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() })
+				.then(async (response: Response): Promise<PeerConfig> => {
+					if (!response.ok) throw new Error(`Status: ${response.status}`);
+					const config: unknown = await response.json();
+					if (!isPeerConfig(config)) throw new Error('the TURN service answered with no peer configuration');
+					if (config.iceServers && config.iceServers.length > 1) {
 						pushCapped(debugEntries, applyTimestamp("using TURN servers: " + [config.iceServers[1].urls].flat().join(", ")));
-				} else {
+					} else {
 						pushCapped(debugEntries, applyTimestamp("no TURN servers found."));
-				}
-				webrtc!.rtcPeerConfig = config;
-				webrtc!.connect();
-			};
-
-			fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() })
-				.then(function (response: Response): Promise<PeerConfig> {
-					if (!response.ok) {
-						throw new Error(`Status: ${response.status}`);
 					}
-					return response.json().then((config: unknown): PeerConfig => {
-	if (!isPeerConfig(config)) throw new Error('the TURN service answered with no peer configuration');
-	return config;
-});
+					return config;
 				})
-				.then((config: PeerConfig): void => {
-					applyRtcConfigAndConnect(config);
-				})
-				.catch((error: unknown): void => {
+				.catch((error: unknown): PeerConfig => {
 					// A 404 is expected with no TURN server configured; host and STUN candidates
 					// still serve LANs.
 					pushCapped(debugEntries, applyTimestamp(`TURN config unavailable (${error}); connecting without TURN.`));
 					console.warn(`Failed to fetch TURN server details (${error}); continuing without TURN.`);
-					applyRtcConfigAndConnect({ iceServers: [] });
-				})
+					return { iceServers: [] };
+				});
+			const client = webrtc!;
+			const connect = (config: PeerConfig | Promise<PeerConfig>): void => {
+				client.rtcPeerConfig = config;
+				client.connect();
+			};
+			// The signaling socket opens beside the fetch; an engine that configures a connection
+			// only as it makes it waits for the answer first.
+			if ('setConfiguration' in RTCPeerConnection.prototype) connect(rtcConfig);
+			else void rtcConfig.then(connect);
 		},
 		/** Tears the session down: listeners, timers, the worker, and every session-scoped value back to its default. */
 		cleanup(): void {
