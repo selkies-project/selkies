@@ -6276,6 +6276,9 @@ async function closeWorkletContext(context: AudioContext, node: AudioWorkletNode
   if (context.state !== 'closed') await context.close();
 }
 
+/** The most recent output routing attempt, including a return to a prior device. */
+let outputDeviceAttempt = 0;
+
 /**
  * Routes playback to the preferred output device. Audio plays out of the
  * AudioContext, so this takes `AudioContext.setSinkId` where the engine has
@@ -6288,6 +6291,7 @@ async function closeWorkletContext(context: AudioContext, node: AudioWorkletNode
  * the preference again so the last choice wins.
  */
 async function applyOutputDevice(): Promise<void> {
+  const attempt = ++outputDeviceAttempt;
   const chosen = preferredOutputDeviceId && preferredOutputDeviceId !== 'default';
   const supportsSinkId = typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype;
   if (!supportsSinkId) {
@@ -6318,16 +6322,17 @@ async function applyOutputDevice(): Promise<void> {
       try {
         await route.element.setSinkId(device);
         if (outputRoute !== route) return;
-        if (preferredOutputDeviceId !== device) { await applyOutputDevice(); return; }
+        if (attempt !== outputDeviceAttempt) {
+          if (preferredOutputDeviceId !== device) await applyOutputDevice();
+          return;
+        }
         audioGainNode.disconnect();
         audioGainNode.connect(route.destination);
         await route.element.play();
-        if (outputRoute !== route) return;
-        if (preferredOutputDeviceId !== device) { await applyOutputDevice(); return; }
+        if (outputRoute !== route || attempt !== outputDeviceAttempt) return;
         console.log(`Playback output set to device: ${device} (through a media element)`);
       } catch (err) {
-        if (outputRoute !== route) return;
-        if (preferredOutputDeviceId !== device) { await applyOutputDevice(); return; }
+        if (outputRoute !== route || attempt !== outputDeviceAttempt) return;
         throw err;
       }
     } catch (err) {
@@ -6348,22 +6353,22 @@ async function applyOutputDevice(): Promise<void> {
     }
     try {
       await context.setSinkId('');
-      console.log('Playback AudioContext output set back to the default device.');
       if (audioContext === context && preferredOutputDeviceId && preferredOutputDeviceId !== 'default') await applyOutputDevice();
+      else if (audioContext === context && attempt === outputDeviceAttempt) console.log('Playback AudioContext output set back to the default device.');
     } catch (err) {
-      console.error(`Error setting the default sink on Playback AudioContext: ${String(errorName(err))}`, err);
+      if (audioContext === context && attempt === outputDeviceAttempt) console.error(`Error setting the default sink on Playback AudioContext: ${String(errorName(err))}`, err);
     }
     return;
   }
   if (context) {
     if (context.state === 'running') {
+      const device = preferredOutputDeviceId!;
       try {
-        const device = preferredOutputDeviceId!;
         await context.setSinkId(device);
-        console.log(`Playback AudioContext output set to device: ${device}`);
         if (audioContext === context && preferredOutputDeviceId !== device) await applyOutputDevice();
+        else if (audioContext === context && attempt === outputDeviceAttempt) console.log(`Playback AudioContext output set to device: ${device}`);
       } catch (err) {
-        console.error(`Error setting sinkId on Playback AudioContext (ID: ${preferredOutputDeviceId}): ${String(errorName(err))}`, err);
+        if (audioContext === context && attempt === outputDeviceAttempt) console.error(`Error setting sinkId on Playback AudioContext (ID: ${device}): ${String(errorName(err))}`, err);
       }
     } else {
       console.warn(`Playback AudioContext not running (state: ${context.state}), cannot set sinkId yet.`);

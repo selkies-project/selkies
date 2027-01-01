@@ -1293,21 +1293,29 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
+	/** The most recent output routing attempt. */
+	let outputDeviceAttempt = 0;
+
 	/**
 	 * Routes audio to the preferred output device: the `video` element carries
-	 * the bundled audio track, so `setSinkId` on it moves the audio sink.
+	 * the bundled audio track, so `setSinkId` on it moves the audio sink. A
+	 * switch can finish after a newer choice, which is applied again then.
 	 */
 	async function applyOutputDevice(): Promise<void> {
-		if (!preferredOutputDeviceId || !videoElement) return;
-		if (!('setSinkId' in HTMLMediaElement.prototype) || typeof videoElement.setSinkId !== 'function') {
+		const attempt = ++outputDeviceAttempt;
+		const device = preferredOutputDeviceId;
+		const video = videoElement;
+		if (!device || !video) return;
+		if (!('setSinkId' in HTMLMediaElement.prototype) || typeof video.setSinkId !== 'function') {
 			console.warn('setSinkId not supported; cannot select audio output device.');
 			return;
 		}
 		try {
-			await videoElement.setSinkId(preferredOutputDeviceId);
-			console.log(`Playback output set to device: ${preferredOutputDeviceId}`);
+			await video.setSinkId(device === 'default' ? '' : device);
+			if (videoElement === video && preferredOutputDeviceId && preferredOutputDeviceId !== device) await applyOutputDevice();
+			else if (videoElement === video && preferredOutputDeviceId === device && attempt === outputDeviceAttempt) console.log(`Playback output set to device: ${device}`);
 		} catch (err) {
-			console.error(`Failed to set audio output device: ${String(errorName(err))}, ${String(messageOf(err))}`);
+			if (videoElement === video && attempt === outputDeviceAttempt) console.error(`Failed to set audio output device: ${String(errorName(err))}, ${String(messageOf(err))}`);
 		}
 	}
 
