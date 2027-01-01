@@ -4,8 +4,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Pure configuration, geometry bounds, and in-process seat state for X11 MPX
-//! Computer Use (`"Agent"` master seat).
+//! XInput2 MPX `"Agent"` master seat discovery, creation, keymap synchronization,
+//! validated `_SELKIES_AGENT_SEAT_STATE` persistence, geometry bounds, and in-process seat
+//! state for X11 Computer Use.
 
 use std::sync::Mutex;
 use std::thread;
@@ -609,7 +610,10 @@ fn copy_core_keymap_to_mpx_keyboard(conn: &RustConnection, master_ptr_id: u16) {
 /// GTK 3 (`gtk+-3.0 <= 3.24`, `gdk/x11/gdkdevicemanager-xi2.c`, `gdk/x11/gdkwindow-x11.c`)
 /// requires `send_core: true` on `XIChangeHierarchy::AddMaster` and `XIWarpPointer` on
 /// `"Agent pointer"` so per-master cursor position and XI2 crossing/button state stay coherent
-/// without moving Seat 0's cursor.
+/// without moving Seat 0's cursor. Creation runs under a server grab to prevent duplicate
+/// `"Agent"` pairs, and initial positioning uses `XIWarpPointer` (after releasing the grab so
+/// clients can process `XI_HierarchyChanged`) because an immediate `XTestFakeInput` motion
+/// right after `AddMaster` can still warp `Virtual core pointer` on Xorg/XLibre.
 pub(crate) fn negotiate_mpx_seat(
     conn: &RustConnection,
     root: u32,
@@ -639,8 +643,6 @@ pub(crate) fn negotiate_mpx_seat(
 
     let saved_state = read_validated_agent_seat_state(conn, root, agent_rect, root_size);
     let (created, adopted) = {
-        // Grab the server while re-checking and creating the master pair so concurrent callers
-        // cannot create duplicate `"Agent"` seats.
         conn.grab_server().ok()?;
         let _guard = ServerGrabGuard { conn };
         let infos = query_all()?;
@@ -678,11 +680,6 @@ pub(crate) fn negotiate_mpx_seat(
         return Some((created, false));
     }
 
-    // Restore saved Agent pointer position & validated Agent keyboard focus onto the newly
-    // created seat (after releasing ServerGrabGuard so clients can also service XI_HierarchyChanged).
-    // Use `XIWarpPointer` directly on `Agent pointer` rather than issuing an immediate
-    // `XTestFakeInput` motion on the freshly created XTEST slave: on Xorg/XLibre, an immediate
-    // `XTestFakeInput` right after `AddMaster` can still warp `Virtual core pointer`.
     let init_pos = saved_state
         .map(|(_, px, py)| (px, py))
         .or_else(|| agent_rect.map(|(ax, ay, aw, ah)| (ax + aw / 2, ay + ah / 2)));

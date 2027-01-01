@@ -77,6 +77,7 @@ pub struct CuX11Backend {
     mpx_seat_name: Option<String>,
     mpx_devices: Cell<MpxSeatDevices>,
     seat_target: Cell<SeatTarget>,
+    conn_client_ptr: Cell<u16>,
     agent_rect: Option<(i32, i32, i32, i32)>,
     /// Latches once MPX keyboard focus has been verified during a typing burst on this
     /// connection, cleared whenever pointer motion or a button press could change the target.
@@ -271,6 +272,7 @@ impl CuX11Backend {
             mpx_seat_name,
             mpx_devices: Cell::new(MpxSeatDevices::default()),
             seat_target: Cell::new(initial_target),
+            conn_client_ptr: Cell::new(0),
             agent_rect,
             mpx_focus_checked: Cell::new(false),
             reverse_keymap: RefCell::new(None),
@@ -342,12 +344,25 @@ impl CuX11Backend {
         }
     }
 
+    fn set_conn_client_pointer(&self, master_ptr_id: u16) {
+        if self.conn_client_ptr.get() != master_ptr_id {
+            let _ = self
+                .conn
+                .xinput_xi_set_client_pointer(x11rb::NONE, master_ptr_id)
+                .map(|c| c.ignore_error());
+            let _ = self.conn.flush();
+            self.conn_client_ptr.set(master_ptr_id);
+        }
+    }
+
     /// Lazily ensure the persistent `"Agent"` MPX master seat exists (creating or adopting it
-    /// in place).
+    /// in place) and restore the connection's `ClientPointer` to `"Agent pointer"` whenever
+    /// it was switched back to `Virtual core pointer`.
     fn ensure_mpx_for_input(&self) -> MpxSeatDevices {
         let current = self.mpx_devices.get();
-        if current.master_ptr_id.is_some() {
+        if let Some(master_ptr_id) = current.master_ptr_id {
             self.seat_target.set(SeatTarget::Agent);
+            self.set_conn_client_pointer(master_ptr_id);
             return current;
         }
         let Some(seat) = self.mpx_seat_name.as_deref() else {
@@ -371,11 +386,7 @@ impl CuX11Backend {
         }
         self.seat_target.set(SeatTarget::Agent);
         if let Some(master_ptr_id) = mpx.master_ptr_id {
-            let _ = self
-                .conn
-                .xinput_xi_set_client_pointer(x11rb::NONE, master_ptr_id)
-                .map(|c| c.ignore_error());
-            let _ = self.conn.flush();
+            self.set_conn_client_pointer(master_ptr_id);
             *self.reverse_keymap.borrow_mut() = None;
         }
         self.mpx_devices.set(mpx);
@@ -437,9 +448,10 @@ impl CuX11Backend {
         km
     }
 
-    /// Fire one XTEST fake event on `deviceid` (`0` for core XTEST, or the MPX seat's XTEST
-    /// slave pointer/keyboard device) and flush so it reaches the server before the action
-    /// layer's inter-event pacing sleep, matching the immediacy of real input.
+    /// Fire one XTEST fake event and flush so it reaches the server before the action layer's
+    /// inter-event pacing sleep, matching the immediacy of real input. Core XTEST events route
+    /// via the connection's `ClientPointer` (`PickPointer`/`PickKeyboard` in Xorg/XLibre, which
+    /// ignores `deviceid`); `deviceid` is passed for completeness.
     fn fake_input(&self, kind: u8, detail: u8, root: u32, x: i16, y: i16, deviceid: u8) {
         let _ = self
             .conn
@@ -570,7 +582,7 @@ impl CuX11Backend {
         let (lo, hi) = (setup.min_keycode, setup.max_keycode);
         let agent_ptr_id = self.mpx_devices.get().master_ptr_id;
         let mut chosen: Vec<u32> = Vec::with_capacity(keysyms.len());
-        let (span_lo, count, per, bound_syms, map) = {
+        let (span_lo, count, per, bound_syms, map, core_chosen) = {
             self.conn
                 .grab_server()
                 .map_err(|e| format!("grab_server: {e}"))?;
@@ -587,16 +599,55 @@ impl CuX11Backend {
             if per == 0 {
                 return Err("empty keymap".to_string());
             }
+            let core_reply = if let Some(agent_id) = agent_ptr_id {
+                self.set_conn_client_pointer(CORE_MASTER_POINTER_ID);
+                let res = self
+                    .conn
+                    .get_keyboard_mapping(lo, hi - lo + 1)
+                    .ok()
+                    .and_then(|c| c.reply().ok());
+                self.set_conn_client_pointer(agent_id);
+                res
+            } else {
+                None
+            };
+            let core_is_spare = |idx: usize| -> bool {
+                let Some(ref cr) = core_reply else {
+                    return false;
+                };
+                let cper = cr.keysyms_per_keycode as usize;
+                cper > 0
+                    && cr
+                        .keysyms
+                        .get(idx * cper..(idx + 1) * cper)
+                        .is_some_and(|syms| syms.iter().all(|&s| s == 0))
+            };
+            let mut core_chosen: Vec<u32> = Vec::new();
             // Spares are all-NoSymbol keycodes taken DESCENDING from the top of the
             // range. selkies' overlay allocator scans ASCENDING, so the two only meet
             // when nearly every spare on the server is taken; and any held key
             // (selkies' overlay binds included) lives on a BOUND, non-NoSymbol keycode,
             // so an all-NoSymbol spare can never steal a key that is currently down.
             for (i, syms) in reply.keysyms.chunks_exact(per).enumerate().rev() {
-                if syms.iter().all(|&s| s == 0) {
-                    chosen.push(u32::from(lo) + i as u32);
+                if syms.iter().all(|&s| s == 0) && (agent_ptr_id.is_none() || core_is_spare(i)) {
+                    let kc = u32::from(lo) + i as u32;
+                    chosen.push(kc);
+                    if agent_ptr_id.is_some() {
+                        core_chosen.push(kc);
+                    }
                     if chosen.len() == keysyms.len() {
                         break;
+                    }
+                }
+            }
+            if chosen.len() < keysyms.len() {
+                for (i, syms) in reply.keysyms.chunks_exact(per).enumerate().rev() {
+                    let kc = u32::from(lo) + i as u32;
+                    if syms.iter().all(|&s| s == 0) && !chosen.contains(&kc) {
+                        chosen.push(kc);
+                        if chosen.len() == keysyms.len() {
+                            break;
+                        }
                     }
                 }
             }
@@ -613,8 +664,8 @@ impl CuX11Backend {
             // existing content (a content no-op). Each transient key carries its keysym
             // at the plain and Shift levels so a stray held Shift cannot change what it
             // types.
-            let span_lo = *chosen.last().unwrap();
-            let span_hi = chosen[0];
+            let span_lo = *chosen.iter().min().unwrap();
+            let span_hi = *chosen.iter().max().unwrap();
             let base = ((span_lo - u32::from(lo)) as usize) * per;
             let end = ((span_hi - u32::from(lo)) as usize + 1) * per;
             let mut bound_syms = reply.keysyms[base..end].to_vec();
@@ -633,57 +684,46 @@ impl CuX11Backend {
                 .map_err(|e| format!("change_keyboard_mapping: {e}"))?
                 .check()
                 .map_err(|e| refused_bind(&e))?;
-            // Also bind on Virtual core keyboard so apps reading the core keymap translate
-            // transient keysyms identically.
-            if let Some(agent_ptr_id) = agent_ptr_id {
-                let _ = self
-                    .conn
-                    .xinput_xi_set_client_pointer(x11rb::NONE, CORE_MASTER_POINTER_ID)
-                    .map(|c| c.ignore_error());
-                if let Ok(Ok(core_reply)) = self
-                    .conn
-                    .get_keyboard_mapping(span_lo as u8, count)
-                    .map(|c| c.reply())
-                {
-                    let core_per = core_reply.keysyms_per_keycode as usize;
-                    if core_per > 0 {
-                        let mut core_syms = core_reply.keysyms;
-                        for (&sym, &kc) in keysyms.iter().zip(chosen.iter()) {
-                            let off = ((kc - span_lo) as usize) * core_per;
-                            if off < core_syms.len() {
-                                core_syms[off] = sym;
-                            }
-                            if core_per > 1 && off + 1 < core_syms.len() {
-                                core_syms[off + 1] = sym;
-                            }
+            if let Some(agent_ptr_id) = agent_ptr_id
+                && !core_chosen.is_empty()
+                && let Some(cr) = core_reply
+            {
+                let core_per = cr.keysyms_per_keycode as usize;
+                let c_lo = *core_chosen.iter().min().unwrap();
+                let c_hi = *core_chosen.iter().max().unwrap();
+                let c_count = (c_hi - c_lo + 1) as u8;
+                let c_base = ((c_lo - u32::from(lo)) as usize) * core_per;
+                let c_end = ((c_hi - u32::from(lo)) as usize + 1) * core_per;
+                let mut core_syms = cr.keysyms[c_base..c_end].to_vec();
+                for (&sym, &kc) in keysyms.iter().zip(chosen.iter()) {
+                    if core_chosen.contains(&kc) {
+                        let off = ((kc - c_lo) as usize) * core_per;
+                        core_syms[off] = sym;
+                        if core_per > 1 {
+                            core_syms[off + 1] = sym;
                         }
-                        let _ = self
-                            .conn
-                            .change_keyboard_mapping(
-                                count,
-                                span_lo as u8,
-                                core_per as u8,
-                                &core_syms,
-                            )
-                            .map(|c| c.ignore_error());
                     }
                 }
+                self.set_conn_client_pointer(CORE_MASTER_POINTER_ID);
                 let _ = self
                     .conn
-                    .xinput_xi_set_client_pointer(x11rb::NONE, agent_ptr_id)
+                    .change_keyboard_mapping(c_count, c_lo as u8, core_per as u8, &core_syms)
                     .map(|c| c.ignore_error());
+                self.set_conn_client_pointer(agent_ptr_id);
             }
             // The binding must be live server-side before the first fake press resolves
             // against it.
             self.sync()?;
-            (span_lo, count, per, bound_syms, map)
+            (span_lo, count, per, bound_syms, map, core_chosen)
             // Guard drops: ungrab + flush.
         };
         seq(&map);
         // Settle: clients consume the queued MappingNotify + key events and re-fetch the
         // BOUND map before the spares disappear again.
         thread::sleep(TRANSIENT_BIND_SETTLE);
-        if let Err(e) = self.restore_transient_binds(span_lo, count, per, &bound_syms, &chosen) {
+        if let Err(e) =
+            self.restore_transient_binds(span_lo, count, per, &bound_syms, &chosen, &core_chosen)
+        {
             eprintln!("[ComputerUse] transient keysym restore failed: {e}");
         }
         Ok(())
@@ -743,6 +783,7 @@ impl CuX11Backend {
         per: usize,
         bound_syms: &[u32],
         chosen: &[u32],
+        core_chosen: &[u32],
     ) -> Result<(), String> {
         self.conn
             .grab_server()
@@ -750,17 +791,18 @@ impl CuX11Backend {
         let _guard = ServerGrabGuard { conn: &self.conn };
         let res =
             self.restore_transient_binds_on_current_kbd(span_lo, count, per, bound_syms, chosen);
-        if let Some(agent_ptr_id) = self.mpx_devices.get().master_ptr_id {
-            let _ = self
-                .conn
-                .xinput_xi_set_client_pointer(x11rb::NONE, CORE_MASTER_POINTER_ID)
-                .map(|c| c.ignore_error());
-            let _ = self
-                .restore_transient_binds_on_current_kbd(span_lo, count, per, bound_syms, chosen);
-            let _ = self
-                .conn
-                .xinput_xi_set_client_pointer(x11rb::NONE, agent_ptr_id)
-                .map(|c| c.ignore_error());
+        if let Some(agent_ptr_id) = self.mpx_devices.get().master_ptr_id
+            && !core_chosen.is_empty()
+        {
+            self.set_conn_client_pointer(CORE_MASTER_POINTER_ID);
+            let _ = self.restore_transient_binds_on_current_kbd(
+                span_lo,
+                count,
+                per,
+                bound_syms,
+                core_chosen,
+            );
+            self.set_conn_client_pointer(agent_ptr_id);
         }
         res
     }
@@ -846,20 +888,12 @@ impl CuBackend for CuX11Backend {
                 self.set_in_process_last_acting_seat(SeatTarget::Core);
             }
             if self.mpx_devices.get().master_ptr_id.is_some() {
-                let _ = self
-                    .conn
-                    .xinput_xi_set_client_pointer(x11rb::NONE, CORE_MASTER_POINTER_ID)
-                    .map(|c| c.ignore_error());
+                self.set_conn_client_pointer(CORE_MASTER_POINTER_ID);
             }
-            // detail = 0 makes the motion absolute in root coordinates.
             self.fake_input(MOTION_NOTIFY_EVENT, 0, self.root, rx_i16, ry_i16, 0);
             return;
         }
         let mpx = self.ensure_mpx_for_input();
-        // Warp `"Agent pointer"` explicitly with `XIWarpPointer` before `XTestFakeInput` so
-        // GTK 3 (`gtk+-3.0 <= 3.24`, `gdk/x11/gdkdevicemanager-xi2.c`, `gdk/x11/gdkwindow-x11.c`)
-        // keeps per-master cursor position and XI2 crossing/button state coherent without
-        // moving Seat 0's `Virtual core pointer`.
         if let Some(master_ptr_id) = mpx.master_ptr_id {
             self.set_in_process_last_acting_seat(SeatTarget::Agent);
             self.mpx_focus_checked.set(false);
@@ -867,7 +901,6 @@ impl CuBackend for CuX11Backend {
         } else {
             self.set_in_process_last_acting_seat(SeatTarget::Core);
         }
-        // detail = 0 makes the motion absolute in root coordinates.
         self.fake_input(
             MOTION_NOTIFY_EVENT,
             0,
@@ -1198,7 +1231,6 @@ mod tests {
         let (obs, screen_num) = x11rb::connect(Some(&test_display)).unwrap();
         let root = obs.setup().roots[screen_num].root;
 
-        // 1. Without `_SELKIES_AGENT_SCREEN` or `PIXELFLUX_MPX_SEAT`, backend stays on core XTEST (0).
         let core_be = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
         assert_eq!(core_be.mpx_seat_name, None);
         assert_eq!(core_be.mpx_devices.get().ptr_xtest_id, 0);
@@ -1211,14 +1243,7 @@ mod tests {
             .reply()
             .unwrap()
             .atom;
-        let seat_state_atom = obs
-            .intern_atom(false, AGENT_SEAT_STATE_ATOM)
-            .unwrap()
-            .reply()
-            .unwrap()
-            .atom;
 
-        // 1b. Forged/out-of-bounds `_SELKIES_AGENT_SCREEN` rectangles are rejected cleanly.
         for bad_rect in [
             [(-10_i32) as u32, 0, 1920, 1080],
             [0, 0, 0, 1080],
@@ -1240,7 +1265,6 @@ mod tests {
             drop(bad_be);
         }
 
-        // 2. Stamp valid `_SELKIES_AGENT_SCREEN` = [1928, 1088, 1920, 1080] on root.
         obs.change_property32(
             PropMode::REPLACE,
             root,
@@ -1252,9 +1276,6 @@ mod tests {
         .check()
         .unwrap();
 
-        // On every X server alike (with no custom extension requirement), valid
-        // `_SELKIES_AGENT_SCREEN` enables `"Agent"` in default `auto` mode, while `off` forces
-        // core XTEST (`None`).
         let default_be = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
         assert_eq!(default_be.mpx_seat_name.as_deref(), Some("Agent"));
         drop(default_be);
@@ -1280,7 +1301,6 @@ mod tests {
                 .count()
         };
 
-        // 3a. Even when MPX is active, read-only connect + screenshot_png NEVER creates `"Agent"`.
         let ro_be = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
         assert_eq!(ro_be.agent_rect, Some((1928, 1088, 1920, 1080)));
         assert_eq!(ro_be.mpx_seat_name.as_deref(), Some("Agent"));
@@ -1293,7 +1313,6 @@ mod tests {
         );
         drop(ro_be);
 
-        // 3b. Connect two MPX backends and verify lazy, idempotent `"Agent"` creation + adoption.
         let be1 = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
         let mpx1 = be1.ensure_mpx_for_input();
         assert_ne!(mpx1.ptr_xtest_id, 0);
@@ -1311,9 +1330,6 @@ mod tests {
             "must keep existing Agent master pair alive after second instance drops"
         );
 
-        // 4. Create Seat 0 `user_win` at (50, 50, 400x300), Seat 1 WM-framed `agent_win` inside
-        //    `agent_frame` at (2000, 1150, 500x400), and Seat 1 unmanaged `agent_unmanaged` at
-        //    (2600, 1150, 400x300).
         let mask = EventMask::KEY_PRESS
             | EventMask::KEY_RELEASE
             | EventMask::BUTTON_PRESS
@@ -1372,7 +1388,6 @@ mod tests {
             .unwrap();
         let agent_unmanaged = make_win(&agent_obs, root, 2600, 1150, 400, 300, mask);
 
-        // Place Seat 0 Virtual core pointer at (150, 150) inside `user_win` and focus `user_win`.
         obs.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 150, 150)
             .unwrap()
             .check()
@@ -1393,7 +1408,6 @@ mod tests {
             user_win
         );
 
-        // 5. Move Agent pointer onto `agent_win`, click, scroll, and type 'a', 'b', 'c'.
         be1.mouse_move(2200.0, 1300.0);
         assert_eq!(be1.cursor_pos().unwrap(), (2200.0, 1300.0));
         be1.button(CuButton::Left, true);
@@ -1410,9 +1424,8 @@ mod tests {
             be1.key(kc, true);
             be1.key(kc, false);
         }
+        let _ = be1.sync();
 
-        // Verify `Agent keyboard` focused the inner `WM_STATE` client (`agent_win`), not `agent_frame`,
-        // and `XISetClientPointer` assigned `agent_master_ptr` to `agent_win`.
         let xi_focus = obs
             .xinput_xi_get_focus(agent_master_kbd)
             .unwrap()
@@ -1428,17 +1441,16 @@ mod tests {
         assert!(cp_agent.set);
         assert_eq!(cp_agent.deviceid, agent_master_ptr);
 
-        // Verify screenshot_png succeeds with MPX cursor overlay path active.
         let png = be1.screenshot_png(0).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        // 6. Now move Agent pointer onto `agent_unmanaged`, click, and type 'z'.
         be1.mouse_move(2750.0, 1250.0);
         assert_eq!(be1.cursor_pos().unwrap(), (2750.0, 1250.0));
         be1.button(CuButton::Left, true);
         be1.button(CuButton::Left, false);
         be1.key(kc_z, true);
         be1.key(kc_z, false);
+        let _ = be1.sync();
 
         let xi_focus_after = obs
             .xinput_xi_get_focus(agent_master_kbd)
@@ -1449,8 +1461,6 @@ mod tests {
         assert_eq!(xi_focus_after, agent_unmanaged);
         drop(be1);
 
-        // Persistent seat remains alive after Drop, and `_SELKIES_AGENT_SEAT_STATE` records
-        // `(agent_unmanaged, 2750, 1250)` (3 elements).
         assert_eq!(
             count_agent_masters(),
             2,
@@ -1462,50 +1472,147 @@ mod tests {
             "saved seat state must preserve focus window and Agent pointer position"
         );
 
-        // 6b. A follow-up key-only backend adopts `"Agent"` and delivers 'a' to `agent_unmanaged`
-        //     without touching Seat 0.
         let be_followup = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
         be_followup.key(kc_a, true);
         be_followup.key(kc_a, false);
         drop(be_followup);
 
-        // 6c. Forge `_SELKIES_AGENT_SEAT_STATE` with Seat 0's `user_win` and out-of-bounds
-        //     coordinates; verify `read_validated_agent_seat_state` clamps pointer to `agent_rect`
-        //     and clears `user_win`, and `Agent` never focuses `user_win`.
-        obs.change_property32(
-            PropMode::REPLACE,
-            root,
-            seat_state_atom,
-            AtomEnum::CARDINAL,
-            &[user_win, 10, 99999],
-        )
-        .unwrap()
-        .check()
-        .unwrap();
+        let (_xvfb_forged, forged_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+        let (f_obs, f_screen) = x11rb::connect(Some(&forged_display)).unwrap();
+        let f_root = f_obs.setup().roots[f_screen].root;
+        let f_agent_atom = f_obs
+            .intern_atom(false, AGENT_SCREEN_ATOM)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let f_seat_state_atom = f_obs
+            .intern_atom(false, AGENT_SEAT_STATE_ATOM)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        f_obs
+            .change_property32(
+                PropMode::REPLACE,
+                f_root,
+                f_agent_atom,
+                AtomEnum::CARDINAL,
+                &[1928, 1088, 1920, 1080],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let f_user_win = make_win(&f_obs, f_root, 50, 50, 400, 300, EventMask::NO_EVENT);
+        let _f_agent_win = make_win(&f_obs, f_root, 2000, 1150, 500, 400, EventMask::NO_EVENT);
+        f_obs
+            .change_property32(
+                PropMode::REPLACE,
+                f_root,
+                f_seat_state_atom,
+                AtomEnum::CARDINAL,
+                &[f_user_win, 10, 99999],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
         assert_eq!(
             read_validated_agent_seat_state(
-                &obs,
-                root,
+                &f_obs,
+                f_root,
                 Some((1928, 1088, 1920, 1080)),
                 (4096, 2400)
             ),
             Some((0, 1928, 2167))
         );
-        let be_forged = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
+        let be_forged = CuX11Backend::connect_with_env(Some(&forged_display), Some("on")).unwrap();
         let forged_mpx = be_forged.ensure_mpx_for_input();
-        let forged_focus = obs
+        let forged_focus = f_obs
             .xinput_xi_get_focus(forged_mpx.master_kbd_id.unwrap())
             .unwrap()
             .reply()
             .unwrap()
             .focus;
         assert_ne!(
-            forged_focus, user_win,
+            forged_focus, f_user_win,
             "forged Seat 0 window in _SELKIES_AGENT_SEAT_STATE must never receive Seat 1 focus"
+        );
+        let forged_ptr = f_obs
+            .xinput_xi_query_pointer(f_root, forged_mpx.master_ptr_id.unwrap())
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(
+            (forged_ptr.root_x >> 16, forged_ptr.root_y >> 16),
+            (1928, 2167),
+            "creation-time _SELKIES_AGENT_SEAT_STATE must clamp pointer to agent_rect"
         );
         drop(be_forged);
 
-        // 7. Assert Seat 0 pointer AND Seat 0 focus NEVER moved!
+        let (_xvfb_restored, restored_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+        let (r_obs, r_screen) = x11rb::connect(Some(&restored_display)).unwrap();
+        let r_root = r_obs.setup().roots[r_screen].root;
+        let r_agent_atom = r_obs
+            .intern_atom(false, AGENT_SCREEN_ATOM)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let r_seat_state_atom = r_obs
+            .intern_atom(false, AGENT_SEAT_STATE_ATOM)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        r_obs
+            .change_property32(
+                PropMode::REPLACE,
+                r_root,
+                r_agent_atom,
+                AtomEnum::CARDINAL,
+                &[1928, 1088, 1920, 1080],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let r_agent_win = make_win(&r_obs, r_root, 2000, 1150, 500, 400, EventMask::NO_EVENT);
+        let _ = r_obs.get_input_focus().unwrap().reply();
+        r_obs
+            .change_property32(
+                PropMode::REPLACE,
+                r_root,
+                r_seat_state_atom,
+                AtomEnum::CARDINAL,
+                &[r_agent_win, 2100, 1200],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let be_restored =
+            CuX11Backend::connect_with_env(Some(&restored_display), Some("on")).unwrap();
+        let restored_mpx = be_restored.ensure_mpx_for_input();
+        let restored_focus = r_obs
+            .xinput_xi_get_focus(restored_mpx.master_kbd_id.unwrap())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .focus;
+        assert_eq!(
+            restored_focus, r_agent_win,
+            "creation-time _SELKIES_AGENT_SEAT_STATE must restore valid agent window focus"
+        );
+        let restored_ptr = r_obs
+            .xinput_xi_query_pointer(r_root, restored_mpx.master_ptr_id.unwrap())
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(
+            (restored_ptr.root_x >> 16, restored_ptr.root_y >> 16),
+            (2100, 1200),
+            "creation-time _SELKIES_AGENT_SEAT_STATE must restore agent pointer position"
+        );
+        drop(be_restored);
+
         let core_ptr = obs.query_pointer(root).unwrap().reply().unwrap();
         let vcp_ptr = obs
             .xinput_xi_query_pointer(root, 2u16)
@@ -1528,7 +1635,6 @@ mod tests {
             "Virtual core keyboard focus must never leave Seat 0 user_win"
         );
 
-        // 8. Drain events and verify strict isolation between `user_win`, `agent_win`, and `agent_unmanaged`.
         let mut user_inputs = Vec::new();
         let mut agent_buttons = Vec::new();
         let mut agent_keys = Vec::new();
@@ -1581,10 +1687,6 @@ mod tests {
         assert_eq!(unmanaged_buttons, vec![1]);
         assert_eq!(unmanaged_keys, vec![kc_z, kc_a]);
 
-        // 9. Actions targeting Seat 0 coordinates (outside `_SELKIES_AGENT_SCREEN`) route to core
-        //    XTEST, reset `ClientPointer` on `user_win` back to `CORE_MASTER_POINTER_ID` (even if
-        //    it was previously set to `agent_master_ptr`), and record `Core` in-process as
-        //    `last_acting_seat` so a subsequent coordinate-less `key` + `cursor_pos` target Seat 0.
         obs.xinput_xi_set_client_pointer(user_win, agent_master_ptr)
             .unwrap()
             .check()
@@ -1626,8 +1728,25 @@ mod tests {
             "coordinate-less key after Seat-0 mouse_move must target user_win"
         );
 
-        // 10. Cross-screen drag pinning: press on Agent screen, drag onto Seat 0 screen, and
-        //     release — release must go to Agent (not Core), leaving 0 buttons stuck.
+        let switch_be = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
+        switch_be.mouse_move(2150.0, 1250.0);
+        assert_eq!(switch_be.conn_client_ptr.get(), agent_master_ptr);
+        switch_be.mouse_move(160.0, 160.0);
+        assert_eq!(switch_be.conn_client_ptr.get(), CORE_MASTER_POINTER_ID);
+        switch_be.mouse_move(2150.0, 1250.0);
+        let _ = switch_be.sync();
+        assert_eq!(
+            switch_be.conn_client_ptr.get(),
+            agent_master_ptr,
+            "switching Agent -> Core -> Agent on the same backend must restore ClientPointer"
+        );
+        assert_eq!(
+            obs.query_pointer(root).unwrap().reply().unwrap().root_x,
+            160,
+            "switching Agent -> Core -> Agent on the same backend must not warp Virtual core pointer"
+        );
+        drop(switch_be);
+
         let drag_down = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
         drag_down.mouse_move(2200.0, 1300.0);
         drag_down.button(CuButton::Left, true);
@@ -1636,8 +1755,6 @@ mod tests {
         let drag_move = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
         drag_move.mouse_move(160.0, 160.0);
         drop(drag_move);
-        // Core pointer is already at (160, 160), so move Agent to (200, 200) to verify Core
-        // stays at (160, 160) while the pinned Agent drag continues across screens.
         let drag_move2 = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
         drag_move2.mouse_move(200.0, 200.0);
         drop(drag_move2);
@@ -1662,18 +1779,19 @@ mod tests {
         );
         while obs.poll_for_event().unwrap().is_some() {}
 
-        // 11. Keymap copy + transient keysym binds on both Agent and Virtual core keyboards.
-        let _ = Command::new("setxkbmap")
+        let fr_status = Command::new("setxkbmap")
             .args(["-display", &test_display, "fr"])
-            .status();
+            .status()
+            .expect("setxkbmap must run");
+        assert!(fr_status.success(), "setxkbmap fr failed");
         let km_be = CuX11Backend::connect_with_env(Some(&test_display), Some("on")).unwrap();
         let _ = km_be.ensure_mpx_for_input();
-        // On French layout, `a` is at keycode 24 (US `q`), which differs from server default.
-        let resolved_fr = km_be.resolve_keysyms(&[0x61]); // 'a'
+        let resolved_fr = km_be.resolve_keysyms(&[0x61]);
         assert_ne!(resolved_fr[0].0, 0);
-        // Bind EuroSign (0x20ac) transiently and verify both keyboards have it during seq.
-        // Query on `km_be.conn` because `with_transient_keysyms` holds `GrabServer` on `km_be.conn`
-        // (querying a separate X11 connection like `obs` would deadlock).
+        assert_ne!(
+            resolved_fr[0].0, kc_a,
+            "French AZERTY layout must remap 'a' onto a different keycode than US"
+        );
         let mut saw_both = false;
         km_be.with_transient_keysyms(&[0x20ac], &mut |map| {
             let Some(&kc) = map.get(&0x20ac) else {
@@ -1763,8 +1881,6 @@ mod tests {
             .unwrap()
             .atom;
 
-        // First create an `"Agent"` seat while `_SELKIES_AGENT_SCREEN` is present, then remove
-        // `_SELKIES_AGENT_SCREEN` to simulate a server restarting without `--agent-screen`.
         obs.change_property32(
             PropMode::REPLACE,
             root,
@@ -1799,8 +1915,6 @@ mod tests {
         };
         assert_eq!(count_agent_masters(), 2);
 
-        // Startup/connect without agent screen must leave `"Agent"` untouched (never calling
-        // `XIRemoveMaster` / `QTBUG-152681`) and record the once-per-display check.
         let no_agent_be = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
         assert_eq!(no_agent_be.agent_rect, None);
         assert_eq!(no_agent_be.mpx_seat_name, None);
@@ -1815,8 +1929,6 @@ mod tests {
         assert_eq!(count_agent_masters(), 2);
         drop(no_agent_be2);
 
-        // Stale in-process drag state (e.g. from a prior X server on the same DISPLAY) must be
-        // cleared on a fresh connect when the server reports no held buttons.
         with_in_process_seat_state(Some(&test_display), |s| {
             s.held_buttons = 1 << 1;
             s.pressed_seat = SeatTarget::Agent;
@@ -1896,9 +2008,6 @@ mod tests {
                 wid
             };
 
-        // Seat 0: `user_client` maps main window + GTK3-style `override_redirect` popup menu,
-        // sets core input focus on `user_menu`, and grabs Seat 0 (`Virtual core pointer` 2 and
-        // `Virtual core keyboard` 3, matching `gdk_seat_default_grab` in `gtk+-3.0` 3.24).
         let _user_win = create_mapped(&user_client, 100, 100, 400, 300, false);
         let user_menu = create_mapped(&user_client, 120, 140, 200, 160, true);
         user_client
@@ -1952,9 +2061,6 @@ mod tests {
             x11rb::protocol::xproto::GrabStatus::SUCCESS
         );
 
-        // Seat 1: `agent_client` maps main window on `--agent-screen`, `CuX11Backend` clicks it
-        // (assigning `XISetClientPointer(agent_win, agent_ptr)`), then `agent_client` maps its
-        // `override_redirect` popup menu, calls core `XSetInputFocus`, and grabs `"Agent"`.
         let _agent_win = create_mapped(&agent_client, 2000, 1150, 500, 400, false);
         let cu_be = CuX11Backend::connect_with_env(Some(&test_display), None).unwrap();
         cu_be.mouse_move(2100.0, 1250.0);
@@ -2000,7 +2106,6 @@ mod tests {
             .reply()
             .unwrap();
 
-        // 1. Both `XIGrabDevice` pairs succeed simultaneously without `AlreadyGrabbed`.
         assert_eq!(
             agent_ptr_grab.status,
             x11rb::protocol::xproto::GrabStatus::SUCCESS
@@ -2010,8 +2115,6 @@ mod tests {
             x11rb::protocol::xproto::GrabStatus::SUCCESS
         );
 
-        // 2. Core `XSetInputFocus` on `agent_client` routed via `PickKeyboard` to `"Agent keyboard"`
-        //    and did NOT steal Seat 0's `Virtual core keyboard` focus.
         assert_eq!(
             user_client
                 .get_input_focus()
@@ -2052,8 +2155,7 @@ mod tests {
         while user_client.poll_for_event().unwrap().is_some() {}
         while agent_client.poll_for_event().unwrap().is_some() {}
 
-        // 3. Deliver simultaneous clicks & keys to `agent_menu` (Seat 1) and `user_menu` (Seat 0).
-        let resolved = cu_be.resolve_keysyms(&[0x61, 0x62]); // 'a', 'b'
+        let resolved = cu_be.resolve_keysyms(&[0x61, 0x62]);
         let (kc_a, _) = resolved[0];
         let (kc_b, _) = resolved[1];
         assert!(kc_a != 0 && kc_b != 0);
@@ -2070,7 +2172,6 @@ mod tests {
         cu_be.key(kc_b, true);
         cu_be.key(kc_b, false);
 
-        // Round-trip both client connections so queued XInput2 events are flushed into `poll_for_event`.
         let _ = agent_client.get_input_focus().unwrap().reply().unwrap();
         let _ = user_client.get_input_focus().unwrap().reply().unwrap();
 
