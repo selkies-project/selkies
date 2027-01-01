@@ -450,6 +450,8 @@ pub struct Engine {
     focus: Option<WindowId>,
     /// Last eligible client window under the pointer, for edge-triggered follow-mouse focus.
     hovered_window: Option<WindowId>,
+    /// Whether pointer motion leaves the focus where it is ([`Engine::pause_follow_mouse`]).
+    follow_paused: bool,
     /// Pending globally-active X11 focus offer (`(window, raise_on_confirm)`).
     pending_x11_focus: Option<(WindowId, bool)>,
     pointer: (f64, f64),
@@ -501,7 +503,7 @@ impl Engine {
     /// started through `launcher`.
     pub fn new(backend: Backend, launcher: Box<dyn Launcher>) -> Engine {
         let config = Config::load(backend, launcher.policy());
-        let theme = ThemeWatch::for_policy(config.policy.locks_user_files());
+        let theme = ThemeWatch::new();
         Engine::build(backend, launcher, config, theme)
     }
 
@@ -565,6 +567,7 @@ impl Engine {
             mru: Vec::new(),
             focus: None,
             hovered_window: None,
+            follow_paused: false,
             pending_x11_focus: None,
             pointer: (0.0, 0.0),
             press: None,
@@ -2737,6 +2740,7 @@ impl Engine {
         self.win(id).is_some_and(|win| win.x11_focus_via_protocol)
     }
 
+    /// Whether the focus follows the mouse: the desktop's setting, else `rc.xml`'s.
     pub(crate) fn follow_mouse(&self) -> bool {
         self.theme.follow_mouse.unwrap_or(self.config.follow_mouse)
     }
@@ -2745,20 +2749,11 @@ impl Engine {
         self.config.raise_on_focus
     }
 
-    /// Clear frame button hover when the pointer leaves an X11 frame without affecting focus
-    /// or `hovered_window` tracking.
-    pub(crate) fn clear_window_hover(&mut self, id: WindowId, out: &mut Vec<Command>) {
-        if self.menu.is_some() || self.grab.is_some() || self.press.is_some() {
-            return;
-        }
-        if let Some(win) = self.windows.get_mut(&id)
-            && win.hover.is_some()
-        {
-            win.hover = None;
-            self.render_frame(id);
-        }
-        self.set_cursor("default");
-        out.append(&mut self.out);
+    /// Whether the pointer events that come now may move a focus that follows the mouse. An X11
+    /// crossing is a motion to the engine, but one that leaves a window, or that a grab's begin
+    /// or end makes under a pointer at rest, is not the user's going there.
+    pub(crate) fn pause_follow_mouse(&mut self, paused: bool) {
+        self.follow_paused = paused;
     }
 
     /// Commit a focus handoff observed by the X11 backend without issuing another request.
@@ -2806,7 +2801,7 @@ impl Engine {
             if !raise && self.pending_x11_focus.is_some_and(|(w, _)| w == id) {
                 return;
             }
-            self.pending_x11_focus = Some((id, raise));
+            self.pending_x11_focus = self.follow_mouse().then_some((id, raise));
             if self.focus.is_none() {
                 self.out.push(Command::Focus(None));
             }
@@ -3346,6 +3341,9 @@ impl Engine {
             other => other.saturating_sub(0x110) + 1,
         };
         if self.menu.is_some() {
+            if matches!(event.kind, PointerKind::Motion) {
+                self.maybe_follow_mouse(under.window);
+            }
             return self.menu_pointer(event, button_number);
         }
         if let Some(grab) = self.grab.clone() {
@@ -3596,21 +3594,30 @@ impl Engine {
         .then_some(id)
     }
 
-    /// Update focus on pointer motion when `follow_mouse` is enabled, edge-triggered on
-    /// `hovered_window` changes so Alt-Tab and `top_layer` popup dismissals do not snap focus
-    /// back under a stationary pointer.
-    ///
-    /// Skipped during active menus, Alt-Tab cycles, pointer grabs, and held mouse buttons.
+    /// Focus the window the pointer has come to, where the focus follows the mouse. Only the
+    /// coming counts (`hovered_window`): a pointer moved within a window leaves the focus where a
+    /// key, a click, or a new window put it. A menu, a window switch, a drag, or a held button
+    /// keeps the focus until it ends.
     fn maybe_follow_mouse(&mut self, window: Option<WindowId>) {
         if !self.follow_mouse() {
             self.hovered_window = None;
             return;
         }
-        if self.menu.is_some() || self.cycle.is_some() || self.grab.is_some() || self.press.is_some() {
-            return;
-        }
         let target = self.eligible_hover_target(window);
         if target == self.hovered_window {
+            return;
+        }
+        if self.follow_paused
+            || self.menu.is_some()
+            || self.cycle.is_some()
+            || self.grab.is_some()
+            || self.press.is_some()
+        {
+            // The pointer has left the window it was in, which may have the focus again when it
+            // comes back.
+            if target.is_some() {
+                self.hovered_window = None;
+            }
             return;
         }
         self.hovered_window = target;
@@ -8507,5 +8514,73 @@ mod tests {
                 .any(|c| matches!(c, Command::Stack(order) if *order == vec![1, 2])),
             "maximizing a borderless output-sized window must re-emit Command::Stack"
         );
+    }
+
+    /// Where the focus does not follow the mouse, a window that has it is not given it again
+    /// because another has not answered its offer: the one of its parts that holds it would
+    /// lose it.
+    #[test]
+    fn an_unanswered_focus_offer_leaves_the_focused_window_alone() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        open(&mut engine, 1, 500, 400);
+        let mut out = Vec::new();
+        engine.handle(Event::Added(info(2)), &mut out);
+        engine.set_x11_focus_via_protocol(2, true);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 300, h: 200 },
+            },
+            &mut out,
+        );
+        out.clear();
+        engine.handle(
+            Event::Request {
+                id: 1,
+                request: Request::Activate,
+            },
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
+    }
+
+    /// A window the pointer left during a menu, a drag, or a grab's end takes the focus when the
+    /// pointer comes back to it, whichever window was clicked meanwhile.
+    #[test]
+    fn a_window_left_while_the_focus_was_held_is_entered_anew() {
+        for way in ["menu", "paused"] {
+            let (mut engine, _) = engine();
+            engine.config.follow_mouse = true;
+            open(&mut engine, 1, 400, 300);
+            open(&mut engine, 2, 400, 300);
+            engine.set_rect(1, Rect::new(50, 100, 400, 300));
+            engine.set_rect(2, Rect::new(700, 100, 400, 300));
+            let over = |engine: &mut Engine, id: WindowId| {
+                let rect = engine.windows[&id].rect;
+                let under = Under {
+                    window: Some(id),
+                    ..Under::default()
+                };
+                let (x, y) = (f64::from(rect.x) + 200.0, f64::from(rect.y) + 250.0);
+                engine.handle(motion_at(x, y, under, 1), &mut Vec::new());
+            };
+            over(&mut engine, 2);
+            over(&mut engine, 1);
+            assert_eq!(engine.focus, Some(1));
+            if way == "menu" {
+                engine.open_menu("root-menu", (60, 110), None);
+                assert!(engine.menu.is_some());
+            }
+            engine.pause_follow_mouse(way == "paused");
+            over(&mut engine, 2);
+            assert_eq!(engine.focus, Some(1), "{way}");
+            engine.close_menu();
+            engine.pause_follow_mouse(false);
+            engine.set_focus(Some(2));
+            over(&mut engine, 1);
+            assert_eq!(engine.focus, Some(1), "{way}");
+        }
     }
 }

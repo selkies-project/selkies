@@ -1345,7 +1345,27 @@ fn keycode_for(client: &Client, keysym: u32) -> u8 {
     panic!("keysym {keysym:#x} missing from keymap");
 }
 
-fn send_alt_tab(client: &Client, observer: &RustConnection) {
+/// The viewable windows on the root that no manager places.
+fn overlays(client: &Client) -> usize {
+    let tree = client
+        .conn
+        .query_tree(client.root)
+        .expect("tree")
+        .reply()
+        .expect("tree");
+    let shown = |w: &Window| {
+        let asked = client
+            .conn
+            .get_window_attributes(*w)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        asked.is_some_and(|a| a.override_redirect && a.map_state == xproto::MapState::VIEWABLE)
+    };
+    tree.children.iter().filter(|w| shown(w)).count()
+}
+
+fn send_alt_tab(client: &Client) {
+    let before = overlays(client);
     const XK_TAB: u32 = 0xff09;
     const XK_RETURN: u32 = 0xff0d;
     const XK_ALT_L: u32 = 0xffe9;
@@ -1391,31 +1411,11 @@ fn send_alt_tab(client: &Client, observer: &RustConnection) {
         .expect("tab press");
     client.conn.flush().expect("flush");
 
-    // Wait until the WM has opened the Alt-Tab overlay and grabbed input before finishing.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let reply = observer
-            .grab_pointer(
-                false,
-                client.root,
-                EventMask::NO_EVENT,
-                xproto::GrabMode::ASYNC,
-                xproto::GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
-            )
-            .expect("probe grab")
-            .reply()
-            .expect("probe grab");
-        if reply.status == xproto::GrabStatus::ALREADY_GRABBED {
-            break;
-        }
-        let _ = observer.ungrab_pointer(x11rb::CURRENT_TIME);
-        let _ = observer.flush();
-        assert!(Instant::now() < deadline, "Alt-Tab overlay did not grab input");
-        thread::sleep(Duration::from_millis(10));
-    }
+    // The switcher's own window is the last thing of the manager's to be mapped.
+    assert!(
+        client.until(Duration::from_secs(2), |c| overlays(c) > before),
+        "Alt-Tab shows no switcher"
+    );
 
     client
         .conn
@@ -1518,7 +1518,6 @@ fn follow_mouse_focuses_on_enter_without_raising_when_raise_on_focus_is_false() 
 fn follow_mouse_ignores_ungrab_and_stationary_motion_after_alt_tab() {
     let (_server, display) = xvfb();
     let client = Client::connect(&display);
-    let (observer, _) = x11rb::connect(Some(&display)).expect("connect observer");
     let config = selkies_wm::config::Config {
         follow_mouse: true,
         raise_on_focus: false,
@@ -1536,7 +1535,7 @@ fn follow_mouse_ignores_ungrab_and_stationary_motion_after_alt_tab() {
     client.holds_focus(first, "first window hovered");
 
     // Alt-Tab switches to `second` and ungrabs the pointer over stationary `first`.
-    send_alt_tab(&client, &observer);
+    send_alt_tab(&client);
     client.holds_focus(second, "second window after Alt-Tab");
 
     // EnterNotify(UNGRAB) and moving slightly inside `first` must not yank focus back.
@@ -1586,5 +1585,64 @@ fn follow_mouse_globally_active_take_focus_preserves_stack_order() {
         "WM_TAKE_FOCUS confirmation after hover must not raise `bottom` above `top`"
     );
 
+    manager.stop();
+}
+
+/// A pointer that comes out of a drag is where the button was let go, for what opens at the
+/// pointer, whether the focus follows the mouse or not.
+#[test]
+fn a_menu_opened_by_a_key_after_a_drag_is_at_the_pointer() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let first = client.map_unflushed("first", Some((40, 40)), 360, 300);
+    let second = client.map_unflushed("second", Some((460, 40)), 360, 300);
+    client.conn.flush().expect("flush");
+    client.holds_focus(second, "second window");
+    for window in [first, second] {
+        let events = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+        let aux = xproto::ChangeWindowAttributesAux::new().event_mask(events);
+        client
+            .conn
+            .change_window_attributes(window, &aux)
+            .expect("events");
+    }
+    let key = |kind, keysym| {
+        let code = keycode_for(&client, keysym);
+        client
+            .conn
+            .xtest_fake_input(kind, code, x11rb::CURRENT_TIME, client.root, 0, 0, 0)
+            .expect("key");
+        client.conn.flush().expect("flush");
+    };
+    let button = |kind| {
+        client
+            .conn
+            .xtest_fake_input(kind, 1, x11rb::CURRENT_TIME, client.root, 0, 0, 0)
+            .expect("button");
+        client.conn.flush().expect("flush");
+        thread::sleep(Duration::from_millis(60));
+    };
+    move_pointer(&client, 150, 200);
+    button(xproto::BUTTON_PRESS_EVENT);
+    for x in [200, 300, 500, 600] {
+        move_pointer(&client, x, 210);
+    }
+    button(xproto::BUTTON_RELEASE_EVENT);
+    key(xproto::KEY_PRESS_EVENT, 0xffe9);
+    key(xproto::KEY_PRESS_EVENT, 0x20);
+    key(xproto::KEY_RELEASE_EVENT, 0x20);
+    key(xproto::KEY_RELEASE_EVENT, 0xffe9);
+    let menu = || {
+        manager
+            .remote()
+            .view()?
+            .menus
+            .first()
+            .map(|m| (m.rect.x, m.rect.y))
+    };
+    client.until(Duration::from_secs(2), |_| menu().is_some());
+    let (x, y) = menu().expect("the window menu");
+    assert!((590..620).contains(&x) && (200..225).contains(&y), "at {x},{y}");
     manager.stop();
 }

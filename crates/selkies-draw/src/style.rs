@@ -220,32 +220,6 @@ pub fn desktop_values() -> HashMap<String, String> {
     )
 }
 
-/// The desktop's settings from the system directories and environment alone, passing over the
-/// user's own file and any `XDG_CONFIG_DIRS` entry under the user's home or configuration home
-/// (used when a locked-down policy ignores user configuration).
-pub fn system_desktop_values() -> HashMap<String, String> {
-    let dirs = system_config_dirs(
-        crate::dirs::config_dirs(),
-        &crate::dirs::config_home(),
-        &crate::dirs::home(),
-    );
-    layered_values(&dirs, std::path::Path::new(""), std::env::vars())
-}
-
-/// Filter out configuration directories under `config_home` or `home` so a quarantine session's
-/// `XDG_CONFIG_DIRS` cannot smuggle the user's own desktop file in as a system directory.
-fn system_config_dirs(
-    dirs: Vec<std::path::PathBuf>,
-    config_home: &std::path::Path,
-    home: &std::path::Path,
-) -> Vec<std::path::PathBuf> {
-    dirs.into_iter()
-        .filter(|dir| {
-            !dir.starts_with(config_home) && (home == std::path::Path::new("/") || !dir.starts_with(home))
-        })
-        .collect()
-}
-
 /// The desktop's settings from the system directories (the first winning), the user's file
 /// over them, and the `SELKIES_DESKTOP_<KEY>` variables over both, as [`desktop_values`] reads
 /// them.
@@ -616,15 +590,11 @@ mod tests {
         let user = root.join("user-config");
         std::fs::write(&user, "favorites = b.desktop\nsettings = true\n").unwrap();
         let env = vec![("SELKIES_DESKTOP_SETTINGS".to_string(), "false".to_string())];
-        let values = layered_values(&[first.clone(), second.clone()], &user, env.into_iter());
+        let values = layered_values(&[first, second], &user, env.into_iter());
         assert_eq!(values["terminals"], "false");
         assert_eq!(values["run_command"], "false");
         assert_eq!(values["favorites"], "b.desktop");
         assert_eq!(values["settings"], "false");
-
-        let system_only = layered_values(&[first, second], std::path::Path::new(""), std::iter::empty());
-        assert_eq!(system_only["favorites"], "a.desktop");
-        assert_eq!(system_only["settings"], "false");
     }
 
     /// The window style keys parse as the shell's settings page writes them, out-of-range values
@@ -665,21 +635,5 @@ mod tests {
         assert_eq!(theme.popup, rgb(0x20, 0x23, 0x26));
         assert_eq!(theme.text, rgb(0xfc, 0xfc, 0xfc));
         assert_eq!(on_color(theme.accent), Color::WHITE);
-    }
-
-    #[test]
-    fn system_config_dirs_drops_user_and_home_paths() {
-        let home = std::path::Path::new("/home/alice");
-        let config_home = std::path::Path::new("/home/alice/.config");
-        let filtered = system_config_dirs(
-            vec![
-                config_home.to_path_buf(),
-                home.join(".local/etc"),
-                std::path::PathBuf::from("/etc/xdg"),
-            ],
-            config_home,
-            home,
-        );
-        assert_eq!(filtered, vec![std::path::PathBuf::from("/etc/xdg")]);
     }
 }

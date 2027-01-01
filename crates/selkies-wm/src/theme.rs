@@ -140,7 +140,6 @@ pub struct ThemeWatch {
     path: PathBuf,
     seen: Option<SystemTime>,
     checked: Instant,
-    locks_user_files: bool,
     pub look: Look,
     /// The icon theme the desktop names, for the frames' and menus' icons.
     pub icon_theme: Option<String>,
@@ -156,20 +155,13 @@ pub struct ThemeWatch {
 impl ThemeWatch {
     /// Read the shell's settings now and remember the file's time.
     pub fn new() -> ThemeWatch {
-        ThemeWatch::for_policy(false)
-    }
-
-    /// Read the desktop's settings, passing over the user's own file when `locks_user_files`
-    /// is true.
-    pub fn for_policy(locks_user_files: bool) -> ThemeWatch {
         let path = style::desktop_config_file();
-        let seen = (!locks_user_files).then(|| modified(&path)).flatten();
-        let values = read_values(locks_user_files);
+        let seen = modified(&path);
+        let values = style::desktop_values();
         ThemeWatch {
             path,
             seen,
             checked: Instant::now(),
-            locks_user_files,
             look: Look::from_values(&values),
             icon_theme: icon_theme(&values),
             desktops: desktops(&values),
@@ -185,7 +177,6 @@ impl ThemeWatch {
             path: std::path::PathBuf::new(),
             seen: None,
             checked: Instant::now(),
-            locks_user_files: true,
             look: Look::from_values(&empty),
             icon_theme: None,
             desktops: None,
@@ -197,10 +188,7 @@ impl ThemeWatch {
     /// Whether the file changed since the last look; the look is reloaded when it did. Looks
     /// at the file no more than once a [`POLL`].
     pub fn poll(&mut self, now: Instant) -> bool {
-        if self.locks_user_files
-            || self.path.as_os_str().is_empty()
-            || now.duration_since(self.checked) < POLL
-        {
+        if self.path.as_os_str().is_empty() || now.duration_since(self.checked) < POLL {
             return false;
         }
         self.checked = now;
@@ -209,11 +197,11 @@ impl ThemeWatch {
             return false;
         }
         self.seen = modified;
-        self.apply_values(&read_values(self.locks_user_files))
+        self.apply_values(&style::desktop_values())
     }
 
-    /// Apply parsed `key = value` desktop settings directly (also used by tests).
-    pub fn apply_values(&mut self, values: &HashMap<String, String>) -> bool {
+    /// Take the settings in `values`; whether anything the window manager uses changed.
+    pub(crate) fn apply_values(&mut self, values: &HashMap<String, String>) -> bool {
         let look = Look::from_values(values);
         let icon_theme = icon_theme(values);
         let desktops = desktops(values);
@@ -241,14 +229,6 @@ impl ThemeWatch {
 impl Default for ThemeWatch {
     fn default() -> ThemeWatch {
         ThemeWatch::new()
-    }
-}
-
-fn read_values(locks_user_files: bool) -> HashMap<String, String> {
-    if locks_user_files {
-        style::system_desktop_values()
-    } else {
-        style::desktop_values()
     }
 }
 
@@ -321,8 +301,7 @@ mod tests {
             assert_eq!(follow_mouse(&values), expected, "raw={raw}");
         }
 
-        let mut watch = ThemeWatch::for_policy(true);
-        assert!(watch.locks_user_files);
+        let mut watch = ThemeWatch::empty();
         assert!(!watch.poll(watch.next_poll()));
 
         values.insert("follow_mouse".to_string(), "true".to_string());

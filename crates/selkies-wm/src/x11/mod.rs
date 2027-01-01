@@ -2489,45 +2489,8 @@ impl Manager {
                     under,
                 ));
             }
-            XEvent::EnterNotify(e) => {
-                self.last_time = e.time;
-                // Ignore GRAB/UNGRAB/WHILE_GRABBED crossings (e.g. ending Alt-Tab or replaying a
-                // passive button grab) so stationary-pointer windows do not steal focus back.
-                let buttons_held = e.state.intersects(
-                    xproto::KeyButMask::BUTTON1
-                        | xproto::KeyButMask::BUTTON2
-                        | xproto::KeyButMask::BUTTON3
-                        | xproto::KeyButMask::BUTTON4
-                        | xproto::KeyButMask::BUTTON5,
-                );
-                if e.mode == xproto::NotifyMode::NORMAL && !buttons_held {
-                    let under = self.under_at(e.event, e.child);
-                    self.dispatch(Event::Pointer(
-                        PointerEvent {
-                            x: f64::from(e.root_x) / f64::from(self.scale),
-                            y: f64::from(e.root_y) / f64::from(self.scale),
-                            kind: PointerKind::Motion,
-                            modifiers: self.keymap.modifiers(e.state.into()),
-                            time: e.time,
-                        },
-                        under,
-                    ));
-                }
-            }
-            XEvent::LeaveNotify(e) => {
-                self.last_time = e.time;
-                // Never pass the departed window's `under_at` through `PointerKind::Motion`, or
-                // leaving a window would re-focus it; only clear frame button hover.
-                if e.mode == xproto::NotifyMode::NORMAL
-                    && let Some(id) = self.client_of_window(e.event).and_then(|w| self.id_of(w))
-                {
-                    let mut out = Vec::new();
-                    self.engine.clear_window_hover(id, &mut out);
-                    for command in out {
-                        self.apply(command);
-                    }
-                }
-            }
+            XEvent::EnterNotify(e) => self.crossed(&e, true),
+            XEvent::LeaveNotify(e) => self.crossed(&e, false),
             XEvent::KeyPress(e) => {
                 self.last_time = e.time;
                 self.key(e.detail, e.state.into(), true);
@@ -2561,6 +2524,34 @@ impl Manager {
             }
             _ => {}
         }
+    }
+
+    /// The pointer `entered` a window or left one, a motion to the engine. The focus follows it
+    /// only into a window, by the user's own hand: a menu, a window switch, or a replayed click
+    /// that ends makes crossings too, and a held button is a drag.
+    fn crossed(&mut self, e: &xproto::EnterNotifyEvent, entered: bool) {
+        self.last_time = e.time;
+        let held = e.state.intersects(
+            xproto::KeyButMask::BUTTON1
+                | xproto::KeyButMask::BUTTON2
+                | xproto::KeyButMask::BUTTON3
+                | xproto::KeyButMask::BUTTON4
+                | xproto::KeyButMask::BUTTON5,
+        );
+        let follows = entered && e.mode == xproto::NotifyMode::NORMAL && !held;
+        let under = self.under_at(e.event, e.child);
+        self.engine.pause_follow_mouse(!follows);
+        self.dispatch(Event::Pointer(
+            PointerEvent {
+                x: f64::from(e.root_x) / f64::from(self.scale),
+                y: f64::from(e.root_y) / f64::from(self.scale),
+                kind: PointerKind::Motion,
+                modifiers: self.keymap.modifiers(e.state.into()),
+                time: e.time,
+            },
+            under,
+        ));
+        self.engine.pause_follow_mouse(false);
     }
 
     /// What lies under an event: the managed window the event or its child belongs to.
