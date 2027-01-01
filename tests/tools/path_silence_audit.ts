@@ -46,6 +46,14 @@ check('a browser that counts nothing hears no silence', !said);
 const report = (...entries: object[]): RTCStatsReport => new Map(entries.map((e, i) => [String(i), e]));
 const streams = [{ type: 'inbound-rtp', packetsReceived: 5 }, { type: 'remote-outbound-rtp', reportsSent: 2 }];
 check('the transport counts where it is known', packetsHeard(report({ type: 'transport', packetsReceived: 9 }, ...streams)) === 9);
+check('every transport contributes to the count', packetsHeard(report({ type: 'transport', packetsReceived: 9 }, { type: 'transport', packetsReceived: 2 })) === 11);
+const multi = createPathSilence();
+let falseSilence = false;
+for (let now = 0; now < 20000; now += PATH_LOOK_MS) {
+    const stats = report({ type: 'transport', packetsReceived: Math.floor(now / 1500) }, { type: 'transport', packetsReceived: Math.floor(Math.min(now, 12000) / 1500) });
+    falseSilence ||= multi.look(packetsHeard(stats), now);
+}
+check('an inactive transport does not hide an active one', !falseSilence);
 check('the streams and their reports count elsewhere', packetsHeard(report({ type: 'transport' }, ...streams)) === 7);
 check('nothing known is no count', Number.isNaN(packetsHeard(report({ type: 'transport' }))));
 process.exit(failed ? 1 : 0);
