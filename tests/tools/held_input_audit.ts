@@ -59,6 +59,7 @@ function makeInput({ locked = false } = {}): AuditedInput {
     input._moveFlushScheduled = false;
     input._pointerSeq = 0;
     input._trackpadReleaseTimer = null;
+    input._fingerScrollTimer = null;
     input._fingers = new Map();
     input._fingersTimer = null;
     input._activeTouches = new Map();
