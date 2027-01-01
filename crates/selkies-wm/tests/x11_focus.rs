@@ -386,6 +386,15 @@ impl Client {
 
 /// Start a manager on the test display after its root resources have been set.
 fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHandle {
+    start_manager_with_config(display, client, selkies_wm::config::Config::default())
+}
+
+/// Start a manager on the test display with an explicit configuration.
+fn start_manager_with_config(
+    display: &str,
+    client: &Client,
+    config: selkies_wm::config::Config,
+) -> selkies_wm::x11::ManagerHandle {
     let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(display))));
     let control = SessionControl::new(SessionPolicy {
         desktop: false,
@@ -397,7 +406,8 @@ fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHand
         shell: String::new(),
         wm: Policy::default(),
     });
-    let manager = selkies_wm::x11::spawn(display, env, control).expect("the manager starts");
+    let manager =
+        selkies_wm::x11::spawn_with_config(display, env, control, config).expect("the manager starts");
     let check = client.atoms._NET_SUPPORTING_WM_CHECK;
     assert!(
         client.until(Duration::from_secs(10), |c| c.root_window(check).is_some()),
@@ -1296,6 +1306,285 @@ fn prior_client_click_does_not_swallow_subsequent_moveresize_release() {
         .expect("ungrab popup");
     send_moveresize_move(&client, window, 550, 150);
     assert_moveresize_drag_releases(&client, &observer, window, (550, 150));
+
+    manager.stop();
+}
+
+fn move_pointer(client: &Client, x: i32, y: i32) {
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::MOTION_NOTIFY_EVENT,
+            0,
+            x11rb::CURRENT_TIME,
+            client.root,
+            x as i16,
+            y as i16,
+            0,
+        )
+        .expect("fake motion");
+    client.conn.flush().expect("flush");
+}
+
+fn keycode_for(client: &Client, keysym: u32) -> u8 {
+    let setup = client.conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode - min + 1;
+    let mapping = client
+        .conn
+        .get_keyboard_mapping(min, count)
+        .expect("keyboard mapping")
+        .reply()
+        .expect("keyboard mapping");
+    let per = usize::from(mapping.keysyms_per_keycode);
+    for (idx, chunk) in mapping.keysyms.chunks(per).enumerate() {
+        if chunk.first().copied() == Some(keysym) {
+            return min + idx as u8;
+        }
+    }
+    panic!("keysym {keysym:#x} missing from keymap");
+}
+
+fn send_alt_tab(client: &Client, observer: &RustConnection) {
+    const XK_TAB: u32 = 0xff09;
+    const XK_RETURN: u32 = 0xff0d;
+    const XK_ALT_L: u32 = 0xffe9;
+    let alt = keycode_for(client, XK_ALT_L);
+    let tab = keycode_for(client, XK_TAB);
+    let ret = keycode_for(client, XK_RETURN);
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::KEY_PRESS_EVENT,
+            alt,
+            x11rb::CURRENT_TIME,
+            client.root,
+            0,
+            0,
+            0,
+        )
+        .expect("alt press");
+    client.conn.flush().expect("flush");
+    assert!(
+        client.until(Duration::from_secs(2), |c| {
+            c.conn
+                .query_pointer(c.root)
+                .expect("query pointer")
+                .reply()
+                .expect("query pointer")
+                .mask
+                .contains(xproto::KeyButMask::MOD1)
+        }),
+        "Alt_L did not set Mod1"
+    );
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::KEY_PRESS_EVENT,
+            tab,
+            x11rb::CURRENT_TIME,
+            client.root,
+            0,
+            0,
+            0,
+        )
+        .expect("tab press");
+    client.conn.flush().expect("flush");
+
+    // Wait until the WM has opened the Alt-Tab overlay and grabbed input before finishing.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let reply = observer
+            .grab_pointer(
+                false,
+                client.root,
+                EventMask::NO_EVENT,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .expect("probe grab")
+            .reply()
+            .expect("probe grab");
+        if reply.status == xproto::GrabStatus::ALREADY_GRABBED {
+            break;
+        }
+        let _ = observer.ungrab_pointer(x11rb::CURRENT_TIME);
+        let _ = observer.flush();
+        assert!(Instant::now() < deadline, "Alt-Tab overlay did not grab input");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::KEY_RELEASE_EVENT,
+            tab,
+            x11rb::CURRENT_TIME,
+            client.root,
+            0,
+            0,
+            0,
+        )
+        .expect("tab release");
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::KEY_PRESS_EVENT,
+            ret,
+            x11rb::CURRENT_TIME,
+            client.root,
+            0,
+            0,
+            0,
+        )
+        .expect("return press");
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::KEY_RELEASE_EVENT,
+            ret,
+            x11rb::CURRENT_TIME,
+            client.root,
+            0,
+            0,
+            0,
+        )
+        .expect("return release");
+    client
+        .conn
+        .xtest_fake_input(
+            xproto::KEY_RELEASE_EVENT,
+            alt,
+            x11rb::CURRENT_TIME,
+            client.root,
+            0,
+            0,
+            0,
+        )
+        .expect("alt release");
+    client.conn.flush().expect("flush");
+}
+
+fn stacked_above(client: &Client, upper: Window, lower: Window) -> bool {
+    let upper_frame = client.frame_window(upper);
+    let lower_frame = client.frame_window(lower);
+    let tree = client
+        .conn
+        .query_tree(client.root)
+        .expect("query_tree")
+        .reply()
+        .expect("query_tree");
+    let upper_pos = tree.children.iter().position(|w| *w == upper_frame);
+    let lower_pos = tree.children.iter().position(|w| *w == lower_frame);
+    matches!((upper_pos, lower_pos), (Some(u), Some(l)) if u > l)
+}
+
+#[test]
+fn follow_mouse_focuses_on_enter_without_raising_when_raise_on_focus_is_false() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let config = selkies_wm::config::Config {
+        follow_mouse: true,
+        raise_on_focus: false,
+        ..selkies_wm::config::Config::default()
+    };
+    let manager = start_manager_with_config(&display, &client, config);
+
+    let first = client.map_unflushed("first", Some((40, 40)), 600, 400);
+    client.conn.flush().expect("flush");
+    client.holds_focus(first, "first window");
+
+    let second = client.map_unflushed("second", Some((220, 120)), 400, 300);
+    client.conn.flush().expect("flush");
+    client.holds_focus(second, "second window");
+    assert!(stacked_above(&client, second, first));
+
+    // Move onto an uncovered region of `first` without clicking.
+    let spot = client.uncovered(first, second);
+    move_pointer(&client, spot.0, spot.1);
+    client.holds_focus(first, "first window after hover");
+    assert!(
+        stacked_above(&client, second, first),
+        "hover-focus must not raise `first` above `second` when raise_on_focus is false"
+    );
+
+    manager.stop();
+}
+
+#[test]
+fn follow_mouse_ignores_ungrab_and_stationary_motion_after_alt_tab() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let (observer, _) = x11rb::connect(Some(&display)).expect("connect observer");
+    let config = selkies_wm::config::Config {
+        follow_mouse: true,
+        raise_on_focus: false,
+        ..selkies_wm::config::Config::default()
+    };
+    let manager = start_manager_with_config(&display, &client, config);
+
+    let first = client.map_unflushed("first", Some((40, 40)), 360, 300);
+    let second = client.map_unflushed("second", Some((460, 40)), 360, 300);
+    client.conn.flush().expect("flush");
+    client.holds_focus(second, "second window");
+
+    let (fx, fy, _, _) = client.frame(first);
+    move_pointer(&client, fx + 120, fy + 120);
+    client.holds_focus(first, "first window hovered");
+
+    // Alt-Tab switches to `second` and ungrabs the pointer over stationary `first`.
+    send_alt_tab(&client, &observer);
+    client.holds_focus(second, "second window after Alt-Tab");
+
+    // EnterNotify(UNGRAB) and moving slightly inside `first` must not yank focus back.
+    move_pointer(&client, fx + 125, fy + 125);
+    assert!(
+        !client.until(Duration::from_millis(300), |c| c.active() != Some(second)
+            || c.input_focus() != second),
+        "stationary pointer over `first` stole focus back from `second`"
+    );
+
+    // Moving onto root and back onto `first` triggers an edge transition to `first`.
+    move_pointer(&client, 430, 500);
+    assert_eq!(client.active(), Some(second));
+    move_pointer(&client, fx + 120, fy + 120);
+    client.holds_focus(first, "first window re-entered from root");
+
+    manager.stop();
+}
+
+#[test]
+fn follow_mouse_globally_active_take_focus_preserves_stack_order() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let config = selkies_wm::config::Config {
+        follow_mouse: true,
+        raise_on_focus: false,
+        ..selkies_wm::config::Config::default()
+    };
+    let manager = start_manager_with_config(&display, &client, config);
+
+    let bottom = client.create_toplevel("bottom", Some((40, 40)), 600, 400);
+    client.set_input_hint(bottom, false);
+    client.conn.map_window(bottom).expect("map bottom");
+    client.conn.flush().expect("flush");
+    client.holds_focus(bottom, "bottom globally-active window");
+
+    let top = client.map_unflushed("top", Some((220, 120)), 400, 300);
+    client.conn.flush().expect("flush");
+    client.holds_focus(top, "top window");
+    assert!(stacked_above(&client, top, bottom));
+
+    let spot = client.uncovered(bottom, top);
+    move_pointer(&client, spot.0, spot.1);
+    client.holds_focus(bottom, "bottom window after hover WM_TAKE_FOCUS");
+    assert!(
+        stacked_above(&client, top, bottom),
+        "WM_TAKE_FOCUS confirmation after hover must not raise `bottom` above `top`"
+    );
 
     manager.stop();
 }

@@ -220,6 +220,16 @@ pub fn desktop_values() -> HashMap<String, String> {
     )
 }
 
+/// The desktop's settings from the system directories and environment alone, passing over the
+/// user's own file (used when a locked-down policy ignores user configuration).
+pub fn system_desktop_values() -> HashMap<String, String> {
+    layered_values(
+        &crate::dirs::config_dirs(),
+        std::path::Path::new(""),
+        std::env::vars(),
+    )
+}
+
 /// The desktop's settings from the system directories (the first winning), the user's file
 /// over them, and the `SELKIES_DESKTOP_<KEY>` variables over both, as [`desktop_values`] reads
 /// them.
@@ -590,11 +600,15 @@ mod tests {
         let user = root.join("user-config");
         std::fs::write(&user, "favorites = b.desktop\nsettings = true\n").unwrap();
         let env = vec![("SELKIES_DESKTOP_SETTINGS".to_string(), "false".to_string())];
-        let values = layered_values(&[first, second], &user, env.into_iter());
+        let values = layered_values(&[first.clone(), second.clone()], &user, env.into_iter());
         assert_eq!(values["terminals"], "false");
         assert_eq!(values["run_command"], "false");
         assert_eq!(values["favorites"], "b.desktop");
         assert_eq!(values["settings"], "false");
+
+        let system_only = layered_values(&[first, second], std::path::Path::new(""), std::iter::empty());
+        assert_eq!(system_only["favorites"], "a.desktop");
+        assert_eq!(system_only["settings"], "false");
     }
 
     /// The window style keys parse as the shell's settings page writes them, out-of-range values

@@ -140,11 +140,14 @@ pub struct ThemeWatch {
     path: PathBuf,
     seen: Option<SystemTime>,
     checked: Instant,
+    locks_user_files: bool,
     pub look: Look,
     /// The icon theme the desktop names, for the frames' and menus' icons.
     pub icon_theme: Option<String>,
     /// The number of virtual desktops the desktop's `desktops` setting names.
     pub desktops: Option<u32>,
+    /// Whether the desktop's `follow_mouse` setting enables focus-follows-mouse.
+    pub follow_mouse: Option<bool>,
     /// Whether the desktop's colors follow the browser's light or dark scheme
     /// ([`selkies_draw::appearance::follows_browser`]).
     pub follows_browser: bool,
@@ -153,16 +156,24 @@ pub struct ThemeWatch {
 impl ThemeWatch {
     /// Read the shell's settings now and remember the file's time.
     pub fn new() -> ThemeWatch {
+        ThemeWatch::for_policy(false)
+    }
+
+    /// Read the desktop's settings, passing over the user's own file when `locks_user_files`
+    /// is true.
+    pub fn for_policy(locks_user_files: bool) -> ThemeWatch {
         let path = style::desktop_config_file();
-        let seen = modified(&path);
-        let values = style::desktop_values();
+        let seen = (!locks_user_files).then(|| modified(&path)).flatten();
+        let values = read_values(locks_user_files);
         ThemeWatch {
             path,
             seen,
             checked: Instant::now(),
+            locks_user_files,
             look: Look::from_values(&values),
             icon_theme: icon_theme(&values),
             desktops: desktops(&values),
+            follow_mouse: follow_mouse(&values),
             follows_browser: selkies_draw::appearance::follows_browser(&values),
         }
     }
@@ -174,23 +185,33 @@ impl ThemeWatch {
             return false;
         }
         self.checked = now;
+        if self.locks_user_files {
+            return false;
+        }
         let modified = modified(&self.path);
         if modified == self.seen {
             return false;
         }
         self.seen = modified;
-        let values = style::desktop_values();
-        let look = Look::from_values(&values);
-        let icon_theme = icon_theme(&values);
-        let desktops = desktops(&values);
-        let follows_browser = selkies_draw::appearance::follows_browser(&values);
+        self.apply_values(&read_values(self.locks_user_files))
+    }
+
+    /// Apply parsed `key = value` desktop settings directly (also used by tests).
+    pub fn apply_values(&mut self, values: &HashMap<String, String>) -> bool {
+        let look = Look::from_values(values);
+        let icon_theme = icon_theme(values);
+        let desktops = desktops(values);
+        let follow_mouse = follow_mouse(values);
+        let follows_browser = selkies_draw::appearance::follows_browser(values);
         let changed = look != self.look
             || icon_theme != self.icon_theme
             || desktops != self.desktops
+            || follow_mouse != self.follow_mouse
             || follows_browser != self.follows_browser;
         self.look = look;
         self.icon_theme = icon_theme;
         self.desktops = desktops;
+        self.follow_mouse = follow_mouse;
         self.follows_browser = follows_browser;
         changed
     }
@@ -207,6 +228,14 @@ impl Default for ThemeWatch {
     }
 }
 
+fn read_values(locks_user_files: bool) -> HashMap<String, String> {
+    if locks_user_files {
+        style::system_desktop_values()
+    } else {
+        style::desktop_values()
+    }
+}
+
 fn modified(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -217,6 +246,15 @@ fn desktops(values: &HashMap<String, String>) -> Option<u32> {
         .get("desktops")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| *n >= 1)
+}
+
+/// The `follow_mouse` setting as a boolean, `None` where it is missing or malformed.
+fn follow_mouse(values: &HashMap<String, String>) -> Option<bool> {
+    match values.get("follow_mouse").map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if ["true", "yes", "1", "on"].contains(&v.as_str()) => Some(true),
+        Some(v) if ["false", "no", "0", "off"].contains(&v.as_str()) => Some(false),
+        _ => None,
+    }
 }
 
 fn icon_theme(values: &HashMap<String, String>) -> Option<String> {
@@ -246,5 +284,38 @@ mod tests {
             palette.title_shade(Surface::Gradient, true, 0.0),
             palette.title_shade(Surface::Gradient, true, 1.0)
         );
+    }
+
+    #[test]
+    fn follow_mouse_parses_and_updates_via_theme_watch() {
+        let mut values = HashMap::new();
+        assert_eq!(follow_mouse(&values), None);
+        for (raw, expected) in [
+            ("true", Some(true)),
+            ("yes", Some(true)),
+            ("1", Some(true)),
+            ("on", Some(true)),
+            ("false", Some(false)),
+            ("no", Some(false)),
+            ("0", Some(false)),
+            ("off", Some(false)),
+            ("maybe", None),
+        ] {
+            values.insert("follow_mouse".to_string(), raw.to_string());
+            assert_eq!(follow_mouse(&values), expected, "raw={raw}");
+        }
+
+        let mut watch = ThemeWatch::for_policy(true);
+        assert!(watch.locks_user_files);
+        assert!(!watch.poll(watch.next_poll()));
+
+        values.insert("follow_mouse".to_string(), "true".to_string());
+        assert!(watch.apply_values(&values));
+        assert_eq!(watch.follow_mouse, Some(true));
+        assert!(!watch.apply_values(&values));
+
+        values.remove("follow_mouse");
+        assert!(watch.apply_values(&values));
+        assert_eq!(watch.follow_mouse, None);
     }
 }

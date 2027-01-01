@@ -392,7 +392,9 @@ fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHand
         shell: String::new(),
         wm: Policy::default(),
     });
-    let manager = selkies_wm::x11::spawn(display, env, control).expect("the manager starts");
+    let manager =
+        selkies_wm::x11::spawn_with_config(display, env, control, selkies_wm::config::Config::default())
+            .expect("the manager starts");
     let check = client.atoms._NET_SUPPORTING_WM_CHECK;
     assert!(
         client.until(Duration::from_secs(10), |c| c.root_window(check).is_some()),
@@ -533,8 +535,9 @@ fn csd_alt_drag_moves_resizes_and_consumes_client_presses() {
     client.fake_motion(click_csd.0, click_csd.1);
     client.fake_button(1, true, click_csd.0, click_csd.1);
     client.fake_button(1, false, click_csd.0, click_csd.1);
-    assert!(client.until(Duration::from_secs(3), |c| c.active() == Some(csd)));
-    assert!(client.stack_index(client.frame_window(csd)) > client.stack_index(client.frame_window(under)));
+    assert!(client.until(Duration::from_secs(3), |c| {
+        c.active() == Some(csd) && c.stack_index(c.frame_window(csd)) > c.stack_index(c.frame_window(under))
+    }));
     client.clear_button_presses();
 
     client.fake_key(alt, true);

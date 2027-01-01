@@ -490,8 +490,28 @@ pub fn spawn(
     env: Arc<Mutex<SessionEnv>>,
     control: Arc<SessionControl>,
 ) -> Result<ManagerHandle, String> {
+    spawn_inner(display, env, control, None)
+}
+
+/// Start the manager on `display` with an explicit configuration (isolated from host config files).
+pub fn spawn_with_config(
+    display: &str,
+    env: Arc<Mutex<SessionEnv>>,
+    control: Arc<SessionControl>,
+    config: crate::config::Config,
+) -> Result<ManagerHandle, String> {
+    spawn_inner(display, env, control, Some(config))
+}
+
+fn spawn_inner(
+    display: &str,
+    env: Arc<Mutex<SessionEnv>>,
+    control: Arc<SessionControl>,
+    config: Option<crate::config::Config>,
+) -> Result<ManagerHandle, String> {
     let running = Arc::new(AtomicBool::new(true));
-    let mut manager = Manager::connect(display, env.clone(), control.clone(), running.clone())?;
+    let mut manager =
+        Manager::connect_with_config(display, env.clone(), control.clone(), running.clone(), config)?;
     manager.shell = Some(ShellSupervisor::new(env, control));
     let (sender, receiver) = mpsc::channel();
     let (wake, woken) = UnixStream::pair().map_err(|e| e.to_string())?;
@@ -615,11 +635,12 @@ fn supported(a: &Atoms) -> Vec<xproto::Atom> {
 }
 
 impl Manager {
-    fn connect(
+    fn connect_with_config(
         display: &str,
         env: Arc<Mutex<SessionEnv>>,
         control: Arc<SessionControl>,
         running: Arc<AtomicBool>,
+        config: Option<crate::config::Config>,
     ) -> Result<Manager, String> {
         let (conn, screen) = RustConnection::connect(Some(display)).map_err(|e| format!("{display}: {e}"))?;
         let screen_info = conn.setup().roots.get(screen).ok_or("no screen")?.clone();
@@ -730,7 +751,10 @@ impl Manager {
         let cursors = load_cursor_handle(&conn, screen);
         conn.flush().map_err(|e| e.to_string())?;
         let launcher = Box::new(crate::session::ShellLauncher::new(env, control));
-        let engine = Engine::new(Backend::X11, launcher);
+        let engine = match config {
+            Some(config) => Engine::with_config(Backend::X11, launcher, config),
+            None => Engine::new(Backend::X11, launcher),
+        };
         let visual = Visual {
             depth: screen_info.root_depth,
             visual: screen_info.root_visual,
@@ -2465,19 +2489,44 @@ impl Manager {
                     under,
                 ));
             }
-            XEvent::EnterNotify(e) | XEvent::LeaveNotify(e) => {
+            XEvent::EnterNotify(e) => {
                 self.last_time = e.time;
-                let under = self.under_at(e.event, e.child);
-                self.dispatch(Event::Pointer(
-                    PointerEvent {
-                        x: f64::from(e.root_x) / f64::from(self.scale),
-                        y: f64::from(e.root_y) / f64::from(self.scale),
-                        kind: PointerKind::Motion,
-                        modifiers: self.keymap.modifiers(e.state.into()),
-                        time: e.time,
-                    },
-                    under,
-                ));
+                // Ignore GRAB/UNGRAB/WHILE_GRABBED crossings (e.g. ending Alt-Tab or replaying a
+                // passive button grab) so stationary-pointer windows do not steal focus back.
+                let buttons_held = e.state.intersects(
+                    xproto::KeyButMask::BUTTON1
+                        | xproto::KeyButMask::BUTTON2
+                        | xproto::KeyButMask::BUTTON3
+                        | xproto::KeyButMask::BUTTON4
+                        | xproto::KeyButMask::BUTTON5,
+                );
+                if e.mode == xproto::NotifyMode::NORMAL && !buttons_held {
+                    let under = self.under_at(e.event, e.child);
+                    self.dispatch(Event::Pointer(
+                        PointerEvent {
+                            x: f64::from(e.root_x) / f64::from(self.scale),
+                            y: f64::from(e.root_y) / f64::from(self.scale),
+                            kind: PointerKind::Motion,
+                            modifiers: self.keymap.modifiers(e.state.into()),
+                            time: e.time,
+                        },
+                        under,
+                    ));
+                }
+            }
+            XEvent::LeaveNotify(e) => {
+                self.last_time = e.time;
+                // Never pass the departed window's `under_at` through `PointerKind::Motion`, or
+                // leaving a window would re-focus it; only clear frame button hover.
+                if e.mode == xproto::NotifyMode::NORMAL
+                    && let Some(id) = self.client_of_window(e.event).and_then(|w| self.id_of(w))
+                {
+                    let mut out = Vec::new();
+                    self.engine.clear_window_hover(id, &mut out);
+                    for command in out {
+                        self.apply(command);
+                    }
+                }
             }
             XEvent::KeyPress(e) => {
                 self.last_time = e.time;
