@@ -1255,6 +1255,26 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn monitor_in_a_sink_name_does_not_create_an_unrelated_default() {
+        install_test_settings();
+        let scenario = Scenario::new();
+        {
+            let mut server = scenario.server.lock();
+            server.add_sink("studio.monitor.mix", None);
+            server.default_sink = Some("studio.monitor.mix".into());
+        }
+        let mut ctl = control(&scenario, "t-monitor-name");
+        assert!(
+            ctl.ensure_capture_sink(Some("studio.monitor.mix.monitor"))
+                .await
+        );
+        let server = scenario.server.lock();
+        assert_eq!(server.default_sink.as_deref(), Some("studio.monitor.mix"));
+        assert_eq!(server.sinks.len(), 1);
+        assert!(server.modules.is_empty());
+    }
+
+    #[tokio::test]
     async fn direct_source_keeps_the_output_and_microphone_provisioning_keeps_it_too() {
         install_test_settings();
         let scenario = Scenario::new();

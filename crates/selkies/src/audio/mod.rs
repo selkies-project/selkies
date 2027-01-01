@@ -107,7 +107,7 @@ pub fn surround_sink_map(channels: i32) -> Option<&'static str> {
 /// The sink whose monitor `audio_device_name` names; `output` when unset.
 pub fn capture_sink_name(audio_device_name: Option<&str>) -> String {
     let trimmed = audio_device_name.unwrap_or("").trim();
-    let name = trimmed.split(".monitor").next().unwrap_or("");
+    let name = trimmed.strip_suffix(".monitor").unwrap_or(trimmed);
     if name.is_empty() {
         DEFAULT_CAPTURE_SINK.to_string()
     } else {
@@ -170,6 +170,14 @@ mod tests {
         assert_eq!(capture_sink_name(None), "output");
         assert_eq!(capture_sink_name(Some(" speakers ")), "speakers");
         assert_eq!(capture_sink_name(Some(".monitor")), "output");
+        assert_eq!(
+            capture_sink_name(Some("studio.monitor.mix.monitor")),
+            "studio.monitor.mix"
+        );
+        assert_eq!(
+            capture_sink_name(Some("studio.monitor.mix")),
+            "studio.monitor.mix"
+        );
     }
 
     #[test]
