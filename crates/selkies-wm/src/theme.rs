@@ -159,11 +159,11 @@ impl ThemeWatch {
         ThemeWatch::for_policy(false)
     }
 
-    /// Read the desktop's settings, passing over the user's own file when `locks_user_files`
-    /// is true.
+    /// Read the desktop's settings, keeping `follow_mouse` restricted to system configuration when
+    /// `locks_user_files` is true.
     pub fn for_policy(locks_user_files: bool) -> ThemeWatch {
         let path = style::desktop_config_file();
-        let seen = (!locks_user_files).then(|| modified(&path)).flatten();
+        let seen = modified(&path);
         let values = read_values(locks_user_files);
         ThemeWatch {
             path,
@@ -178,16 +178,29 @@ impl ThemeWatch {
         }
     }
 
+    /// An empty watch that reads no host configuration files and never reloads on `poll`.
+    pub fn empty() -> ThemeWatch {
+        let empty = HashMap::new();
+        ThemeWatch {
+            path: std::path::PathBuf::new(),
+            seen: None,
+            checked: Instant::now(),
+            locks_user_files: true,
+            look: Look::from_values(&empty),
+            icon_theme: None,
+            desktops: None,
+            follow_mouse: None,
+            follows_browser: selkies_draw::appearance::follows_browser(&empty),
+        }
+    }
+
     /// Whether the file changed since the last look; the look is reloaded when it did. Looks
     /// at the file no more than once a [`POLL`].
     pub fn poll(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.checked) < POLL {
+        if self.path.as_os_str().is_empty() || now.duration_since(self.checked) < POLL {
             return false;
         }
         self.checked = now;
-        if self.locks_user_files {
-            return false;
-        }
         let modified = modified(&self.path);
         if modified == self.seen {
             return false;
@@ -229,11 +242,19 @@ impl Default for ThemeWatch {
 }
 
 fn read_values(locks_user_files: bool) -> HashMap<String, String> {
+    let mut values = style::desktop_values();
     if locks_user_files {
-        style::system_desktop_values()
-    } else {
-        style::desktop_values()
+        let system = style::system_desktop_values();
+        match system.get("follow_mouse") {
+            Some(v) => {
+                values.insert("follow_mouse".to_string(), v.clone());
+            }
+            None => {
+                values.remove("follow_mouse");
+            }
+        }
     }
+    values
 }
 
 fn modified(path: &std::path::Path) -> Option<SystemTime> {

@@ -73,6 +73,9 @@ use crate::xkb::Key;
 use selkies_draw::appearance::FOLLOW_BROWSER;
 use selkies_draw::style::SCHEMES;
 
+/// Settings key for focus-follows-mouse.
+const FOLLOW_MOUSE: &str = "follow_mouse";
+
 /// Width the settings window opens at.
 pub const WIDTH: i32 = 900;
 /// Height the settings window opens at.
@@ -1562,7 +1565,7 @@ fn page_keys(d: &Desktop) -> Vec<&'static str> {
             .chain([FOLLOW_BROWSER])
             .collect(),
         Page::Colors => COLOR_KEYS.iter().copied().chain([FOLLOW_BROWSER]).collect(),
-        Page::Windows => WINDOW_KEYS.iter().copied().chain(["follow_mouse"]).collect(),
+        Page::Windows => WINDOW_KEYS.iter().copied().chain([FOLLOW_MOUSE]).collect(),
         Page::Wallpaper => {
             let mut keys: Vec<&'static str> = WALLPAPER_KEYS.iter().map(|k| wallpaper_key(d, k)).collect();
             if d.settings.monitor.is_none() {
@@ -2883,7 +2886,7 @@ fn build(d: &Desktop, frame: Rect, scroll: f64, view: View) -> Layout {
                 "px",
             );
             groups.group(tr("Focus"));
-            groups.switch(tr("Focus follows mouse"), "follow_mouse", d.config.follow_mouse);
+            groups.switch(tr("Focus follows mouse"), FOLLOW_MOUSE, d.config.follow_mouse);
         }
     }
     groups.finish();
@@ -5741,7 +5744,7 @@ mod tests {
         assert!(!toggle_on.active);
         assert_eq!(
             toggle_on.action,
-            Action::Set(vec![("follow_mouse", "true".to_string())])
+            Action::Set(vec![(FOLLOW_MOUSE, "true".to_string())])
         );
 
         d.config.follow_mouse = true;
@@ -5753,11 +5756,11 @@ mod tests {
         assert!(toggle_off.active);
         assert_eq!(
             toggle_off.action,
-            Action::Set(vec![("follow_mouse", "false".to_string())])
+            Action::Set(vec![(FOLLOW_MOUSE, "false".to_string())])
         );
 
-        assert!(page_keys(&d).contains(&"follow_mouse"));
+        assert!(page_keys(&d).contains(&FOLLOW_MOUSE));
         d.settings.page = Page::Theme;
-        assert!(!page_keys(&d).contains(&"follow_mouse"));
+        assert!(!page_keys(&d).contains(&FOLLOW_MOUSE));
     }
 }

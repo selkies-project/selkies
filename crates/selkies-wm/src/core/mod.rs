@@ -508,10 +508,7 @@ impl Engine {
     /// An engine built with an explicit configuration (for integration tests isolated from
     /// host user config files).
     pub fn with_config(backend: Backend, launcher: Box<dyn Launcher>, config: Config) -> Engine {
-        let mut theme = ThemeWatch::for_policy(config.policy.locks_user_files());
-        theme.desktops = None;
-        theme.follow_mouse = None;
-        Engine::build(backend, launcher, config, theme)
+        Engine::build(backend, launcher, config, ThemeWatch::empty())
     }
 
     fn build(backend: Backend, launcher: Box<dyn Launcher>, config: Config, theme: ThemeWatch) -> Engine {
@@ -1388,11 +1385,12 @@ impl Engine {
             win.focusable = Win::accepts_focus(&info);
         }
         let was = std::mem::replace(&mut win.info, info);
-        let (decoration_changed, parent_changed) = {
+        let (decoration_changed, parent_changed, type_changed) = {
             let win = &self.windows[&id];
             (
                 was.decoration != win.info.decoration || was.window_type != win.info.window_type,
                 was.parent != win.info.parent,
+                was.window_type != win.info.window_type,
             )
         };
         if decoration_changed {
@@ -1400,7 +1398,7 @@ impl Engine {
             self.fit_state(id);
             self.configure(id);
         }
-        if parent_changed {
+        if parent_changed || type_changed {
             self.emit_stack();
         }
         self.render_frame(id);
@@ -1445,11 +1443,17 @@ impl Engine {
         if win.sent == Some((rect, states)) {
             return;
         }
-        let rect_changed = win.sent.is_none_or(|(prev_rect, _)| prev_rect != rect);
+        let stack_relevant_changed = win.sent.is_none_or(|(prev_rect, prev_states)| {
+            prev_rect != rect
+                || prev_states.maximized != states.maximized
+                || prev_states.fullscreen != states.fullscreen
+                || prev_states.minimized != states.minimized
+                || prev_states.hidden != states.hidden
+        });
         win.sent = Some((rect, states));
         self.out.push(Command::Configure { id, rect, states });
-        // A window's layer can follow its rectangle (`stands_in_for_fullscreen`).
-        if rect_changed {
+        // A window's layer can follow its rectangle (`stands_in_for_fullscreen`) or its states.
+        if stack_relevant_changed {
             self.emit_stack();
         }
     }
@@ -3397,6 +3401,11 @@ impl Engine {
                     };
                 }
                 if under.top_layer {
+                    if let Some(id) = self.hovered_window
+                        && !self.frame_rect(id).contains_f64(event.x, event.y)
+                    {
+                        self.hovered_window = None;
+                    }
                     self.clear_hover();
                     self.set_cursor("default");
                     return Verdict::Pass;
@@ -3576,6 +3585,8 @@ impl Engine {
         }
     }
 
+    /// Filter `window` to an eligible sloppy-focus client, excluding hidden, unfocusable,
+    /// desktop, and dock windows.
     fn eligible_hover_target(&self, window: Option<WindowId>) -> Option<WindowId> {
         let id = window?;
         let win = self.win(id)?;
@@ -3585,6 +3596,11 @@ impl Engine {
         .then_some(id)
     }
 
+    /// Update focus on pointer motion when `follow_mouse` is enabled, edge-triggered on
+    /// `hovered_window` changes so Alt-Tab and `top_layer` popup dismissals do not snap focus
+    /// back under a stationary pointer.
+    ///
+    /// Skipped during active menus, Alt-Tab cycles, pointer grabs, and held mouse buttons.
     fn maybe_follow_mouse(&mut self, window: Option<WindowId>) {
         if !self.follow_mouse() {
             self.hovered_window = None;
@@ -8370,5 +8386,108 @@ mod tests {
         );
         assert_eq!(engine.focus, Some(1));
         assert_eq!(engine.hovered_window, None);
+    }
+
+    #[test]
+    fn follow_mouse_top_layer_panel_excursion_clears_hover_for_refocus() {
+        let (mut engine, _) = engine();
+        engine.config.follow_mouse = true;
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        let rect1 = engine.windows[&1].rect;
+        let under1 = Under {
+            window: Some(1),
+            ..Under::default()
+        };
+        let mut out = Vec::new();
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 30.0, f64::from(rect1.y) + 30.0, under1, 40),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.hovered_window, Some(1));
+
+        // Moving onto a top-layer panel outside window 1's frame clears `hovered_window` so
+        // activating window 2 from the taskbar and moving back onto window 1 refocuses window 1.
+        engine.handle(
+            motion_at(
+                100.0,
+                780.0,
+                Under {
+                    window: None,
+                    top_layer: true,
+                    desktop: false,
+                },
+                41,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.hovered_window, None);
+
+        engine.handle(
+            Event::Request {
+                id: 2,
+                request: Request::Activate,
+            },
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 30.0, f64::from(rect1.y) + 30.0, under1, 42),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+    }
+
+    #[test]
+    fn configure_to_emits_stack_when_maximized_changes_without_rect_change() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        let mut out = Vec::new();
+        let mut dock = info(2);
+        dock.window_type = WindowType::Dock;
+        dock.decoration = pixelflux::wm::Decoration::None;
+        engine.handle(Event::Added(dock), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 1280, h: 40 },
+            },
+            &mut out,
+        );
+
+        let mut w1 = info(1);
+        w1.decoration = pixelflux::wm::Decoration::None;
+        engine.handle(Event::Added(w1), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 1,
+                size: Size { w: 1280, h: 800 },
+            },
+            &mut out,
+        );
+        engine.set_rect(
+            1,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1280,
+                h: 800,
+            },
+        );
+        engine.set_focus(Some(1));
+        assert!(engine.stands_in_for_fullscreen(&engine.windows[&1]));
+        assert_eq!(engine.ordered_stack(), vec![2, 1]);
+
+        engine.out.clear();
+        engine.set_maximized(1, true);
+        assert!(
+            engine
+                .out
+                .iter()
+                .any(|c| matches!(c, Command::Stack(order) if *order == vec![1, 2])),
+            "maximizing a borderless output-sized window must re-emit Command::Stack"
+        );
     }
 }

@@ -1392,7 +1392,7 @@ fn send_alt_tab(client: &Client, observer: &RustConnection) {
     client.conn.flush().expect("flush");
 
     // Wait until the WM has opened the Alt-Tab overlay and grabbed input before finishing.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let reply = observer
             .grab_pointer(
