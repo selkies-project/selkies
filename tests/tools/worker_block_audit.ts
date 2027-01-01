@@ -11,8 +11,8 @@
  * The gate opens on an enforced `worker-src` violation of a `blob:` or `data:`
  * URL alone: not on a report-only policy, another directive, or another
  * scheme. The bridge keeps every path it had while the gate is shut: its
- * buffers are handed to the worker, and a worker whose own script fails is
- * left as it is, its request unanswered as before. With the gate open, a
+ * buffers are handed to the worker, and a worker whose own script fails
+ * rejects its pending requests so the next can start a new worker. With the gate open, a
  * bridge made afterwards never starts a worker and answers on the page, and a
  * clipboard worker the policy refuses first rejects what it was asked and
  * answers the next request on the page, a multipart download included,
@@ -127,7 +127,7 @@ let refusing = doc;
 const { createClipboardCodec } = freshModule<CodecModule>(await import(new URL('clipboard-codec.ts', LIB).href), ['createClipboardCodec']);
 
 /** How a stand-in clipboard worker behaves. */
-type Behavior = 'answers' | 'faults' | 'refused' | 'refusedLate';
+type Behavior = 'answers' | 'faults' | 'answersThenFaults' | 'refused' | 'refusedLate';
 
 /** One message the bridge posted to its worker. */
 interface Posted {
@@ -173,7 +173,10 @@ class StandInWorker implements StandIn<Worker> {
         if (!isRequest(message)) throw new Error('the bridge posted no request');
         const handed = Array.isArray(transfer) ? transfer : transfer?.transfer ?? [];
         this.posted.push({ action: message.action, transferred: handed.length });
-        if (this.behavior === 'answers') this.codec(message);
+        if (this.behavior === 'answers' || (this.behavior === 'answersThenFaults' && this.posted.length === 1)) this.codec(message);
+        else if (this.behavior === 'answersThenFaults' && this.posted.length === 2) {
+            setTimeout(() => { if (this.onerror) this.onerror({ message: 'Uncaught Error: stand-in' }); }, 0);
+        }
     }
     terminate(): void {
         this.terminated = true;
@@ -226,9 +229,28 @@ let workerDigest: number | undefined;
     await ticks();
     const got = await asked;
     const w = started.at(-1);
-    check("with workers allowed, a worker whose own script fails is kept and nothing moves to the page",
-        started.length === count + 1 && bridge.worker !== null && w?.terminated === false && bridge.onPage === null && got.state === 'pending',
+    check("with workers allowed, a worker whose own script fails rejects its pending request",
+        started.length === count + 1 && bridge.worker === null && w?.terminated === true && bridge.onPage === null && got.state === 'rejected',
         { got, terminated: w?.terminated, onPage: bridge.onPage !== null });
+    behavior = 'answers';
+    const retry = await outcome(bridge.encodeText('hi there'));
+    check('the next clipboard operation starts a new worker',
+        started.length === count + 2 && retry.value?.result === B64 && bridge.onPage === null, retry);
+}
+
+{
+    behavior = 'answersThenFaults';
+    const bridge: ClipboardWorkerBridge = new Bridge();
+    const first = await outcome(bridge.encodeText('hi there'));
+    const second = outcome(bridge.encodeText('second'));
+    const third = outcome(bridge.encodeText('third'));
+    const [a, b] = await Promise.all([second, third]);
+    const w = started.at(-1);
+    check('a worker that fails after answering rejects every outstanding request',
+        first.value?.result === B64 && a.state === 'rejected' && b.state === 'rejected' && w?.terminated === true, { a, b });
+    behavior = 'answers';
+    const retry = await outcome(bridge.encodeText('hi there'));
+    check('a later operation uses a fresh worker after that failure', retry.value?.result === B64, retry);
 }
 
 {

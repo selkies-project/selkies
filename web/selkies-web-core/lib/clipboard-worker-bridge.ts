@@ -28,7 +28,8 @@ export type { ClipboardDigest, DecodedClipboard, EncodedClipboard, WorkerResult 
  * page's policy refuses workers (`workersBlocked`), the same codec
  * (`lib/clipboard-codec.ts`) answers on the page instead; a request made of a
  * worker the policy then refuses is rejected, since a buffer it handed over
- * is gone, and the next one is answered on the page.
+ * is gone, and the next one is answered on the page. A worker that fails on
+ * its own rejects its pending requests and is replaced on the next request.
  */
 /** A request to the worker, less the id the bridge gives it. */
 interface BridgeRequest {
@@ -76,13 +77,15 @@ export class ClipboardWorkerBridge {
         };
         worker.onerror = (): void => {
             setTimeout((): void => {
-                if (answered || this.worker !== worker || !workersBlocked()) return;
+                if (this.worker !== worker) return;
                 worker.terminate();
                 this.worker = null;
-                this.runOnPage();
+                const refused = !answered && workersBlocked();
+                if (refused) this.runOnPage();
                 const pending = Array.from(this.callbacks.values());
                 this.callbacks.clear();
-                for (const { reject } of pending) reject(new Error("the page's Content-Security-Policy refused the clipboard worker"));
+                const reason = refused ? "the page's Content-Security-Policy refused the clipboard worker" : 'the clipboard worker failed';
+                for (const { reject } of pending) reject(new Error(reason));
             }, 0);
         };
         this.worker = worker;
