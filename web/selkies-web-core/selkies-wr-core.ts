@@ -555,6 +555,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let startPolicyApplied = false;
 	let isMicrophoneActive = false;
 	let microphoneStarting = false;
+	/** Which of the microphone's toggles and device switches is the latest; an older one changes nothing. */
 	let microphoneAttempt = 0;
 	let isWebcamActive = false;
 	let webcamBusy = false;
@@ -2335,6 +2336,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (on && microphoneStarting) return;
 		microphoneStarting = on;
 		const attempt = ++microphoneAttempt;
+		if (!on) isMicrophoneActive = false;
 		webrtc!.setMicrophone(on, preferredInputDeviceId).then((started: boolean | null | undefined): void => {
 			if (attempt !== microphoneAttempt) return;
 			microphoneStarting = false;
@@ -2718,9 +2720,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				} else if (message.context === 'input' && message.deviceId) {
 					preferredInputDeviceId = message.deviceId;
 					if (isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
-						webrtc.setMicrophone(false).then((): Promise<boolean | null | undefined> =>
-							webrtc!.setMicrophone(true, preferredInputDeviceId)
-						).catch((e: unknown): void => {
+						const attempt = ++microphoneAttempt;
+						webrtc.setMicrophone(false).then((): Promise<boolean | null | undefined> | undefined => {
+							if (attempt !== microphoneAttempt) return undefined;
+							return webrtc!.setMicrophone(true, preferredInputDeviceId);
+						}).catch((e: unknown): void => {
+							if (attempt !== microphoneAttempt) return;
 							console.error('Microphone device switch failed:', e);
 							isMicrophoneActive = false;
 							postSidebarButtonUpdate();
