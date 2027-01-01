@@ -2278,7 +2278,8 @@ impl AppState {
     /// output-local, so layers are hit-tested with the point local to the output under it. Whatever is found is then resolved to the subsurface of its tree that
     /// takes input at the point ([`FocusTarget::under_point`]): a subsurface takes pointer events
     /// on its own surface too, and handed to the surface below it, a click on a browser's bubble
-    /// lands on the page under the bubble.
+    /// lands on the page under the bubble. A nested KWin is the exception
+    /// ([`Self::is_nested_kwin`]).
     ///
     /// While an X11 popup menu is open, the pointer is that menu's wherever it is, outside the
     /// menu too: an X11 client grabs the pointer for its menu and closes the menu on a click
@@ -2353,7 +2354,40 @@ impl AppState {
                 false => None,
             })
             .or_else(|| layer_hit(&[Layer::Bottom, Layer::Background]));
-        found.map(|(target, origin)| target.under_point(origin, p))
+        found.map(|(target, origin)| {
+            if target.wl_surface().is_some_and(|s| self.is_nested_kwin(&s)) {
+                (target, origin)
+            } else {
+                target.under_point(origin, p)
+            }
+        })
+    }
+
+    /// Whether `surface` is a nested KWin's, which takes every pointer event on its window's own
+    /// surface.
+    ///
+    /// KWin shows windows on subsurfaces that take input and adds the position it gave one last
+    /// to the events there, while an event already on its way is local to the position this
+    /// compositor has applied. The pointer would jump by the difference whenever a subsurface
+    /// moves; the window's own surface never does. A KWin that leaves its subsurfaces out of the
+    /// input region gets the same events either way.
+    ///
+    /// KWin sets no app id and translates its title, so the connected process names it, read once
+    /// per client.
+    fn is_nested_kwin(&self, surface: &WlSurface) -> bool {
+        let Some(client) = surface.client() else {
+            return false;
+        };
+        let Some(data) = client.get_data::<ClientState>() else {
+            return false;
+        };
+        *data.nested_kwin.get_or_init(|| {
+            client
+                .get_credentials(&self.dh)
+                .ok()
+                .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
+                .is_some_and(|comm| names_kwin(&comm))
+        })
     }
 
     /// The topmost X11 override-redirect window whose input region holds the point, with where
@@ -5288,7 +5322,16 @@ impl Dispatch<ZwpVirtualKeyboardV1, PfVirtualKeyboard> for AppState {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Whether the client is a nested KWin, read when the pointer is first over it.
+    nested_kwin: std::sync::OnceLock<bool>,
 }
+
+/// Whether a process name as `/proc/<pid>/comm` has it is KWin's Wayland compositor, also behind
+/// the wrapper NixOS puts around it (`.kwin_wayland-wrapped`, cut to 15 bytes).
+fn names_kwin(comm: &str) -> bool {
+    matches!(comm.trim_end(), "kwin_wayland" | ".kwin_wayland-w")
+}
+
 /// Client lifecycle hooks; connect and disconnect need no bookkeeping here.
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
@@ -5309,6 +5352,21 @@ pub(crate) fn rgba_readback_stride(buf_len: usize, height: usize, width: usize) 
         return row;
     }
     (buf_len / height).max(row)
+}
+
+/// Which processes are taken for a nested KWin.
+#[cfg(test)]
+mod nested_kwin_tests {
+    use super::names_kwin;
+
+    #[test]
+    fn a_nested_kwin_is_known_by_its_whole_process_name() {
+        assert!(names_kwin("kwin_wayland\n"));
+        assert!(names_kwin(".kwin_wayland-w\n"));
+        for other in ["", "kwin_x11\n", "kwin_wayland_wr\n", "firefox\n"] {
+            assert!(!names_kwin(other), "{other:?}");
+        }
+    }
 }
 
 #[cfg(test)]
