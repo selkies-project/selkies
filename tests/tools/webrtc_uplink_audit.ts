@@ -299,7 +299,7 @@ function input(client: Client, refused: string[]) {
   const webrtc = { setMicrophone: (): Promise<boolean | null> => new Promise((resolve) => { resolutions.push(resolve); }) };
   const nothing = (): void => {};
   const build: unknown = vm.runInThisContext(`(webrtc, postSidebarButtonUpdate, isCaptureRefusal, console) => {
-    let microphoneAttempt = 0, isMicrophoneActive = false, micDemandRefused = false, preferredInputDeviceId = null;
+    let microphoneAttempt = 0, microphoneStarting = false, isMicrophoneActive = false, micDemandRefused = false, preferredInputDeviceId = null;
     ${declaration(source, 'setMicrophone')}
     return { setMicrophone, active: () => isMicrophoneActive };
   }`);
@@ -319,6 +319,36 @@ function input(client: Client, refused: string[]) {
   resolutions[1](true);
   await new Promise((resolve) => { setImmediate(resolve); });
   check('an older microphone toggle cannot overwrite the latest dashboard state', handler.active());
+}
+
+{
+  const source = readSource(join(WEB, 'selkies-wr-core.ts'));
+  let reject: () => void = () => {};
+  let calls = 0;
+  const webrtc = { setMicrophone: (): Promise<boolean> => {
+    calls++;
+    return new Promise((_resolve, fail) => { reject = () => fail(new Error('denied')); });
+  } };
+  const nothing = (): void => {};
+  const build: unknown = vm.runInThisContext(`(webrtc, postSidebarButtonUpdate, console) => {
+    let microphoneAttempt = 0, microphoneSwitchGeneration = 0, microphoneStarting = false;
+    let isMicrophoneActive = false, micDemandRefused = false, preferredInputDeviceId = null;
+    const isCaptureRefusal = () => true;
+    ${declaration(source, 'setMicrophone')}
+    return { setMicrophone, state: () => [isMicrophoneActive, micDemandRefused] };
+  }`);
+  if (typeof build !== 'function') throw new Error('microphone handler did not build');
+  const handler: unknown = Reflect.apply(build, undefined, [webrtc, nothing, { error: nothing }]);
+  /** Narrows the handlers built from the dashboard source. */
+  function isHandler(value: unknown): value is { setMicrophone(on: boolean, asked: boolean): void; state(): boolean[] } {
+    return !!value && typeof value === 'object' && 'setMicrophone' in value && typeof value.setMicrophone === 'function' && 'state' in value && typeof value.state === 'function';
+  }
+  if (!isHandler(handler)) throw new Error('invalid microphone handler');
+  handler.setMicrophone(true, true);
+  handler.setMicrophone(true, true);
+  reject();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  check('a duplicate enable preserves a pending refusal', calls === 1 && isDeepStrictEqual(handler.state(), [false, true]), handler.state());
 }
 
 console.log(`[webrtc-uplink] ${failed ? 'FAILED' : 'OK'}`);
