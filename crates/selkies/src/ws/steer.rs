@@ -72,8 +72,10 @@ pub struct SteerTick {
 /// climbs `START_STEP` a second. A clean tick outside a hold raises by `STEP` a second, returning a target a stall
 /// or a slower moment cut to the configured one in seconds, but no further than the last
 /// capacity while it stands under `NEAR` of it, and by `STEP_NEAR` a second from there, where
-/// the climb probes the path's own rate rather than overshooting it; a path delivering clear past the capacity forgets
-/// it; a tick that offered under `APP_LIMITED`, or measured no offer, stops its step at the
+/// the climb probes the path's own rate rather than overshooting it; a path delivering clear past
+/// the capacity forgets it, and the climb goes on to the most a backoff of the last `KNOWN_S`
+/// measured, which it nears the same way: a dip's own capacity says nothing of the path once the
+/// dip is over; a tick that offered under `APP_LIMITED`, or measured no offer, stops its step at the
 /// capacity (or the current target where none is known), and so does a tick the transport's
 /// pacer dropped video in (`pacer_dropped`): the path was not asked to carry what the pacer
 /// dropped, so a clean reading of the rest shows no room for more. A second such tick within
@@ -146,6 +148,12 @@ pub struct SteerTick {
 /// wall takes it for the wall, a narrower path's. A restore after a stall, a landing, and a floor
 /// the transport moved (`forget_wall`) end the wall, and another flow's queue holds it off
 /// (`share_path`).
+///
+/// A path whose rate swings, a crowded Wi-Fi, gives cuts that agree on no wall, and a climb after
+/// each runs into the next swing. Two cuts within `SWING_S` whose deliveries lie more than
+/// `MARK_BAND` apart hold the climb ([`Swing`]) at `WALL_CAP` of the lesser, or of half the greater
+/// where that is more, so that one deep dip does not hold a wide path down, for `CAP_WAIT_S`,
+/// doubling to `SWING_WAIT_MAX_S` while the climbs past it keep ending in cuts.
 #[derive(Clone, Debug, Default)]
 pub struct CongestionSteer {
     pub strikes: u32,
@@ -166,6 +174,9 @@ pub struct CongestionSteer {
     pub limited: bool,
     /// Whether the still screen's probe after a landing's reading is still to be skipped.
     probe_owed: bool,
+    /// The most a queue backoff measured the path delivering, and when: what a climb out of a
+    /// dip nears with care (`KNOWN_S`).
+    known_kbps: Option<(f64, f64)>,
     cruise_kbps: Option<f64>,
     drain_until: f64,
     tick_at: Option<f64>,
@@ -215,6 +226,22 @@ pub struct CongestionSteer {
     /// Another flow's queue raising the path's own delay, and the climb back after it
     /// (`share_path`).
     shared: Option<Shared>,
+    /// What the last cuts read of a path whose rate swings.
+    swing: Option<Swing>,
+}
+
+/// The cuts of a path in one run, none more than `SWING_S` after the one before or its hold.
+#[derive(Clone, Copy, Debug)]
+struct Swing {
+    /// The least and the most the cuts of the last `SWING_S` read the path delivering, in kbps,
+    /// and when: a path that dipped once is not held for as long as it is cut.
+    low: (f64, f64),
+    high: (f64, f64),
+    /// What the last cut read and when, and until when the climb is held and for how long it was:
+    /// the run is over `SWING_S` past the later of the two.
+    last: (f64, f64),
+    until: f64,
+    wait_s: f64,
 }
 
 /// What the stream carried before another flow's queue raised the path's own delay, in kbps,
@@ -267,6 +294,7 @@ impl CongestionSteer {
     pub const DRAIN_FLOOR: f64 = 0.5;
     pub const SETTLE_S: f64 = 0.5;
     pub const NARROWED: f64 = 0.6;
+    pub const KNOWN_S: f64 = 60.0;
     pub const APP_LIMITED: f64 = 0.5;
     pub const APP_LIMITED_DELIVERED: f64 = 0.8;
     pub const PROBE_STEP: f64 = 1.3;
@@ -301,6 +329,10 @@ impl CongestionSteer {
     /// How many times a raised ceiling the path's burst delivery holds before a stream takes it
     /// at once (`raised_kbps`).
     pub const RAISE_ROOM: f64 = 2.0;
+    /// How long after a cut, or the hold it began, another is of the same run of a swinging path.
+    pub const SWING_S: f64 = 30.0;
+    /// The longest such a hold: a path that stopped swinging is climbed again after it.
+    pub const SWING_WAIT_MAX_S: f64 = 24.0;
 
     /// Whether the stream is held to its target past what its encoder meets it by (over WebRTC
     /// the bridge's budget, `PipelineBridge::set_budget`): until the path has carried it
@@ -329,6 +361,71 @@ impl CongestionSteer {
 
     /// The next target in kbps for one tick.
     pub fn target(&mut self, tick: SteerTick) -> f64 {
+        let (current, now) = (tick.current, tick.now);
+        let sent_bps = tick.acked_offered_bps.or(tick.offered_bps);
+        let target = self.steer(tick);
+        if target < current {
+            // A stall's cut is restored, and a queue under a stream the path carried whole is
+            // another's, as is one while another flow raises the path's delay (`share_path`): none
+            // reads the path's rate.
+            let read = self.capacity_kbps.filter(|_| {
+                self.capacity_at == now && self.restore_kbps.is_none() && self.shared.is_none()
+            });
+            if let Some(kbps) = read.filter(|k| sent_bps.is_none_or(|sent| sent > k * 1_000.0)) {
+                self.note_cut(kbps, now);
+            }
+            return target;
+        }
+        match self.swing_kbps(now) {
+            // The rate a stall cut is none the climb found.
+            Some(held) if !self.restored => target.min(held.max(current)),
+            _ => target,
+        }
+    }
+
+    /// Take a cut that read the path delivering `kbps` into the run it is of.
+    fn note_cut(&mut self, kbps: f64, now: f64) {
+        let Some(swing) = self
+            .swing
+            .as_mut()
+            .filter(|s| now - s.until.max(s.last.1) <= Self::SWING_S)
+        else {
+            self.swing = Some(Swing {
+                low: (kbps, now),
+                high: (kbps, now),
+                last: (kbps, now),
+                until: now,
+                wait_s: 0.0,
+            });
+            return;
+        };
+        for (kbps, at) in [std::mem::replace(&mut swing.last, (kbps, now)), (kbps, now)] {
+            let old = |read: (f64, f64)| now - read.1 > Self::SWING_S;
+            if old((kbps, at)) {
+                continue;
+            }
+            if kbps <= swing.low.0 || old(swing.low) {
+                swing.low = (kbps, at);
+            }
+            if kbps >= swing.high.0 || old(swing.high) {
+                swing.high = (kbps, at);
+            }
+        }
+        // A cut within the hold is no climb that failed.
+        if swing.low.0 < swing.high.0 * (1.0 - Self::MARK_BAND) && now >= swing.until {
+            swing.wait_s = (swing.wait_s * 2.0).clamp(Self::CAP_WAIT_S, Self::SWING_WAIT_MAX_S);
+            swing.until = now + swing.wait_s;
+        }
+    }
+
+    /// The rate a swinging path holds the climb at, while it does.
+    pub fn swing_kbps(&self, now: f64) -> Option<f64> {
+        self.swing
+            .filter(|swing| now < swing.until)
+            .map(|swing| swing.low.0.max(swing.high.0 / 2.0) * Self::WALL_CAP)
+    }
+
+    fn steer(&mut self, tick: SteerTick) -> f64 {
         let SteerTick {
             current,
             ceiling,
@@ -386,6 +483,7 @@ impl CongestionSteer {
             self.cruise_kbps = None;
             self.capacity_kbps = None;
             self.forget_wall();
+            self.known_kbps = None;
             self.hold_until = now;
             self.drain_until = now;
             self.strikes = 0;
@@ -535,7 +633,14 @@ impl CongestionSteer {
         {
             self.capacity_kbps = None;
         }
-        let mut raised = match self.capacity_kbps {
+        if self
+            .known_kbps
+            .is_some_and(|(known, at)| delivered * Self::NEAR > known || now - at > Self::KNOWN_S)
+        {
+            self.known_kbps = None;
+        }
+        let known = self.known_kbps.map(|(known, _)| known);
+        let mut raised = match self.capacity_kbps.or(known) {
             Some(capacity) if current < capacity * Self::NEAR => {
                 let step = if self.widened {
                     Self::START_STEP
@@ -795,6 +900,8 @@ impl CongestionSteer {
     /// carries past it.
     pub fn raise_ceiling(&mut self, now: f64) {
         self.forget_wall();
+        self.swing = None;
+        self.known_kbps = None;
         self.capacity_kbps = None;
         self.cruise_kbps = None;
         self.restore_kbps = None;
@@ -815,6 +922,7 @@ impl CongestionSteer {
     /// the climb to it, and a still screen's padding, ask the path to sustain it.
     pub fn widen(&mut self, kbps: f64, now: f64) {
         self.forget_wall();
+        self.known_kbps = None;
         self.landed_until = 0.0;
         self.landed_cap = None;
         self.cap_probing = false;
@@ -1090,6 +1198,10 @@ impl CongestionSteer {
         }
         self.capacity_kbps = Some(delivered_kbps);
         self.capacity_at = now;
+        self.known_kbps = self
+            .known_kbps
+            .filter(|(known, at)| *known > delivered_kbps && now - at <= Self::KNOWN_S)
+            .or(Some((delivered_kbps, now)));
         let backlog = (queue_s - Self::BACKLOG_S).max(0.0);
         let fraction = Self::DRAIN_FLOOR.max(Self::HEADROOM - backlog / Self::DRAIN_S);
         self.drain_until = now + (queue_s / (1.0 - fraction)).min(Self::DRAIN_MAX_S);
@@ -1860,6 +1972,117 @@ pub(crate) mod tests {
         );
         assert_eq!(steer.wall_kbps(), Some(4900.0), "two that agree are a wall");
         (steer, 5.0)
+    }
+
+    /// Cuts that read 5000 and then 2000 kbps hold the climb under half the greater, a cut after
+    /// the hold holds it twice as long, and one long after is a run of its own.
+    #[test]
+    fn cuts_that_disagree_hold_the_climb_of_a_swinging_path() {
+        let mut steer = CongestionSteer::default();
+        let cut = |steer: &mut CongestionSteer, current: f64, kbps: f64, now: f64| {
+            let sent = Some(current * 1_000.0);
+            tick(steer, current, kbps * 1_000.0, 0.0, now, Some(0.1), sent)
+        };
+        cut(&mut steer, 8000.0, 5000.0, 0.0);
+        assert_eq!(steer.swing_kbps(0.1), None, "one cut swings nothing");
+        let mut current = cut(&mut steer, 7000.0, 2000.0, 10.0);
+        let held = 2500.0 * CongestionSteer::WALL_CAP;
+        assert_eq!(steer.swing_kbps(10.1), Some(held));
+        let mut now = 10.0;
+        while now < 12.5 {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.0);
+            assert!(current <= held, "held at {now}: {current}");
+        }
+        while now < 20.0 {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.0);
+        }
+        assert!(current > held, "climbs again past the hold: {current}");
+        cut(&mut steer, 7000.0, 4000.0, 20.5);
+        assert!(steer.swing_kbps(26.0).is_some() && steer.swing_kbps(27.0).is_none());
+        cut(&mut steer, 7000.0, 2000.0, 80.0);
+        assert_eq!(steer.swing_kbps(80.1), None, "a run of its own");
+    }
+
+    /// A cut that agrees with the one before keeps the run, one beside another flow is none of the
+    /// path's, and a raised ceiling ends the hold.
+    #[test]
+    fn a_run_of_cuts_lasts_from_its_last_one() {
+        let cut = |steer: &mut CongestionSteer, kbps: f64, now: f64| {
+            let sent = Some(7_500_000.0);
+            tick(steer, 7500.0, kbps * 1_000.0, 0.0, now, Some(0.1), sent)
+        };
+        let mut steer = CongestionSteer::default();
+        cut(&mut steer, 5000.0, 0.0);
+        cut(&mut steer, 4900.0, 20.0);
+        cut(&mut steer, 2000.0, 40.0);
+        assert!(steer.swing_kbps(40.1).is_some(), "20 s after the last cut");
+        steer.raise_ceiling(40.2);
+        assert_eq!(steer.swing_kbps(40.3), None, "a new setting climbs");
+
+        let mut steer = CongestionSteer::default();
+        for (kbps, now) in [(5000.0, 0.0), (2000.0, 10.0)] {
+            steer.share_path(true, kbps, now);
+            cut(&mut steer, kbps, now);
+        }
+        assert_eq!(steer.swing_kbps(10.1), None, "another flow's queue");
+    }
+
+    /// A path that dipped once and then delivers 5000 kbps for good, cut every 10 s as a climb
+    /// finds it, is held no more once the dip is `SWING_S` old.
+    #[test]
+    fn a_path_that_dipped_once_is_not_held_for_good() {
+        let mut steer = CongestionSteer::default();
+        let mut cut = |kbps: f64, now: f64| {
+            let sent = Some(7_500_000.0);
+            tick(
+                &mut steer,
+                7500.0,
+                kbps * 1_000.0,
+                0.0,
+                now,
+                Some(0.1),
+                sent,
+            );
+            steer.swing_kbps(now + 0.1)
+        };
+        cut(5000.0, 0.0);
+        assert!(cut(2000.0, 10.0).is_some());
+        let held: Vec<bool> = (2..20)
+            .map(|i| cut(5000.0, f64::from(i) * 10.0).is_some())
+            .collect();
+        assert!(held[3..].iter().all(|held| !held), "{held:?}");
+    }
+
+    /// A stall within a hold gives back the rate it cut, which the path carried.
+    #[test]
+    fn a_stall_within_a_hold_is_restored_past_it() {
+        let mut steer = CongestionSteer::default();
+        for (kbps, now) in [(5000.0, 0.0), (2000.0, 8.0), (5000.0, 16.0), (2000.0, 28.0)] {
+            let sent = Some(7_500_000.0);
+            tick(
+                &mut steer,
+                7500.0,
+                kbps * 1_000.0,
+                0.0,
+                now,
+                Some(0.1),
+                sent,
+            );
+        }
+        for i in 0..10 {
+            filled(&mut steer, 6000.0, 6000.0, 31.0 + f64::from(i) * 0.5, 0.0);
+        }
+        let cut = tick(&mut steer, 6000.0, 200_000.0, 0.0, 36.2, Some(2.0), None);
+        assert!(cut < 1000.0 && steer.swing_kbps(38.5).is_some(), "{cut}");
+        let sent = Some(cut * 1_000.0);
+        for now in [37.5, 38.5] {
+            let back = tick(&mut steer, cut, cut * 1_000.0, 0.0, now, Some(0.0), sent);
+            if now > 38.0 {
+                assert!(steer.restored && back >= 5999.0, "{back}");
+            }
+        }
     }
 
     /// Two cuts the stream forced (sending past what the path delivered) that agree within
@@ -3572,6 +3795,64 @@ pub(crate) mod tests {
         assert!(
             got.round() == 5000.0 && steer.restored,
             "the rate it carried: {got}"
+        );
+    }
+
+    /// Clean ticks a second apart from `t` over a path of `path` kbps, the target after each.
+    fn climb(
+        steer: &mut CongestionSteer,
+        ticks: u32,
+        mut current: f64,
+        t: f64,
+        path: f64,
+    ) -> Vec<f64> {
+        (0..ticks)
+            .map(|i| {
+                let delivered = current.min(path) * 1000.0;
+                current = at(
+                    steer,
+                    [current, 50_000.0, delivered, 0.0, t + f64::from(i)],
+                    Some(0.0),
+                    Some(delivered),
+                    false,
+                );
+                current
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_climb_out_of_a_dip_nears_what_the_path_carried_before_it() {
+        let backoff = |steer: &mut CongestionSteer, current: f64, delivered: f64, now: f64| {
+            at(
+                steer,
+                [current, 50_000.0, delivered, 0.0, now],
+                Some(0.3),
+                Some(current * 1000.0),
+                false,
+            )
+        };
+        let mut steer = CongestionSteer::default();
+        backoff(&mut steer, 9_500.0, 9_000_000.0, 0.0);
+        let cut = backoff(&mut steer, 7_500.0, 2_000_000.0, 10.0);
+        assert!(cut < 2_000.0);
+        let targets = climb(&mut steer.clone(), 12, cut, 14.0, 9_300.0);
+        assert!(
+            targets
+                .iter()
+                .all(|t| *t <= 9_300.0 * CongestionSteer::STEP_NEAR.powi(6)),
+            "no overshoot of a path that came back as it was: {targets:?}"
+        );
+        assert!(targets[8] >= 8_000.0, "nor a slow climb to it: {targets:?}");
+        let targets = climb(&mut steer.clone(), 18, cut, 14.0, 50_000.0);
+        assert!(
+            *targets.last().unwrap() > 20_000.0,
+            "a path that grew is found: {targets:?}"
+        );
+        let targets = climb(&mut steer, 12, cut, 100.0, 50_000.0);
+        assert!(
+            targets[8] > 10_000.0,
+            "an old reading is dropped: {targets:?}"
         );
     }
 
