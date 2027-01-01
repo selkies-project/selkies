@@ -26,7 +26,8 @@
  * - `saved`: the file a save wrote landed whole. Only the page that accepted
  *   the save takes it: into the file the dashboard picked with the browser's
  *   save picker where it answered with one (`handle`), else, or where writing
- *   there fails, as a download.
+ *   there fails, as a download. A failed write or close aborts the writable
+ *   before that fallback, releasing its pending changes where the browser can.
  * - `closed`: another page answered, the application gave up, or nobody
  *   answered in time; passed on as `fileDialogClosed` so the prompt goes.
  *
@@ -74,7 +75,7 @@ const DIALOG_ID = /^[0-9a-f]{32}$/;
 
 /** A file the browser's save picker gave, as this module writes it. */
 interface SaveTarget {
-    createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+    createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void>; abort: () => Promise<void> }>;
 }
 
 /**
@@ -231,8 +232,13 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
             if (target) {
                 try {
                     const writable = await target.createWritable();
-                    await writable.write(blob);
-                    await writable.close();
+                    try {
+                        await writable.write(blob);
+                        await writable.close();
+                    } catch (error) {
+                        await writable.abort().catch(() => {});
+                        throw error;
+                    }
                     return;
                 } catch (e) {
                     console.warn(`The file picked for ${name} was not written, so it comes down instead: ${errorMessage(e)}`);
