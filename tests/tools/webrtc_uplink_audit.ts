@@ -23,6 +23,9 @@
  * @module
  */
 import { isDeepStrictEqual } from 'node:util';
+import { join } from 'node:path';
+import vm from 'node:vm';
+import { WEB, declaration, readSource } from './core_source.ts';
 import type { WebRTCSignaling } from '../../web/selkies-web-core/lib/signaling.ts';
 import { standIn } from './stand_in.ts';
 
@@ -37,7 +40,7 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 /** A device's track. */
 class FakeTrack {
   readonly kind: string;
-  readyState = 'live';
+  readyState: MediaStreamTrackState = 'live';
   constructor(kind: string) { this.kind = kind; }
   stop(): void { this.readyState = 'ended'; }
   addEventListener(): void {}
@@ -252,6 +255,70 @@ function input(client: Client, refused: string[]) {
   if (mic) mic.closed = true;
   const refused = await client.setMicrophone(true).then(() => false, () => true);
   check('a microphone its sender refuses is let go', refused && !client._micStream, { refused, held: Boolean(client._micStream) });
+}
+
+{
+  const client = await connected();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const answers: ((stream: MediaStream) => void)[] = [];
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: '', mediaDevices: {
+    getUserMedia: () => new Promise<MediaStream>((resolve) => { answers.push(resolve); }),
+  } } });
+  const first = client.setMicrophone(true);
+  await client.setMicrophone(false);
+  const second = client.setMicrophone(true);
+  const oldTrack = new FakeTrack('audio');
+  const newTrack = new FakeTrack('audio');
+  const stream = (track: FakeTrack): MediaStream => standIn<MediaStream>({ getTracks: () => [standIn<MediaStreamTrack>(track)], getAudioTracks: () => [standIn<MediaStreamTrack>(track)] });
+  answers[0](stream(oldTrack));
+  const firstResult = await first;
+  if (answers[1]) answers[1](stream(newTrack));
+  const secondResult = await second;
+  check('a withdrawn microphone prompt cannot cancel the next request', answers.length === 2 && firstResult === null && secondResult === true && oldTrack.readyState === 'ended' && client._micStream?.getAudioTracks()[0] === standIn<MediaStreamTrack>(newTrack));
+  await client.setMicrophone(false);
+  if (original) Object.defineProperty(globalThis, 'navigator', original);
+}
+
+{
+  const client = await connected();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let reject: () => void = () => {};
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: '', mediaDevices: {
+    getUserMedia: () => new Promise<MediaStream>((_resolve, fail) => { reject = () => fail(new Error('denied')); }),
+  } } });
+  const pending = client.setMicrophone(true);
+  await client.setMicrophone(false);
+  reject();
+  check('a denied microphone prompt after cancellation is ignored', await pending === null);
+  if (original) Object.defineProperty(globalThis, 'navigator', original);
+}
+
+{
+  const source = readSource(join(WEB, 'selkies-wr-core.ts'));
+  const resolutions: ((value: boolean | null) => void)[] = [];
+  const webrtc = { setMicrophone: (): Promise<boolean | null> => new Promise((resolve) => { resolutions.push(resolve); }) };
+  const nothing = (): void => {};
+  const build: unknown = vm.runInThisContext(`(webrtc, postSidebarButtonUpdate, isCaptureRefusal, console) => {
+    let microphoneAttempt = 0, isMicrophoneActive = false, micDemandRefused = false, preferredInputDeviceId = null;
+    ${declaration(source, 'setMicrophone')}
+    return { setMicrophone, active: () => isMicrophoneActive };
+  }`);
+  if (typeof build !== 'function') throw new Error('dashboard microphone handler did not build');
+  const handler: unknown = Reflect.apply(build, undefined, [webrtc, nothing, () => false, { error: nothing }]);
+  /** Narrows the handler built from the dashboard source. */
+  function isHandler(value: unknown): value is { setMicrophone(on: boolean): void; active(): boolean } {
+    return !!value && typeof value === 'object' && 'setMicrophone' in value && typeof value.setMicrophone === 'function' && 'active' in value && typeof value.active === 'function';
+  }
+  if (!isHandler(handler)) throw new Error('invalid microphone handler');
+  handler.setMicrophone(true);
+  handler.setMicrophone(false);
+  handler.setMicrophone(true);
+  resolutions[2](true);
+  await new Promise((resolve) => { setImmediate(resolve); });
+  resolutions[0](null);
+  resolutions[1](true);
+  await new Promise((resolve) => { setImmediate(resolve); });
+  check('an older microphone toggle cannot overwrite the latest dashboard state', handler.active());
 }
 
 console.log(`[webrtc-uplink] ${failed ? 'FAILED' : 'OK'}`);

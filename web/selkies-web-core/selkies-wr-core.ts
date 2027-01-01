@@ -554,6 +554,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	/** Whether this peer connection's first server_settings payload has been applied. */
 	let startPolicyApplied = false;
 	let isMicrophoneActive = false;
+	let microphoneAttempt = 0;
 	let isWebcamActive = false;
 	let webcamBusy = false;
 	/** Set when a capture the server asked for was refused, so a session whose user said no is
@@ -2320,10 +2321,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * @param [askedByServer] The session asked rather than the user, so a refusal latches.
 	 */
 	function setMicrophone(on: boolean, askedByServer: boolean = false): void {
+		const attempt = ++microphoneAttempt;
 		webrtc!.setMicrophone(on, preferredInputDeviceId).then((started: boolean | null | undefined): void => {
+			if (attempt !== microphoneAttempt) return;
 			isMicrophoneActive = on && started === true;
 			postSidebarButtonUpdate();
 		}).catch((e: unknown): void => {
+			if (attempt !== microphoneAttempt) return;
 			console.error('Microphone toggle failed:', e);
 			isMicrophoneActive = false;
 			if (on && askedByServer && isCaptureRefusal(e)) micDemandRefused = true;
