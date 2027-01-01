@@ -36,7 +36,8 @@ class FakeWebSocket extends EventTarget {
   readyState = 0;
   onmessage: ((event: { data: string }) => void) | null = null;
   constructor() { super(); sockets.push(this); }
-  send(): void {}
+  sent: string[] = [];
+  send(line: string): void { this.sent.push(line); }
   close(): void { this.readyState = 3; }
   /** The server takes the session on. */
   async accept(...lines: string[]): Promise<void> {
@@ -85,6 +86,19 @@ console.log = said;
 await newest().accept('RESUMED 7');
 await wait(700);
 check('a session the network cut is resumed over one socket', sockets.length === before + 1 && newest().readyState === 1, sockets.length - before);
+
+const old = newest();
+await old.accept('ERROR peer server not found');
+await wait(1100);
+check('a missing server peer is retried on the same open socket', old.sent.includes('SESSION server'), old.sent);
+old.sent = [];
+await old.accept('ERROR peer server not found');
+old.fail();
+const replacement = newest();
+await replacement.accept('RESUMED 7');
+await wait(1100);
+check('a retry from the old socket does not request a session on its replacement',
+  !replacement.sent.includes('SESSION server'), replacement.sent);
 
 console.log(`[signaling-reconnect] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);
