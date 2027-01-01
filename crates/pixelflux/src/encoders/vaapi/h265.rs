@@ -80,6 +80,8 @@ pub(super) struct Arm {
     align: u32,
     /// Whether a predicted frame is coded as a B slice with the one reference in both lists.
     low_delay_b: bool,
+    /// Whether the PPS, slice parameters, and slice headers enable filtering across slice edges.
+    loop_filter_across_slices: bool,
     sequence: VAEncSequenceParameterBufferHEVC,
     headers: Vec<u8>,
 }
@@ -94,6 +96,7 @@ impl Arm {
         block_sizes: Option<u32>,
         prediction: Option<u32>,
         unit_qp_deltas: bool,
+        loop_filter_across_slices: bool,
     ) -> Self {
         let mut tools = Tools {
             ctu_size: 32,
@@ -151,6 +154,7 @@ impl Arm {
             cu_qp_delta_depth: 0,
             align,
             low_delay_b: prediction.is_some_and(|p| p & VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0),
+            loop_filter_across_slices,
             sequence: unsafe { std::mem::zeroed() },
             headers: Vec::new(),
         }
@@ -398,7 +402,7 @@ impl Arm {
         w.flag(false);
         w.flag(false);
         w.flag(false);
-        w.flag(true);
+        w.flag(self.loop_filter_across_slices);
         w.flag(false);
         w.flag(false);
         w.flag(false);
@@ -451,11 +455,15 @@ impl Arm {
     /// newest first, as the driver's reference list and the slice header's reference picture
     /// set, and every slice.
     ///
-    /// Every slice filters across its edges, in the header and in the driver's parameters
-    /// alike, as the picture parameters allow: iHD deblocks and applies SAO across slice edges
-    /// in its reconstruction whatever a slice says, so a header that turns it off leaves every
-    /// decoder a picture apart from the encoder's from the key frame on, a gap prediction
-    /// compounds until the next key frame.
+    /// Each slice filters across its edges when `loop_filter_across_slices` holds, in the PPS,
+    /// the slice headers, and the driver's parameters alike: Gen11+ iHD deblocks and applies SAO
+    /// across slice edges in its reconstruction according to the PPS flag whatever a slice says,
+    /// so a header that turns it off there leaves every decoder a picture apart from the
+    /// encoder's. Conversely, Gen9 iHD (`VAEntrypointEncSlice` without block sizes) hardcodes
+    /// cross-slice loop filtering off in its PAK slice state, so setting
+    /// `pps_loop_filter_across_slices_enabled_flag` to 0 and omitting
+    /// `slice_loop_filter_across_slices_enabled_flag` from the slice header keeps the decoder in
+    /// lockstep with the encoder's DPB.
     pub(super) fn picture(
         &mut self,
         n: &Negotiated,
@@ -527,7 +535,9 @@ impl Arm {
             f.set_reference_pic_flag(1);
             f.set_transform_skip_enabled_flag(u32::from(t.transform_skip));
             f.set_cu_qp_delta_enabled_flag(u32::from(self.cu_qp_delta));
-            f.set_pps_loop_filter_across_slices_enabled_flag(1);
+            f.set_pps_loop_filter_across_slices_enabled_flag(u32::from(
+                self.loop_filter_across_slices,
+            ));
         }
         out.push(VAEncPictureParameterBufferType, &pic);
 
@@ -601,7 +611,9 @@ impl Arm {
                     w.ue(0);
                 }
                 w.se(slice_qp_delta);
-                w.flag(true);
+                if self.loop_filter_across_slices {
+                    w.flag(true);
+                }
                 w.trailing_bits();
                 let header = nal_unit(&[(pic.nal_unit_type << 1), 0x01], w.as_bytes());
                 let bits = 8 * header.len() as u32;
@@ -629,7 +641,9 @@ impl Arm {
                 f.set_slice_temporal_mvp_enabled_flag(u32::from(t.temporal_mvp && !frame.key));
                 f.set_slice_sao_luma_flag(u32::from(t.sao));
                 f.set_slice_sao_chroma_flag(u32::from(t.sao));
-                f.set_slice_loop_filter_across_slices_enabled_flag(1);
+                f.set_slice_loop_filter_across_slices_enabled_flag(u32::from(
+                    self.loop_filter_across_slices,
+                ));
                 f.set_collocated_from_l0_flag(1);
             }
             out.push(VAEncSliceParameterBufferType, &slice);

@@ -510,6 +510,24 @@ impl Device {
         self.vce || (self.whole_picture_vdenc && entrypoint == VAEntrypointEncSliceLP)
     }
 
+    /// Whether the HEVC picture and slice headers enable loop filtering across slice edges.
+    ///
+    /// Intel's Gen9 HEVC encoder (`iHD` on `VAEntrypointEncSlice`, reporting no
+    /// `VAConfigAttribEncHEVCBlockSizes`) hardcodes `SliceLoopFilterAcrossSlicesEnabledFlag = 0`
+    /// in its PAK slice state (`MhwVdboxHcpInterfaceG9` and `MhwVdboxHcpInterfaceG9Kbl`), so
+    /// its reconstructed DPB never filters across slice edges regardless of what the PPS or slice
+    /// parameters ask for. On Gen11+ (`VAEntrypointEncSliceLP`, and `VAEntrypointEncSlice`
+    /// reporting block sizes) and other drivers, filtering across slice edges matches the PPS.
+    fn hevc_loop_filter_across_slices(
+        &self,
+        entrypoint: VAEntrypoint,
+        block_sizes: Option<u32>,
+    ) -> bool {
+        !(self.vendor.contains("iHD")
+            && entrypoint == VAEntrypointEncSlice
+            && block_sizes.is_none())
+    }
+
     /// Whether a session keeps anchors (`ReferenceWindow::with_anchors`): the driver codes a
     /// picture from the reference it is named, as radeonsi's VCE (H.264) and UVD (H.265) were
     /// measured to (`vaapi_predicts_past_a_lost_frame`, `vaapi_predicts_from_an_anchor`); others
@@ -1443,14 +1461,17 @@ impl VaapiEncoder {
         let unit_qp_deltas = codec == Codec::H265
             && device.hardware() == Hardware::VaapiIntel
             && entrypoint == VAEntrypointEncSlice;
+        let hevc_block_sizes =
+            device.attribute(profile, entrypoint, VAConfigAttribEncHEVCBlockSizes);
         let mut arm = match codec {
             Codec::H264 => Arm::H264(Box::new(h264::Arm::new(profile))),
             Codec::H265 => Arm::H265(h265::Arm::new(
                 profile,
                 device.attribute(profile, entrypoint, VAConfigAttribEncHEVCFeatures),
-                device.attribute(profile, entrypoint, VAConfigAttribEncHEVCBlockSizes),
+                hevc_block_sizes,
                 device.attribute(profile, entrypoint, VAConfigAttribPredictionDirection),
                 unit_qp_deltas,
+                device.hevc_loop_filter_across_slices(entrypoint, hevc_block_sizes),
             )),
             Codec::Vp8 => Arm::Vp8(vp8::Arm::new()),
             Codec::Vp9 => Arm::Vp9(vp9::Arm::new()),
