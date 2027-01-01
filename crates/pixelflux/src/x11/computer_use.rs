@@ -721,15 +721,13 @@ impl CuX11Backend {
         // Settle: clients consume the queued MappingNotify + key events and re-fetch the
         // BOUND map before the spares disappear again.
         thread::sleep(TRANSIENT_BIND_SETTLE);
-        if let Err(e) = self.restore_transient_binds(
+        let span = TransientBindSpan {
             span_lo,
             count,
             per,
-            &bound_syms,
-            &chosen,
-            &core_chosen,
-            agent_ptr_id,
-        ) {
+            bound_syms: &bound_syms,
+        };
+        if let Err(e) = self.restore_transient_binds(&span, &chosen, &core_chosen, agent_ptr_id) {
             eprintln!("[ComputerUse] transient keysym restore failed: {e}");
         }
         Ok(())
@@ -737,27 +735,24 @@ impl CuX11Backend {
 
     fn restore_transient_binds_on_current_kbd(
         &self,
-        span_lo: u32,
-        count: u8,
-        per: usize,
-        bound_syms: &[u32],
+        span: &TransientBindSpan<'_>,
         chosen: &[u32],
     ) -> Result<(), String> {
         let reply = self
             .conn
-            .get_keyboard_mapping(span_lo as u8, count)
+            .get_keyboard_mapping(span.span_lo as u8, span.count)
             .map_err(|e| format!("get_keyboard_mapping: {e}"))?
             .reply()
             .map_err(|e| format!("get_keyboard_mapping reply: {e}"))?;
         let cur_per = reply.keysyms_per_keycode as usize;
-        if cur_per == 0 || per == 0 {
+        if cur_per == 0 || span.per == 0 {
             return Err("empty keymap".to_string());
         }
         let mut restore = reply.keysyms;
         let mut changed = false;
         for &kc in chosen {
-            let sym = bound_syms[((kc - span_lo) as usize) * per];
-            let cur = &mut restore[((kc - span_lo) as usize) * cur_per..][..cur_per];
+            let sym = span.bound_syms[((kc - span.span_lo) as usize) * span.per];
+            let cur = &mut restore[((kc - span.span_lo) as usize) * cur_per..][..cur_per];
             // Still ours when every populated level carries OUR keysym: the server's XKB
             // integration mirrors a core single-group binding into the group-2 columns,
             // so the refetch shows `sym` at more levels than the bind wrote.
@@ -769,7 +764,7 @@ impl CuX11Backend {
         }
         if changed {
             self.conn
-                .change_keyboard_mapping(count, span_lo as u8, cur_per as u8, &restore)
+                .change_keyboard_mapping(span.count, span.span_lo as u8, cur_per as u8, &restore)
                 .map_err(|e| format!("change_keyboard_mapping: {e}"))?
                 .check()
                 .map_err(|e| refused_bind(&e))?;
@@ -782,13 +777,9 @@ impl CuX11Backend {
     /// grab and only spares still carrying OUR content are cleared; a keycode another
     /// client (selkies' allocator) claimed during the settle window keeps that client's
     /// content — this restore can never clobber a foreign binding.
-    #[allow(clippy::too_many_arguments)]
     fn restore_transient_binds(
         &self,
-        span_lo: u32,
-        count: u8,
-        per: usize,
-        bound_syms: &[u32],
+        span: &TransientBindSpan<'_>,
         chosen: &[u32],
         core_chosen: &[u32],
         agent_ptr_id: Option<u16>,
@@ -797,23 +788,23 @@ impl CuX11Backend {
             .grab_server()
             .map_err(|e| format!("grab_server: {e}"))?;
         let _guard = ServerGrabGuard { conn: &self.conn };
-        let res =
-            self.restore_transient_binds_on_current_kbd(span_lo, count, per, bound_syms, chosen);
+        let res = self.restore_transient_binds_on_current_kbd(span, chosen);
         if let Some(agent_ptr_id) = agent_ptr_id
             && !core_chosen.is_empty()
         {
             self.set_conn_client_pointer(CORE_MASTER_POINTER_ID);
-            let _ = self.restore_transient_binds_on_current_kbd(
-                span_lo,
-                count,
-                per,
-                bound_syms,
-                core_chosen,
-            );
+            let _ = self.restore_transient_binds_on_current_kbd(span, core_chosen);
             self.set_conn_client_pointer(agent_ptr_id);
         }
         res
     }
+}
+
+struct TransientBindSpan<'a> {
+    span_lo: u32,
+    count: u8,
+    per: usize,
+    bound_syms: &'a [u32],
 }
 
 /// How long transient binds outlive the injected key events before being restored: the
@@ -1742,6 +1733,7 @@ mod tests {
         switch_be.mouse_move(160.0, 160.0);
         assert_eq!(switch_be.conn_client_ptr.get(), CORE_MASTER_POINTER_ID);
         while obs.poll_for_event().unwrap().is_some() {}
+        while agent_obs.poll_for_event().unwrap().is_some() {}
         let mut core_transient_kc = 0u32;
         switch_be.with_transient_keysyms(&[0x20ac], &mut |map| {
             assert_eq!(
@@ -1766,12 +1758,17 @@ mod tests {
         while let Some(ev) = obs.poll_for_event().unwrap() {
             if let Event::KeyPress(e) = ev
                 && u32::from(e.detail) == core_transient_kc
+                && e.event == user_win
             {
-                if e.event == user_win {
-                    core_transient_user = true;
-                } else if e.event == agent_win {
-                    core_transient_agent = true;
-                }
+                core_transient_user = true;
+            }
+        }
+        while let Some(ev) = agent_obs.poll_for_event().unwrap() {
+            if let Event::KeyPress(e) = ev
+                && u32::from(e.detail) == core_transient_kc
+                && e.event == agent_win
+            {
+                core_transient_agent = true;
             }
         }
         assert!(
