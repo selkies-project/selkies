@@ -3067,7 +3067,7 @@ fn regions_of_interest_span_whole_macroblocks_on_an_unaligned_picture() {
 
 /// Intel's iHD driver is handed `VAEncPackedHeaderSlice` buffers without emulation-prevention
 /// bytes (`has_emulation_bytes = 0`) so its four-bit hardware `SkipEmulationByteCount` skips only
-/// the start code and NAL header rather than overflowing once a slice header passes 15 bytes (such
+/// the start code (`4` bytes) rather than overflowing once a slice header passes 15 bytes (such
 /// as H.264 slice 1 at `2496x1392` once `idr_pic_id` reaches `127`), while Mesa's radeonsi keeps
 /// pre-escaped slice headers (`has_emulation_bytes = 1`).
 #[test]

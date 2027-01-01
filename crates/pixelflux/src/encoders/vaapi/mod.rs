@@ -4682,13 +4682,13 @@ mod tests {
                 let mut dec_bad = VideoDecoder::new(Codec::H264).expect("dec 127");
                 let res_127 = dec_bad.decode(&bad_127);
                 println!(
-                    "reproduced pre-fix {w}x{h} {ep_name} at idr_pic_id=127: slices={slices_127}, decode={res_127:?}"
+                    "reproduced iHD SkipEmulationByteCount overflow {w}x{h} {ep_name} at idr_pic_id=127: slices={slices_127}, decode={res_127:?}"
                 );
                 assert!(
                     slices_127 < 4
                         || bad_127.windows(4).any(|w| w == [0, 0, 3, 3])
                         || !matches!(res_127, Ok(true)),
-                    "{w}x{h} {ep_name}: pre-fix escaped 16-byte slice 1 header must reproduce iHD corruption"
+                    "{w}x{h} {ep_name}: escaped 16-byte slice 1 header must reproduce iHD corruption when unescaped_slice_headers is false"
                 );
                 drop(unpatched);
 
