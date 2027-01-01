@@ -7,7 +7,7 @@
 /** The upload handler consumes a mixed drop and continues after a refusal. @module */
 import { join } from 'node:path';
 import { bind, readSource, WEB } from './core_source.ts';
-import { standIn } from './stand_in.ts';
+import { type StandIn, standIn } from './stand_in.ts';
 import { droppedFiles } from '../../web/selkies-web-core/lib/dropped-files.ts';
 import { distinctNames, randomId } from '../../web/selkies-web-core/lib/util.ts';
 import { elementByTag, isRecord, isTag, messageOf } from '../../web/selkies-web-core/lib/narrow.ts';
@@ -38,10 +38,10 @@ Object.assign(globalThis, {
 });
 
 let creditUploads = 0;
-class FakeWorker {
-    onmessage: ((event: { data: { type: string } }) => void) | null = null;
-    onerror: (() => void) | null = null;
-    postMessage(): void { creditUploads++; this.onmessage?.({ data: { type: 'done' } }); }
+class FakeWorker implements StandIn<Worker> {
+    onmessage: Worker['onmessage'] = null;
+    onerror: Worker['onerror'] = null;
+    postMessage(): void { creditUploads++; this.onmessage?.call(standIn<Worker>(this), standIn<MessageEvent>({ data: { type: 'done' } })); }
     terminate(): void {}
 }
 
