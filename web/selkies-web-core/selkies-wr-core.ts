@@ -4563,7 +4563,10 @@ perms = parsed;
 
 			// A failed fetch still connects: the data channel delivers the server settings, and
 			// without it the dashboard never renders its controls or the transport toggle.
-			const rtcConfig = fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() })
+			const early = window.__SELKIES_TURN__;
+			delete window.__SELKIES_TURN__;
+			const rtcConfig = Promise.resolve(early)
+				.then((response): Response | Promise<Response> => response ?? fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() }))
 				.then(async (response: Response): Promise<PeerConfig> => {
 					if (!response.ok) throw new Error(`Status: ${response.status}`);
 					const config: unknown = await response.json();
