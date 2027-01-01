@@ -28,8 +28,9 @@ export type { ClipboardDigest, DecodedClipboard, EncodedClipboard, WorkerResult 
  * page's policy refuses workers (`workersBlocked`), the same codec
  * (`lib/clipboard-codec.ts`) answers on the page instead; a request made of a
  * worker the policy then refuses is rejected, since a buffer it handed over
- * is gone, and the next one is answered on the page. A worker that fails on
- * its own rejects its pending requests and is replaced on the next request.
+ * is gone, and the next one is answered on the page. A worker that reports an
+ * error of its own may go on answering; one that leaves its requests unanswered
+ * from then on rejects them, and the next request starts another.
  */
 /** A request to the worker, less the id the bridge gives it. */
 interface BridgeRequest {
@@ -50,6 +51,8 @@ export interface ClipboardDecodeStream {
 }
 
 export class ClipboardWorkerBridge {
+    /** How long a worker that reported an error may take over what it was asked before. */
+    static patienceMs = 10_000;
     worker!: Worker | null;
     /** The codec on the page, where the page's policy refuses the worker. */
     onPage!: ((request: WorkerRequest) => void) | null;
@@ -70,23 +73,30 @@ export class ClipboardWorkerBridge {
             return;
         }
         const worker = new ClipboardWorker();
-        let answered = false;
+        let answers = 0;
         worker.onmessage = (e: MessageEvent<WorkerReply>): void => {
-            answered = true;
+            answers++;
             this.settle(e.data);
         };
+        const giveUp = (reason: string): void => {
+            worker.terminate();
+            this.worker = null;
+            const pending = Array.from(this.callbacks.values());
+            this.callbacks.clear();
+            for (const { reject } of pending) reject(new Error(reason));
+        };
         worker.onerror = (): void => {
+            const before = answers;
+            const asked = Array.from(this.callbacks.keys());
+            setTimeout((): void => {
+                if (this.worker !== worker || answers > 0 || !workersBlocked()) return;
+                this.runOnPage();
+                giveUp("the page's Content-Security-Policy refused the clipboard worker");
+            }, 0);
             setTimeout((): void => {
                 if (this.worker !== worker) return;
-                worker.terminate();
-                this.worker = null;
-                const refused = !answered && workersBlocked();
-                if (refused) this.runOnPage();
-                const pending = Array.from(this.callbacks.values());
-                this.callbacks.clear();
-                const reason = refused ? "the page's Content-Security-Policy refused the clipboard worker" : 'the clipboard worker failed';
-                for (const { reject } of pending) reject(new Error(reason));
-            }, 0);
+                if (answers === before || asked.some((id) => this.callbacks.has(id))) giveUp('the clipboard worker failed');
+            }, ClipboardWorkerBridge.patienceMs);
         };
         this.worker = worker;
         console.log("Clipboard Web Worker initialized.");
