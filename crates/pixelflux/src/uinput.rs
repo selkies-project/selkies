@@ -144,6 +144,23 @@ struct InputEvent {
     value: i32,
 }
 
+#[cfg(test)]
+pub(crate) fn test_event_types(bytes: &[u8]) -> Vec<(u16, u16)> {
+    let kind = std::mem::offset_of!(InputEvent, kind);
+    let code = std::mem::offset_of!(InputEvent, code);
+    bytes
+        .as_chunks::<{ std::mem::size_of::<InputEvent>() }>()
+        .0
+        .iter()
+        .map(|c| {
+            (
+                u16::from_ne_bytes([c[kind], c[kind + 1]]),
+                u16::from_ne_bytes([c[code], c[code + 1]]),
+            )
+        })
+        .collect()
+}
+
 /// Whether this process can create kernel input devices.
 pub fn available() -> bool {
     OpenOptions::new().write(true).open("/dev/uinput").is_ok()
@@ -192,6 +209,11 @@ pub struct Device {
 }
 
 impl Device {
+    #[cfg(test)]
+    pub(crate) fn from_test_fd(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
+
     fn open(
         name: &str,
         product: u16,

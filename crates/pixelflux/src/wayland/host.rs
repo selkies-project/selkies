@@ -2366,12 +2366,10 @@ impl HostSession {
                 let (w, h) = self.extent();
                 if w > 1 && h > 1 {
                     let scale = crate::uinput::abs_position;
-                    let _ =
-                        u.pointer
-                            .emit(crate::uinput::EV_ABS, crate::uinput::ABS_X, scale(x, w));
-                    let _ =
-                        u.pointer
-                            .emit(crate::uinput::EV_ABS, crate::uinput::ABS_Y, scale(y, h));
+                    let _ = u.pointer.emit_report(&[
+                        (crate::uinput::EV_ABS, crate::uinput::ABS_X, scale(x, w)),
+                        (crate::uinput::EV_ABS, crate::uinput::ABS_Y, scale(y, h)),
+                    ]);
                 }
             } else if let Some(t) = self.portal_target(x, y) {
                 self.with_portal(|p| p.pointer_motion_abs(t.node, t.logical.0, t.logical.1));
@@ -2441,16 +2439,18 @@ impl HostSession {
         }
         let Some(vp) = &self.vptr else {
             if let Some(u) = &self.uinput {
-                let _ = u.pointer.emit(
-                    crate::uinput::EV_REL,
-                    crate::uinput::REL_X,
-                    dx.round() as i32,
-                );
-                let _ = u.pointer.emit(
-                    crate::uinput::EV_REL,
-                    crate::uinput::REL_Y,
-                    dy.round() as i32,
-                );
+                let _ = u.pointer.emit_report(&[
+                    (
+                        crate::uinput::EV_REL,
+                        crate::uinput::REL_X,
+                        dx.round() as i32,
+                    ),
+                    (
+                        crate::uinput::EV_REL,
+                        crate::uinput::REL_Y,
+                        dy.round() as i32,
+                    ),
+                ]);
             } else {
                 self.with_portal(|p| p.pointer_motion(dx, dy));
             }
@@ -5061,6 +5061,48 @@ fn drain_ctl(
 
 #[cfg(test)]
 mod tests {
+    fn uinput_pointer_events(relative: bool) -> Vec<(u16, u16)> {
+        use std::io::Read;
+        let (mut session, _, _, _host) = dmabuf_session();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        session.uinput = Some(crate::uinput::Pair {
+            keyboard: crate::uinput::Device::from_test_fd(File::open("/dev/null").unwrap().into()),
+            pointer: crate::uinput::Device::from_test_fd(writer.into()),
+        });
+        if relative {
+            session.pointer_motion_rel(1.0, 2.0);
+        } else {
+            session.pointer_motion_abs(1.0, 2.0);
+        }
+        let mut raw = Vec::new();
+        let _ = reader.read_to_end(&mut raw);
+        crate::uinput::test_event_types(&raw)
+    }
+
+    #[test]
+    fn uinput_absolute_motion_emits_one_report_for_both_axes() {
+        assert_eq!(
+            uinput_pointer_events(false),
+            [
+                (crate::uinput::EV_ABS, crate::uinput::ABS_X),
+                (crate::uinput::EV_ABS, crate::uinput::ABS_Y),
+                (0, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn uinput_relative_motion_emits_one_report_for_both_axes() {
+        assert_eq!(
+            uinput_pointer_events(true),
+            [
+                (crate::uinput::EV_REL, crate::uinput::REL_X),
+                (crate::uinput::EV_REL, crate::uinput::REL_Y),
+                (0, 0)
+            ]
+        );
+    }
     /// A portal stream for radeonsi's frames offers the host every modifier but AMD's DCC
     /// ones, leaving a format whose every modifier is DCC with none; one for NVENC's or iHD's
     /// frames offers what the display imports.
