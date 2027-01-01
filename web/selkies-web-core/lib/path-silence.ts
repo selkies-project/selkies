@@ -67,8 +67,9 @@ export function createPathSilence(): PathSilence {
 }
 
 /**
- * The packets a connection has received: its transport's, or where the browser
- * does not count those, its streams' and the reports on them.
+ * The packets a connection has received: the sum of its transports, or where
+ * the browser does not count those, its streams and the reports on them. A
+ * connection can report more than one transport, including an inactive one.
  */
 export function packetsHeard(stats: RTCStatsReport): number {
   let transport = Number.NaN;
@@ -77,7 +78,9 @@ export function packetsHeard(stats: RTCStatsReport): number {
     const add = (n: unknown): void => {
       if (typeof n === 'number') streams = (Number.isNaN(streams) ? 0 : streams) + n;
     };
-    if (report.type === 'transport' && typeof report.packetsReceived === 'number') transport = report.packetsReceived;
+    if (report.type === 'transport' && typeof report.packetsReceived === 'number') {
+      transport = (Number.isNaN(transport) ? 0 : transport) + report.packetsReceived;
+    }
     else if (report.type === 'inbound-rtp') add(report.packetsReceived);
     else if (report.type === 'remote-outbound-rtp') add(report.reportsSent);
   });
