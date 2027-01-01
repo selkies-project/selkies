@@ -42,7 +42,7 @@ try {
         const mark = join(home, 'sudo');
         const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, SELKIES_VERSION: '2.3.2', TEST_MOUNT_OPTIONS: options, TEST_SUDO_MARK: mark, TEST_MANIFEST: manifest, TEST_PAYLOAD: payload };
         delete env.SELKIES_FORMAT;
-        const result = spawnSync('sh', [resolve('scripts/install.sh')], { env, encoding: 'utf8' });
+        const result = spawnSync('sh', [resolve(import.meta.dirname, '../../scripts/install.sh')], { env, encoding: 'utf8' });
         const app = existsSync(join(home, '.local/bin/selkies'));
         const elevated = existsSync(mark);
         const pass = result.status === 0 && app === wantsAppImage && elevated !== wantsAppImage;
