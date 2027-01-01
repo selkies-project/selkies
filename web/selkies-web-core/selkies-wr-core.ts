@@ -554,6 +554,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	/** Whether this peer connection's first server_settings payload has been applied. */
 	let startPolicyApplied = false;
 	let isMicrophoneActive = false;
+	let microphoneSwitchGeneration = 0;
 	let isWebcamActive = false;
 	let webcamBusy = false;
 	/** Set when a capture the server asked for was refused, so a session whose user said no is
@@ -2320,10 +2321,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * @param [askedByServer] The session asked rather than the user, so a refusal latches.
 	 */
 	function setMicrophone(on: boolean, askedByServer: boolean = false): void {
+		const generation = ++microphoneSwitchGeneration;
+		if (!on) isMicrophoneActive = false;
 		webrtc!.setMicrophone(on, preferredInputDeviceId).then((started: boolean | null | undefined): void => {
+			if (generation !== microphoneSwitchGeneration) return;
 			isMicrophoneActive = on && started === true;
 			postSidebarButtonUpdate();
 		}).catch((e: unknown): void => {
+			if (generation !== microphoneSwitchGeneration) return;
 			console.error('Microphone toggle failed:', e);
 			isMicrophoneActive = false;
 			if (on && askedByServer && isCaptureRefusal(e)) micDemandRefused = true;
@@ -2695,9 +2700,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				} else if (message.context === 'input' && message.deviceId) {
 					preferredInputDeviceId = message.deviceId;
 					if (isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
-						webrtc.setMicrophone(false).then((): Promise<boolean | null | undefined> =>
-							webrtc!.setMicrophone(true, preferredInputDeviceId)
-						).catch((e: unknown): void => {
+						const generation = ++microphoneSwitchGeneration;
+						webrtc.setMicrophone(false).then((): Promise<boolean | null | undefined> | undefined => {
+							if (generation !== microphoneSwitchGeneration) return undefined;
+							return webrtc!.setMicrophone(true, preferredInputDeviceId);
+						}).catch((e: unknown): void => {
+							if (generation !== microphoneSwitchGeneration) return;
 							console.error('Microphone device switch failed:', e);
 							isMicrophoneActive = false;
 							postSidebarButtonUpdate();

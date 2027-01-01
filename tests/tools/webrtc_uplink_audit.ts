@@ -23,6 +23,9 @@
  * @module
  */
 import { isDeepStrictEqual } from 'node:util';
+import { join } from 'node:path';
+import vm from 'node:vm';
+import { WEB, declaration, readSource } from './core_source.ts';
 import type { WebRTCSignaling } from '../../web/selkies-web-core/lib/signaling.ts';
 import { standIn } from './stand_in.ts';
 
@@ -252,6 +255,45 @@ function input(client: Client, refused: string[]) {
   if (mic) mic.closed = true;
   const refused = await client.setMicrophone(true).then(() => false, () => true);
   check('a microphone its sender refuses is let go', refused && !client._micStream, { refused, held: Boolean(client._micStream) });
+}
+
+{
+  const source = readSource(join(WEB, 'selkies-wr-core.ts'));
+  const start = source.indexOf("if (message.context === 'input' && message.deviceId)");
+  if (start < 0) throw new Error('input-device handler missing');
+  let depth = 0, end = start;
+  for (let i = source.indexOf('{', start); i < source.length; i++) {
+    if (source[i] === '{') depth++;
+    if (source[i] === '}' && --depth === 0) { end = i + 1; break; }
+  }
+  const calls: boolean[] = [];
+  let finish: () => void = () => {};
+  const webrtc = { setMicrophone: (on: boolean): Promise<boolean> => {
+    calls.push(on);
+    if (calls.length === 1) return new Promise((resolve) => { finish = () => resolve(true); });
+    return Promise.resolve(true);
+  } };
+  const nothing = (): void => {};
+  const build: unknown = vm.runInThisContext(`(webrtc, postSidebarButtonUpdate, console) => {
+    let isMicrophoneActive = true, preferredInputDeviceId = '', micDemandRefused = false, microphoneSwitchGeneration = 0;
+    const isCaptureRefusal = () => false;
+    ${declaration(source, 'setMicrophone')}
+    function select(message) { ${source.slice(start, end)} }
+    return { select, setMicrophone };
+  }`);
+  if (typeof build !== 'function') throw new Error('input-device handler did not build');
+  const handler: unknown = Reflect.apply(build, undefined, [webrtc, nothing, { error: nothing }]);
+  /** Narrows the handlers built from the dashboard source. */
+  function isHandler(value: unknown): value is { select(message: object): void; setMicrophone(on: boolean): void } {
+    return !!value && typeof value === 'object' && 'select' in value && typeof value.select === 'function' && 'setMicrophone' in value && typeof value.setMicrophone === 'function';
+  }
+  if (!isHandler(handler)) throw new Error('invalid input-device handler');
+  handler.select({ context: 'input', deviceId: 'new' });
+  handler.setMicrophone(false);
+  handler.select({ context: 'input', deviceId: 'another' });
+  finish();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  check('turning off during an input-device switch does not reopen the microphone', calls.join(',') === 'false,false', calls);
 }
 
 console.log(`[webrtc-uplink] ${failed ? 'FAILED' : 'OK'}`);
