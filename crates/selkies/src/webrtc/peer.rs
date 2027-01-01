@@ -499,7 +499,9 @@ struct Media {
     video_feed: RelayTrack<Arc<EncodedFrame>>,
     audio_feed: Option<RelayTrack<AudioSample>>,
     dtls_connected: bool,
-    ice_connected: bool,
+    /// ICE lost the peer and has not found it again. DTLS connects over a checked pair, which a
+    /// relayed one is before ICE selects it, so until then ICE has nothing to say.
+    ice_lost: bool,
     state: PeerState,
     drain_at: Option<Instant>,
     report_at: Instant,
@@ -623,7 +625,7 @@ impl Peer {
             video_feed,
             audio_feed,
             dtls_connected: false,
-            ice_connected: false,
+            ice_lost: false,
             state: PeerState::Connecting,
             drain_at: None,
             report_at: Instant::now() + Duration::from_millis(500),
@@ -1357,12 +1359,15 @@ impl Media {
             TransportEvent::IceState(state) => {
                 debug!(target: "webrtc", "Peer {}: ICE {}", self.peer_id, state.as_str());
                 match state {
-                    IceState::Connected | IceState::Completed => self.ice_connected = true,
+                    IceState::Connected | IceState::Completed => self.ice_lost = false,
                     IceState::Disconnected => {
-                        self.ice_connected = false;
+                        self.ice_lost = true;
                         self.set_state(PeerState::Disconnected);
                     }
-                    IceState::Failed => self.set_state(PeerState::Failed),
+                    IceState::Failed => {
+                        self.ice_lost = true;
+                        self.set_state(PeerState::Failed);
+                    }
                     IceState::Closed => self.set_state(PeerState::Closed),
                     _ => {}
                 }
@@ -1399,7 +1404,7 @@ impl Media {
             }
             TransportEvent::Closed => self.set_state(PeerState::Closed),
         }
-        if self.dtls_connected && self.ice_connected {
+        if self.dtls_connected && !self.ice_lost {
             self.set_state(PeerState::Connected);
         }
     }

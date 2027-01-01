@@ -13,9 +13,10 @@
 //! byte as RFC 7983 does: 20-63 is DTLS and goes to the association, 128-191 is SRTP or SRTCP
 //! and is unprotected and delivered on the incoming channel with the instant it was read, which
 //! is the arrival time transport-wide congestion control reports. The association starts only
-//! once a pair is selected, so its handshake timers never run out against an ICE still waiting
-//! for the peer; DTLS datagrams that arrive before that are held in order and fed then, as a
-//! browser may begin its handshake on a pair this side has yet to see nominated.
+//! once there is a path, so its handshake timers never run out against an ICE still waiting for
+//! the peer: the selected pair, or before one is selected the checked pair the peer's own
+//! handshake came in on. DTLS datagrams that arrive before that are held in order and fed then,
+//! as a browser may begin its handshake on a pair this side has yet to hear an answer on.
 //!
 //! The handle sends synchronously on the caller's task: `send_rtp` and `send_rtcp` protect the
 //! packet under the SRTP send context and write it to the selected pair's socket at once, with
@@ -49,7 +50,7 @@ use crate::srtp::{SrtpContext, SrtpError, SrtpSession, is_rtcp};
 const INCOMING_CAPACITY: usize = 4096;
 /// Commands the handle may queue for the task.
 const COMMAND_CAPACITY: usize = 1024;
-/// DTLS datagrams held until the association is started and a pair selected.
+/// DTLS datagrams held until the association is started, over a pair that may carry it.
 const DTLS_BACKLOG: usize = 64;
 
 #[cfg(test)]
@@ -284,7 +285,7 @@ impl Transport {
     /// Protect and send one RTP packet on the selected pair, returning the instant it went out.
     ///
     /// # Errors
-    /// `NotConnected` before DTLS completed or a pair is selected.
+    /// `NotConnected` before DTLS completed or while there is no path.
     pub fn send_rtp(&self, packet: &[u8]) -> Result<Instant, TransportError> {
         let protected = {
             let mut guard = self.shared.tx_srtp.lock().unwrap();
@@ -297,7 +298,7 @@ impl Transport {
     /// Protect one RTP packet in its own buffer, where it lies, and send it on the selected pair.
     ///
     /// # Errors
-    /// `NotConnected` before DTLS completed or a pair is selected.
+    /// `NotConnected` before DTLS completed or while there is no path.
     pub fn send_rtp_owned(&self, mut packet: BytesMut) -> Result<Instant, TransportError> {
         {
             let mut guard = self.shared.tx_srtp.lock().unwrap();
@@ -310,7 +311,7 @@ impl Transport {
     /// Protect and send one RTCP packet on the selected pair.
     ///
     /// # Errors
-    /// `NotConnected` before DTLS completed or a pair is selected.
+    /// `NotConnected` before DTLS completed or while there is no path.
     pub fn send_rtcp(&self, packet: &[u8]) -> Result<Instant, TransportError> {
         let protected = {
             let mut guard = self.shared.tx_srtp.lock().unwrap();
@@ -344,7 +345,7 @@ impl Transport {
         }
     }
 
-    /// The pair media rides, once nominated.
+    /// The pair ICE selected, once it has. Media may ride another before that.
     pub fn selected_pair(&self) -> Option<(Candidate, Candidate)> {
         self.shared.selected_pair.lock().unwrap().clone()
     }
