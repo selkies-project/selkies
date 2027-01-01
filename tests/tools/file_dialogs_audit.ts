@@ -239,6 +239,34 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
     dialogs.receive({ event: 'saved', id: dialog('q'), name: 'pick.txt', size_bytes: 11 });
     await settle();
     check('and comes down instead where it cannot be written', clicked.length === 1 && clicked[0].download === 'pick.txt', clicked);
+
+    reset();
+    let aborted = 0;
+    let clicksAtAbort = -1;
+    const failedPicker = { createWritable: () => Promise.resolve({
+        write: () => Promise.reject(new Error('write failed')),
+        close: () => Promise.resolve(),
+        abort: () => { aborted++; clicksAtAbort = clicked.length; return Promise.resolve(); },
+    }) };
+    ask(dialog('write-error'), { mode: 'save', name: 'pick.txt' });
+    dashboard({ id: dialog('write-error'), action: 'save', handle: failedPicker });
+    await settle();
+    dialogs.receive({ event: 'saved', id: dialog('write-error'), name: 'pick.txt', size_bytes: 11 });
+    await settle();
+    check('a failed write aborts its writable before downloading', aborted === 1 && clicksAtAbort === 0 && clicked.length === 1, { aborted, clicksAtAbort, clicked });
+
+    reset();
+    const failedClose = { createWritable: () => Promise.resolve({
+        write: () => Promise.resolve(),
+        close: () => Promise.reject(new Error('close failed')),
+        abort: () => { aborted++; return Promise.reject(new Error('abort failed')); },
+    }) };
+    ask(dialog('close-error'), { mode: 'save', name: 'pick.txt' });
+    dashboard({ id: dialog('close-error'), action: 'save', handle: failedClose });
+    await settle();
+    dialogs.receive({ event: 'saved', id: dialog('close-error'), name: 'pick.txt', size_bytes: 11 });
+    await settle();
+    check('a failed close attempts abort and still downloads if abort fails', aborted === 2 && clicked.length === 1, { aborted, clicked });
 }
 
 {
