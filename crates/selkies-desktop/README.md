@@ -243,6 +243,7 @@ applies within a moment.
 | `launchers` | | Comma separated desktop file IDs shown as quick launch buttons beside the start button |
 | `show_tray` | `true` | Host the system tray beside the clock for the applications that register or dock an icon |
 | `desktops` | `2` | Number of virtual desktops, 1 to 9; the window manager reads this key from the same file |
+| `follow_mouse` | `false` | Focus the window under the pointer on pointer motion without clicking; the window manager reads this key from the same file |
 | `show_pager` | `true` | Show the pager, one numbered pill per desktop, between the quick launch buttons and the taskbar when there is more than one desktop |
 | `tasks_all_desktops` | `false` | List the windows of every desktop on the taskbar rather than the current one's |
 | `files_view` | `icons` | `icons` or `list`, how new file manager windows start |

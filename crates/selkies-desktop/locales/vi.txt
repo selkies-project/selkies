@@ -327,3 +327,5 @@ Full = Đầy
 Display = Hiển thị
 Percentage = Phần trăm
 Both = Cả hai
+Focus = Tiêu điểm
+Focus follows mouse = Tiêu điểm theo con trỏ chuột

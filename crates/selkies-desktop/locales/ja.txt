@@ -327,3 +327,5 @@ Full = 満充電
 Display = 表示
 Percentage = パーセント
 Both = 両方
+Focus = フォーカス
+Focus follows mouse = フォーカスがマウスに追従する

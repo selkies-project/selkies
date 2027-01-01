@@ -327,3 +327,5 @@ Full = Заряжена
 Display = Отображение
 Percentage = Проценты
 Both = Оба
+Focus = Фокус
+Focus follows mouse = Фокус следует за указателем мыши

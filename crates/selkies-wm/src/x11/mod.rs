@@ -490,8 +490,28 @@ pub fn spawn(
     env: Arc<Mutex<SessionEnv>>,
     control: Arc<SessionControl>,
 ) -> Result<ManagerHandle, String> {
+    spawn_inner(display, env, control, None)
+}
+
+/// Start the manager on `display` with an explicit configuration (isolated from host config files).
+pub fn spawn_with_config(
+    display: &str,
+    env: Arc<Mutex<SessionEnv>>,
+    control: Arc<SessionControl>,
+    config: crate::config::Config,
+) -> Result<ManagerHandle, String> {
+    spawn_inner(display, env, control, Some(config))
+}
+
+fn spawn_inner(
+    display: &str,
+    env: Arc<Mutex<SessionEnv>>,
+    control: Arc<SessionControl>,
+    config: Option<crate::config::Config>,
+) -> Result<ManagerHandle, String> {
     let running = Arc::new(AtomicBool::new(true));
-    let mut manager = Manager::connect(display, env.clone(), control.clone(), running.clone())?;
+    let mut manager =
+        Manager::connect_with_config(display, env.clone(), control.clone(), running.clone(), config)?;
     manager.shell = Some(ShellSupervisor::new(env, control));
     let (sender, receiver) = mpsc::channel();
     let (wake, woken) = UnixStream::pair().map_err(|e| e.to_string())?;
@@ -615,11 +635,12 @@ fn supported(a: &Atoms) -> Vec<xproto::Atom> {
 }
 
 impl Manager {
-    fn connect(
+    fn connect_with_config(
         display: &str,
         env: Arc<Mutex<SessionEnv>>,
         control: Arc<SessionControl>,
         running: Arc<AtomicBool>,
+        config: Option<crate::config::Config>,
     ) -> Result<Manager, String> {
         let (conn, screen) = RustConnection::connect(Some(display)).map_err(|e| format!("{display}: {e}"))?;
         let screen_info = conn.setup().roots.get(screen).ok_or("no screen")?.clone();
@@ -730,7 +751,10 @@ impl Manager {
         let cursors = load_cursor_handle(&conn, screen);
         conn.flush().map_err(|e| e.to_string())?;
         let launcher = Box::new(crate::session::ShellLauncher::new(env, control));
-        let engine = Engine::new(Backend::X11, launcher);
+        let engine = match config {
+            Some(config) => Engine::with_config(Backend::X11, launcher, config),
+            None => Engine::new(Backend::X11, launcher),
+        };
         let visual = Visual {
             depth: screen_info.root_depth,
             visual: screen_info.root_visual,
@@ -2465,20 +2489,8 @@ impl Manager {
                     under,
                 ));
             }
-            XEvent::EnterNotify(e) | XEvent::LeaveNotify(e) => {
-                self.last_time = e.time;
-                let under = self.under_at(e.event, e.child);
-                self.dispatch(Event::Pointer(
-                    PointerEvent {
-                        x: f64::from(e.root_x) / f64::from(self.scale),
-                        y: f64::from(e.root_y) / f64::from(self.scale),
-                        kind: PointerKind::Motion,
-                        modifiers: self.keymap.modifiers(e.state.into()),
-                        time: e.time,
-                    },
-                    under,
-                ));
-            }
+            XEvent::EnterNotify(e) => self.crossed(&e, true),
+            XEvent::LeaveNotify(e) => self.crossed(&e, false),
             XEvent::KeyPress(e) => {
                 self.last_time = e.time;
                 self.key(e.detail, e.state.into(), true);
@@ -2512,6 +2524,34 @@ impl Manager {
             }
             _ => {}
         }
+    }
+
+    /// The pointer `entered` a window or left one, a motion to the engine. The focus follows it
+    /// only into a window, by the user's own hand: a menu, a window switch, or a replayed click
+    /// that ends makes crossings too, and a held button is a drag.
+    fn crossed(&mut self, e: &xproto::EnterNotifyEvent, entered: bool) {
+        self.last_time = e.time;
+        let held = e.state.intersects(
+            xproto::KeyButMask::BUTTON1
+                | xproto::KeyButMask::BUTTON2
+                | xproto::KeyButMask::BUTTON3
+                | xproto::KeyButMask::BUTTON4
+                | xproto::KeyButMask::BUTTON5,
+        );
+        let follows = entered && e.mode == xproto::NotifyMode::NORMAL && !held;
+        let under = self.under_at(e.event, e.child);
+        self.engine.pause_follow_mouse(!follows);
+        self.dispatch(Event::Pointer(
+            PointerEvent {
+                x: f64::from(e.root_x) / f64::from(self.scale),
+                y: f64::from(e.root_y) / f64::from(self.scale),
+                kind: PointerKind::Motion,
+                modifiers: self.keymap.modifiers(e.state.into()),
+                time: e.time,
+            },
+            under,
+        ));
+        self.engine.pause_follow_mouse(false);
     }
 
     /// What lies under an event: the managed window the event or its child belongs to.

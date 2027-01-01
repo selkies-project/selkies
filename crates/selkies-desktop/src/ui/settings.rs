@@ -73,6 +73,9 @@ use crate::xkb::Key;
 use selkies_draw::appearance::FOLLOW_BROWSER;
 use selkies_draw::style::SCHEMES;
 
+/// Settings key for focus-follows-mouse.
+const FOLLOW_MOUSE: &str = "follow_mouse";
+
 /// Width the settings window opens at.
 pub const WIDTH: i32 = 900;
 /// Height the settings window opens at.
@@ -1562,7 +1565,7 @@ fn page_keys(d: &Desktop) -> Vec<&'static str> {
             .chain([FOLLOW_BROWSER])
             .collect(),
         Page::Colors => COLOR_KEYS.iter().copied().chain([FOLLOW_BROWSER]).collect(),
-        Page::Windows => WINDOW_KEYS.to_vec(),
+        Page::Windows => WINDOW_KEYS.iter().copied().chain([FOLLOW_MOUSE]).collect(),
         Page::Wallpaper => {
             let mut keys: Vec<&'static str> = WALLPAPER_KEYS.iter().map(|k| wallpaper_key(d, k)).collect();
             if d.settings.monitor.is_none() {
@@ -2882,6 +2885,8 @@ fn build(d: &Desktop, frame: Rect, scroll: f64, view: View) -> Layout {
                 slider_value(d, "window_corners"),
                 "px",
             );
+            groups.group(tr("Focus"));
+            groups.switch(tr("Focus follows mouse"), FOLLOW_MOUSE, d.config.follow_mouse);
         }
     }
     groups.finish();
@@ -5716,5 +5721,46 @@ mod tests {
         assert_eq!(d.settings.focus, Some(Field::StartLabel));
         assert_eq!(d.settings.field_scroll, 0);
         assert_eq!(d.settings.caret, 0);
+    }
+
+    #[test]
+    fn windows_page_toggles_and_resets_follow_mouse() {
+        let mut d = Desktop::load(false);
+        d.settings.id = Some(1);
+        d.settings.geometry = Geometry {
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1,
+            configured: true,
+        };
+        d.settings.page = Page::Windows;
+        d.config.follow_mouse = false;
+
+        let toggle_on = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.label == tr("Focus follows mouse"))
+            .expect("follow_mouse switch");
+        assert!(!toggle_on.active);
+        assert_eq!(
+            toggle_on.action,
+            Action::Set(vec![(FOLLOW_MOUSE, "true".to_string())])
+        );
+
+        d.config.follow_mouse = true;
+        let toggle_off = layout(&d)
+            .controls
+            .into_iter()
+            .find(|c| c.label == tr("Focus follows mouse"))
+            .expect("follow_mouse switch");
+        assert!(toggle_off.active);
+        assert_eq!(
+            toggle_off.action,
+            Action::Set(vec![(FOLLOW_MOUSE, "false".to_string())])
+        );
+
+        assert!(page_keys(&d).contains(&FOLLOW_MOUSE));
+        d.settings.page = Page::Theme;
+        assert!(!page_keys(&d).contains(&FOLLOW_MOUSE));
     }
 }

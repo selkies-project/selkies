@@ -327,3 +327,5 @@ Full = Carica
 Display = Visualizzazione
 Percentage = Percentuale
 Both = Entrambi
+Focus = Fuoco
+Focus follows mouse = Il fuoco segue il mouse

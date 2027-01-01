@@ -327,3 +327,5 @@ Full = Puno
 Display = Pagpapakita
 Percentage = Porsyento
 Both = Pareho
+Focus = Pokus
+Focus follows mouse = Sinusundan ng pokus ang mouse

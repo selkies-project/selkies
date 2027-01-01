@@ -327,3 +327,5 @@ Full = Vol
 Display = Weergave
 Percentage = Percentage
 Both = Beide
+Focus = Focus
+Focus follows mouse = Focus volgt de muis

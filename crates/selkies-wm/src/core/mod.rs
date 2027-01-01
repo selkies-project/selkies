@@ -448,6 +448,12 @@ pub struct Engine {
     /// Focus history, most recent first.
     mru: Vec<WindowId>,
     focus: Option<WindowId>,
+    /// Last eligible client window under the pointer, for edge-triggered follow-mouse focus.
+    hovered_window: Option<WindowId>,
+    /// Whether pointer motion leaves the focus where it is ([`Engine::pause_follow_mouse`]).
+    follow_paused: bool,
+    /// Pending globally-active X11 focus offer (`(window, raise_on_confirm)`).
+    pending_x11_focus: Option<(WindowId, bool)>,
     pointer: (f64, f64),
     press: Option<Press>,
     last_click: Option<(u32, Context, Option<WindowId>, u32)>,
@@ -497,8 +503,18 @@ impl Engine {
     /// started through `launcher`.
     pub fn new(backend: Backend, launcher: Box<dyn Launcher>) -> Engine {
         let config = Config::load(backend, launcher.policy());
-        let menus = Menus::load(&config);
         let theme = ThemeWatch::new();
+        Engine::build(backend, launcher, config, theme)
+    }
+
+    /// An engine built with an explicit configuration (for integration tests isolated from
+    /// host user config files).
+    pub fn with_config(backend: Backend, launcher: Box<dyn Launcher>, config: Config) -> Engine {
+        Engine::build(backend, launcher, config, ThemeWatch::empty())
+    }
+
+    fn build(backend: Backend, launcher: Box<dyn Launcher>, config: Config, theme: ThemeWatch) -> Engine {
+        let menus = Menus::load(&config);
         crate::i18n::select(
             selkies_draw::style::desktop_values()
                 .get("language")
@@ -550,6 +566,9 @@ impl Engine {
             stack: Vec::new(),
             mru: Vec::new(),
             focus: None,
+            hovered_window: None,
+            follow_paused: false,
+            pending_x11_focus: None,
             pointer: (0.0, 0.0),
             press: None,
             last_click: None,
@@ -729,6 +748,9 @@ impl Engine {
         self.menus = Menus::load(&config);
         self.apps = None;
         self.config = config;
+        if !self.follow_mouse() {
+            self.hovered_window = None;
+        }
         self.close_menu();
         let ids: Vec<_> = self.windows.keys().copied().collect();
         for id in ids {
@@ -1322,6 +1344,12 @@ impl Engine {
         }
         self.stack.retain(|w| *w != id);
         self.out.push(Command::Frame { id, frame: None });
+        if self.hovered_window == Some(id) {
+            self.hovered_window = None;
+        }
+        if self.pending_x11_focus.is_some_and(|(w, _)| w == id) {
+            self.pending_x11_focus = None;
+        }
         if self.focus == Some(id) {
             self.focus_fallback();
         }
@@ -1360,11 +1388,12 @@ impl Engine {
             win.focusable = Win::accepts_focus(&info);
         }
         let was = std::mem::replace(&mut win.info, info);
-        let (decoration_changed, parent_changed) = {
+        let (decoration_changed, parent_changed, type_changed) = {
             let win = &self.windows[&id];
             (
                 was.decoration != win.info.decoration || was.window_type != win.info.window_type,
                 was.parent != win.info.parent,
+                was.window_type != win.info.window_type,
             )
         };
         if decoration_changed {
@@ -1372,7 +1401,7 @@ impl Engine {
             self.fit_state(id);
             self.configure(id);
         }
-        if parent_changed {
+        if parent_changed || type_changed {
             self.emit_stack();
         }
         self.render_frame(id);
@@ -1417,10 +1446,19 @@ impl Engine {
         if win.sent == Some((rect, states)) {
             return;
         }
+        let stack_relevant_changed = win.sent.is_none_or(|(prev_rect, prev_states)| {
+            prev_rect != rect
+                || prev_states.maximized != states.maximized
+                || prev_states.fullscreen != states.fullscreen
+                || prev_states.minimized != states.minimized
+                || prev_states.hidden != states.hidden
+        });
         win.sent = Some((rect, states));
         self.out.push(Command::Configure { id, rect, states });
-        // A window's layer can follow its rectangle (`stands_in_for_fullscreen`).
-        self.emit_stack();
+        // A window's layer can follow its rectangle (`stands_in_for_fullscreen`) or its states.
+        if stack_relevant_changed {
+            self.emit_stack();
+        }
     }
 
     /// Size a fullscreen window to its output and a maximized one to its output's work area.
@@ -2338,6 +2376,13 @@ impl Engine {
             self.render_cycle();
         }
         let focus_hidden = self.focus.and_then(|f| self.win(f)).is_some_and(|w| !w.shown());
+        if self
+            .hovered_window
+            .and_then(|h| self.win(h))
+            .is_some_and(|w| !w.shown())
+        {
+            self.hovered_window = None;
+        }
         if focus_hidden || self.focus.is_none() {
             self.focus_fallback();
         }
@@ -2375,6 +2420,9 @@ impl Engine {
                 win.desktop = desktop;
             }
             if self.refresh_hidden(child) {
+                if self.hovered_window == Some(child) && !self.windows[&child].shown() {
+                    self.hovered_window = None;
+                }
                 if self.focus == Some(child) && !self.windows[&child].shown() {
                     self.focus_fallback_excluding(child);
                 }
@@ -2487,6 +2535,9 @@ impl Engine {
         if on {
             let rect = win.rect;
             let target = Effects::minimize_target(win.taskbar, self.output_rect(win.output));
+            if self.hovered_window == Some(id) {
+                self.hovered_window = None;
+            }
             if self.focus == Some(id) {
                 self.focus_fallback_excluding(id);
             }
@@ -2530,6 +2581,9 @@ impl Engine {
         self.out.push(Command::Frame { id, frame: None });
         if let Some(win) = self.windows.get_mut(&id) {
             win.frame_key = None;
+        }
+        if self.hovered_window == Some(id) {
+            self.hovered_window = None;
         }
         self.configure(id);
         self.emit_stack();
@@ -2686,47 +2740,83 @@ impl Engine {
         self.win(id).is_some_and(|win| win.x11_focus_via_protocol)
     }
 
+    /// Whether the focus follows the mouse: the desktop's setting, else `rc.xml`'s.
+    pub(crate) fn follow_mouse(&self) -> bool {
+        self.theme.follow_mouse.unwrap_or(self.config.follow_mouse)
+    }
+
+    pub(crate) fn raise_on_focus(&self) -> bool {
+        self.config.raise_on_focus
+    }
+
+    /// Whether the pointer events that come now may move a focus that follows the mouse. An X11
+    /// crossing is a motion to the engine, but one that leaves a window, or that a grab's begin
+    /// or end makes under a pointer at rest, is not the user's going there.
+    pub(crate) fn pause_follow_mouse(&mut self, paused: bool) {
+        self.follow_paused = paused;
+    }
+
     /// Commit a focus handoff observed by the X11 backend without issuing another request.
     pub(crate) fn confirm_x11_focus(&mut self, id: WindowId, out: &mut Vec<Command>) -> bool {
         if self.focus == Some(id) || !self.win(id).is_some_and(|win| win.shown() && win.focusable) {
             return false;
         }
-        self.record_focus(Some(id));
+        let raise = match self.pending_x11_focus.take() {
+            Some((pending, r)) if pending == id => r,
+            _ => true,
+        };
+        self.record_focus_with_raise(Some(id), raise);
         self.tell_bar_edge();
         out.append(&mut self.out);
         true
     }
 
     fn set_focus(&mut self, id: Option<WindowId>) {
+        self.set_focus_with_raise(id, true);
+    }
+
+    fn set_focus_with_raise(&mut self, id: Option<WindowId>, raise: bool) {
         let id = id
             .map(|i| self.focus_target(i))
             .filter(|i| self.win(*i).is_some_and(|w| w.shown()));
         let id = match id {
             Some(i) if !self.windows[&i].focusable => {
-                self.raise(i);
+                if raise {
+                    self.raise(i);
+                }
                 return;
             }
             other => other,
         };
         if self.focus == id {
-            if let Some(i) = id {
+            if self.pending_x11_focus.take().is_some() {
+                self.out.push(Command::Focus(id));
+            }
+            if raise && let Some(i) = id {
                 self.raise(i);
             }
             return;
         }
         if let Some(id) = id.filter(|id| self.x11_focus_via_protocol(*id)) {
+            if !raise && self.pending_x11_focus.is_some_and(|(w, _)| w == id) {
+                return;
+            }
+            self.pending_x11_focus = self.follow_mouse().then_some((id, raise));
             if self.focus.is_none() {
                 self.out.push(Command::Focus(None));
             }
             self.out.push(Command::Focus(Some(id)));
-            self.raise(id);
+            if raise {
+                self.raise(id);
+            }
             return;
         }
+        self.pending_x11_focus = None;
         self.out.push(Command::Focus(id));
-        self.record_focus(id);
+        self.record_focus_with_raise(id, raise);
     }
 
-    fn record_focus(&mut self, id: Option<WindowId>) {
+    fn record_focus_with_raise(&mut self, id: Option<WindowId>, raise: bool) {
         let previous = self.focus;
         self.focus = id;
         if let Some(prev) = previous {
@@ -2740,10 +2830,18 @@ impl Engine {
                 win.attention = false;
             }
             self.configure(i);
-            self.raise(i);
+            if raise {
+                self.raise(i);
+            }
             self.render_frame(i);
         }
-        self.emit_stack();
+        let changes_layer = |w: Option<WindowId>| {
+            w.and_then(|id| self.win(id))
+                .is_some_and(|win| win.fullscreen || self.stands_in_for_fullscreen(win))
+        };
+        if raise || id.is_none() || changes_layer(previous) || changes_layer(id) {
+            self.emit_stack();
+        }
     }
 
     fn focus_fallback(&mut self) {
@@ -3243,6 +3341,9 @@ impl Engine {
             other => other.saturating_sub(0x110) + 1,
         };
         if self.menu.is_some() {
+            if matches!(event.kind, PointerKind::Motion) {
+                self.maybe_follow_mouse(under.window);
+            }
             return self.menu_pointer(event, button_number);
         }
         if let Some(grab) = self.grab.clone() {
@@ -3298,12 +3399,18 @@ impl Engine {
                     };
                 }
                 if under.top_layer {
+                    if let Some(id) = self.hovered_window
+                        && !self.frame_rect(id).contains_f64(event.x, event.y)
+                    {
+                        self.hovered_window = None;
+                    }
                     self.clear_hover();
                     self.set_cursor("default");
                     return Verdict::Pass;
                 }
                 let (context, window) = self.hit(event.x, event.y, &under);
                 self.set_hover(context, window);
+                self.maybe_follow_mouse(window);
                 if matches!(context, Context::Client | Context::Root | Context::Desktop) {
                     Verdict::Pass
                 } else {
@@ -3473,6 +3580,49 @@ impl Engine {
                 win.hover = None;
             }
             self.render_frame(id);
+        }
+    }
+
+    /// Filter `window` to an eligible sloppy-focus client, excluding hidden, unfocusable,
+    /// desktop, and dock windows.
+    fn eligible_hover_target(&self, window: Option<WindowId>) -> Option<WindowId> {
+        let id = window?;
+        let win = self.win(id)?;
+        (win.shown()
+            && win.focusable
+            && !matches!(win.info.window_type, WindowType::Desktop | WindowType::Dock))
+        .then_some(id)
+    }
+
+    /// Focus the window the pointer has come to, where the focus follows the mouse. Only the
+    /// coming counts (`hovered_window`): a pointer moved within a window leaves the focus where a
+    /// key, a click, or a new window put it. A menu, a window switch, a drag, or a held button
+    /// keeps the focus until it ends.
+    fn maybe_follow_mouse(&mut self, window: Option<WindowId>) {
+        if !self.follow_mouse() {
+            self.hovered_window = None;
+            return;
+        }
+        let target = self.eligible_hover_target(window);
+        if target == self.hovered_window {
+            return;
+        }
+        if self.follow_paused
+            || self.menu.is_some()
+            || self.cycle.is_some()
+            || self.grab.is_some()
+            || self.press.is_some()
+        {
+            // The pointer has left the window it was in, which may have the focus again when it
+            // comes back.
+            if target.is_some() {
+                self.hovered_window = None;
+            }
+            return;
+        }
+        self.hovered_window = target;
+        if let Some(id) = target {
+            self.set_focus_with_raise(Some(id), self.raise_on_focus());
         }
     }
 
@@ -4916,6 +5066,9 @@ impl Engine {
             }
             if self.theme.poll(now) {
                 self.look_generation += 1;
+                if !self.follow_mouse() {
+                    self.hovered_window = None;
+                }
                 crate::i18n::select(
                     selkies_draw::style::desktop_values()
                         .get("language")
@@ -5479,9 +5632,11 @@ mod tests {
         let spawned = Arc::new(Mutex::new(Vec::new()));
         let mut engine = Engine::new(Backend::Wayland, Box::new(Recorder(spawned.clone())));
         engine.config = Config::default();
+        engine.config.overrides_seen = crate::config::modified(&crate::config::overrides_path());
         engine.menus = Menus::default();
         engine.memory = WindowMemory::transient();
         engine.theme.desktops = None;
+        engine.theme.follow_mouse = None;
         engine.desktop_count = engine.configured_desktops();
         let mut out = Vec::new();
         engine.handle(
@@ -7205,6 +7360,7 @@ mod tests {
     fn a_borderless_window_the_size_of_its_output_covers_the_bar_while_focused() {
         let mut engine = Engine::new(Backend::X11, Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))));
         engine.config = Config::default();
+        engine.config.overrides_seen = crate::config::modified(&crate::config::overrides_path());
         engine.menus = Menus::default();
         engine.memory = WindowMemory::transient();
         let mut out = Vec::new();
@@ -7793,5 +7949,638 @@ mod tests {
             engine.windows[&1].rect,
             Rect::new(before.x + 20, before.y + 10, before.w, before.h)
         );
+    }
+
+    fn motion_at(x: f64, y: f64, under: Under, time: u32) -> Event {
+        Event::Pointer(
+            PointerEvent {
+                x,
+                y,
+                kind: PointerKind::Motion,
+                modifiers: Modifiers::default(),
+                time,
+            },
+            under,
+        )
+    }
+
+    #[test]
+    fn follow_mouse_disabled_preserves_click_to_focus() {
+        let (mut engine, _) = engine();
+        assert!(!engine.follow_mouse());
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        assert_eq!(engine.focus, Some(2));
+
+        let rect1 = engine.windows[&1].rect;
+        let mut out = Vec::new();
+        engine.handle(
+            motion_at(
+                f64::from(rect1.x) + 40.0,
+                f64::from(rect1.y) + 40.0,
+                Under {
+                    window: Some(1),
+                    ..Under::default()
+                },
+                10,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
+    }
+
+    #[test]
+    fn follow_mouse_cross_monitor_and_same_monitor_respects_raise_on_focus() {
+        let (mut engine, _) = engine();
+        engine.config.follow_mouse = true;
+        engine.config.raise_on_focus = false;
+        let mut out = Vec::new();
+        engine.handle(
+            Event::Outputs(vec![
+                OutputInfo {
+                    id: 0,
+                    rect: Rect::new(0, 0, 1280, 800),
+                    workarea: Rect::new(0, 0, 1280, 768),
+                    scale: 1.0,
+                    primary: true,
+                },
+                OutputInfo {
+                    id: 1,
+                    rect: Rect::new(1280, 0, 1280, 800),
+                    workarea: Rect::new(1280, 0, 1280, 768),
+                    scale: 1.0,
+                    primary: false,
+                },
+            ]),
+            &mut out,
+        );
+        open(&mut engine, 1, 500, 400);
+        engine.handle(Event::Added(WindowInfo { output: 1, ..info(2) }), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 500, h: 400 },
+            },
+            &mut out,
+        );
+        engine.set_rect(2, Rect::new(1320, 60, 500, 400));
+        open(&mut engine, 3, 250, 200);
+        let rect1 = engine.windows[&1].rect;
+        let rect2 = engine.windows[&2].rect;
+        engine.set_rect(3, Rect::new(rect1.x + 150, rect1.y + 80, 250, 200));
+        engine.out.clear();
+        assert_eq!(engine.focus, Some(3));
+        assert_eq!(engine.stack, [1, 2, 3]);
+
+        // Cross-monitor hover to window 2 focuses it without raising.
+        out.clear();
+        engine.handle(
+            motion_at(
+                f64::from(rect2.x) + 40.0,
+                f64::from(rect2.y) + 40.0,
+                Under {
+                    window: Some(2),
+                    ..Under::default()
+                },
+                20,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+        assert_eq!(engine.stack, [1, 2, 3]);
+        assert!(!out.iter().any(|c| matches!(c, Command::Stack(_))));
+
+        // Same-monitor hover to exposed region of window 1 focuses 1 while keeping 3 on top.
+        out.clear();
+        engine.handle(
+            motion_at(
+                f64::from(rect1.x) + 20.0,
+                f64::from(rect1.y) + 20.0,
+                Under {
+                    window: Some(1),
+                    ..Under::default()
+                },
+                21,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.stack, [1, 2, 3]);
+        assert!(!out.iter().any(|c| matches!(c, Command::Stack(_))));
+
+        // With raise_on_focus enabled, hovering window 2 and then window 1 raises it.
+        engine.config.raise_on_focus = true;
+        engine.handle(
+            motion_at(
+                f64::from(rect2.x) + 40.0,
+                f64::from(rect2.y) + 40.0,
+                Under {
+                    window: Some(2),
+                    ..Under::default()
+                },
+                22,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+        assert_eq!(engine.stack, [1, 3, 2]);
+    }
+
+    #[test]
+    fn follow_mouse_sloppy_focus_ignores_desktop_dock_root_and_unfocusable() {
+        let (mut engine, _) = engine();
+        engine.config.follow_mouse = true;
+        open(&mut engine, 1, 400, 300);
+        let mut out = Vec::new();
+        engine.handle(
+            Event::Added(WindowInfo {
+                window_type: WindowType::Dock,
+                accepts_focus: false,
+                requested: Some(Rect::new(0, 0, 1280, 40)),
+                positioned: true,
+                ..info(2)
+            }),
+            &mut out,
+        );
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 1280, h: 40 },
+            },
+            &mut out,
+        );
+        engine.handle(
+            Event::Added(WindowInfo {
+                window_type: WindowType::Desktop,
+                accepts_focus: false,
+                requested: Some(Rect::new(0, 0, 1280, 800)),
+                positioned: true,
+                ..info(3)
+            }),
+            &mut out,
+        );
+        engine.handle(
+            Event::Mapped {
+                id: 3,
+                size: Size { w: 1280, h: 800 },
+            },
+            &mut out,
+        );
+        engine.handle(
+            Event::Added(WindowInfo {
+                window_type: WindowType::Notification,
+                accepts_focus: false,
+                requested: Some(Rect::new(900, 60, 200, 80)),
+                positioned: true,
+                ..info(4)
+            }),
+            &mut out,
+        );
+        engine.handle(
+            Event::Mapped {
+                id: 4,
+                size: Size { w: 200, h: 80 },
+            },
+            &mut out,
+        );
+
+        let rect1 = engine.windows[&1].rect;
+        engine.handle(
+            motion_at(
+                f64::from(rect1.x) + 40.0,
+                f64::from(rect1.y) + 40.0,
+                Under {
+                    window: Some(1),
+                    ..Under::default()
+                },
+                10,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+
+        for (x, y, under) in [
+            (
+                100.0,
+                10.0,
+                Under {
+                    window: Some(2),
+                    ..Under::default()
+                },
+            ),
+            (
+                1200.0,
+                700.0,
+                Under {
+                    window: Some(3),
+                    desktop: true,
+                    ..Under::default()
+                },
+            ),
+            (1200.0, 720.0, Under::default()),
+            (
+                950.0,
+                80.0,
+                Under {
+                    window: Some(4),
+                    ..Under::default()
+                },
+            ),
+        ] {
+            out.clear();
+            engine.handle(motion_at(x, y, under, 11), &mut out);
+            assert_eq!(engine.focus, Some(1));
+            assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
+        }
+
+        // Entering window 1 again after leaving to root still triggers focus-follows-mouse.
+        open(&mut engine, 5, 300, 200);
+        assert_eq!(engine.focus, Some(5));
+        engine.handle(
+            motion_at(
+                f64::from(rect1.x) + 40.0,
+                f64::from(rect1.y) + 40.0,
+                Under {
+                    window: Some(1),
+                    ..Under::default()
+                },
+                12,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+    }
+
+    #[test]
+    fn follow_mouse_edge_trigger_preserves_alt_tab_and_top_layer_popups() {
+        let (mut engine, _) = engine();
+        engine.config.follow_mouse = true;
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        let rect1 = engine.windows[&1].rect;
+        let under1 = Under {
+            window: Some(1),
+            ..Under::default()
+        };
+        let mut out = Vec::new();
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 30.0, f64::from(rect1.y) + 30.0, under1, 10),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+
+        // Alt-Tab switches focus to window 2 while the pointer stays inside window 1.
+        engine.cycle_step(1);
+        engine.finish_cycle(true);
+        engine.out.clear();
+        assert_eq!(engine.focus, Some(2));
+
+        // Moving 1px inside window 1 must not undo Alt-Tab.
+        out.clear();
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 31.0, f64::from(rect1.y) + 31.0, under1, 11),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
+
+        // Hovering a top-layer popup and then dismissing it back onto window 1 must not reset
+        // `hovered_window` and bounce focus back to window 1.
+        engine.handle(
+            motion_at(
+                f64::from(rect1.x) + 35.0,
+                f64::from(rect1.y) + 35.0,
+                Under {
+                    window: None,
+                    top_layer: true,
+                    desktop: false,
+                },
+                12,
+            ),
+            &mut out,
+        );
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 35.0, f64::from(rect1.y) + 35.0, under1, 13),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+
+        // Leaving window 1 to root and re-entering window 1 moves focus back to window 1.
+        engine.handle(motion_at(1200.0, 700.0, Under::default(), 14), &mut out);
+        assert_eq!(engine.focus, Some(2));
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 35.0, f64::from(rect1.y) + 35.0, under1, 15),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+    }
+
+    #[test]
+    fn follow_mouse_x11_take_focus_deduplicates_and_preserves_stack() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        engine.config.follow_mouse = true;
+        engine.config.raise_on_focus = false;
+        open(&mut engine, 1, 500, 400);
+        let mut out = Vec::new();
+        engine.handle(Event::Added(info(2)), &mut out);
+        engine.set_x11_focus_via_protocol(2, true);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 300, h: 200 },
+            },
+            &mut out,
+        );
+        // Put window 1 on top of window 2.
+        engine.set_focus(Some(1));
+        engine.out.clear();
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.stack, [2, 1]);
+
+        let rect2 = engine.windows[&2].rect;
+        out.clear();
+        engine.handle(
+            motion_at(
+                f64::from(rect2.x) + 20.0,
+                f64::from(rect2.y) + 20.0,
+                Under {
+                    window: Some(2),
+                    ..Under::default()
+                },
+                20,
+            ),
+            &mut out,
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|c| matches!(c, Command::Focus(Some(2))))
+                .count(),
+            1
+        );
+        assert!(!out.iter().any(|c| matches!(c, Command::Stack(_))));
+
+        // Leaving to root and re-entering window 2 while the offer is still pending must not
+        // spam another WM_TAKE_FOCUS offer.
+        out.clear();
+        engine.handle(motion_at(1200.0, 700.0, Under::default(), 21), &mut out);
+        engine.handle(
+            motion_at(
+                f64::from(rect2.x) + 20.0,
+                f64::from(rect2.y) + 20.0,
+                Under {
+                    window: Some(2),
+                    ..Under::default()
+                },
+                22,
+            ),
+            &mut out,
+        );
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
+
+        // Confirming the hover-triggered offer commits focus without raising window 2 over 1.
+        out.clear();
+        assert!(engine.confirm_x11_focus(2, &mut out));
+        assert_eq!(engine.focus, Some(2));
+        assert_eq!(engine.stack, [2, 1]);
+        assert!(!out.iter().any(|c| matches!(c, Command::Stack(_))));
+    }
+
+    #[test]
+    fn follow_mouse_live_reload_toggles_and_clears_hover_tracking() {
+        let (mut engine, _) = engine();
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        let rect1 = engine.windows[&1].rect;
+        let rect2 = engine.windows[&2].rect;
+        let mut out = Vec::new();
+
+        let mut values = HashMap::new();
+        values.insert("follow_mouse".to_string(), "true".to_string());
+        assert!(engine.theme.apply_values(&values));
+        assert!(engine.follow_mouse());
+
+        engine.handle(
+            motion_at(
+                f64::from(rect1.x) + 20.0,
+                f64::from(rect1.y) + 20.0,
+                Under {
+                    window: Some(1),
+                    ..Under::default()
+                },
+                30,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.hovered_window, Some(1));
+
+        values.insert("follow_mouse".to_string(), "false".to_string());
+        assert!(engine.theme.apply_values(&values));
+        assert!(!engine.follow_mouse());
+        engine.handle(
+            motion_at(
+                f64::from(rect2.x) + 20.0,
+                f64::from(rect2.y) + 20.0,
+                Under {
+                    window: Some(2),
+                    ..Under::default()
+                },
+                31,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.hovered_window, None);
+    }
+
+    #[test]
+    fn follow_mouse_top_layer_panel_excursion_clears_hover_for_refocus() {
+        let (mut engine, _) = engine();
+        engine.config.follow_mouse = true;
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        let rect1 = engine.windows[&1].rect;
+        let under1 = Under {
+            window: Some(1),
+            ..Under::default()
+        };
+        let mut out = Vec::new();
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 30.0, f64::from(rect1.y) + 30.0, under1, 40),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.hovered_window, Some(1));
+
+        // Moving onto a top-layer panel outside window 1's frame clears `hovered_window` so
+        // activating window 2 from the taskbar and moving back onto window 1 refocuses window 1.
+        engine.handle(
+            motion_at(
+                100.0,
+                780.0,
+                Under {
+                    window: None,
+                    top_layer: true,
+                    desktop: false,
+                },
+                41,
+            ),
+            &mut out,
+        );
+        assert_eq!(engine.hovered_window, None);
+
+        engine.handle(
+            Event::Request {
+                id: 2,
+                request: Request::Activate,
+            },
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+
+        engine.handle(
+            motion_at(f64::from(rect1.x) + 30.0, f64::from(rect1.y) + 30.0, under1, 42),
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+    }
+
+    #[test]
+    fn configure_to_emits_stack_when_maximized_changes_without_rect_change() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        let mut out = Vec::new();
+        engine.handle(
+            Event::Outputs(vec![OutputInfo {
+                id: 0,
+                rect: Rect::new(0, 0, 1280, 800),
+                workarea: Rect::new(0, 0, 1280, 800),
+                scale: 1.0,
+                primary: true,
+            }]),
+            &mut out,
+        );
+        let mut dock = info(2);
+        dock.window_type = WindowType::Dock;
+        dock.decoration = pixelflux::wm::Decoration::None;
+        engine.handle(Event::Added(dock), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 1280, h: 40 },
+            },
+            &mut out,
+        );
+
+        let mut w1 = info(1);
+        w1.decoration = pixelflux::wm::Decoration::None;
+        engine.handle(Event::Added(w1), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 1,
+                size: Size { w: 1280, h: 800 },
+            },
+            &mut out,
+        );
+        engine.set_rect(
+            1,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1280,
+                h: 800,
+            },
+        );
+        engine.set_focus(Some(1));
+        assert!(engine.stands_in_for_fullscreen(&engine.windows[&1]));
+        assert_eq!(engine.ordered_stack(), vec![2, 1]);
+
+        engine.out.clear();
+        engine.set_maximized(1, true);
+        assert!(
+            engine.out.iter().any(|c| matches!(
+                c,
+                Command::Configure { id: 1, rect, states }
+                    if *rect == Rect::new(0, 0, 1280, 800) && states.maximized
+            )),
+            "maximizing should keep the 1280x800 rect unchanged while updating maximized state"
+        );
+        assert!(
+            engine
+                .out
+                .iter()
+                .any(|c| matches!(c, Command::Stack(order) if *order == vec![1, 2])),
+            "maximizing a borderless output-sized window must re-emit Command::Stack"
+        );
+    }
+
+    /// Where the focus does not follow the mouse, a window that has it is not given it again
+    /// because another has not answered its offer: the one of its parts that holds it would
+    /// lose it.
+    #[test]
+    fn an_unanswered_focus_offer_leaves_the_focused_window_alone() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        open(&mut engine, 1, 500, 400);
+        let mut out = Vec::new();
+        engine.handle(Event::Added(info(2)), &mut out);
+        engine.set_x11_focus_via_protocol(2, true);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 300, h: 200 },
+            },
+            &mut out,
+        );
+        out.clear();
+        engine.handle(
+            Event::Request {
+                id: 1,
+                request: Request::Activate,
+            },
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
+    }
+
+    /// A window the pointer left during a menu, a drag, or a grab's end takes the focus when the
+    /// pointer comes back to it, whichever window was clicked meanwhile.
+    #[test]
+    fn a_window_left_while_the_focus_was_held_is_entered_anew() {
+        for way in ["menu", "paused"] {
+            let (mut engine, _) = engine();
+            engine.config.follow_mouse = true;
+            open(&mut engine, 1, 400, 300);
+            open(&mut engine, 2, 400, 300);
+            engine.set_rect(1, Rect::new(50, 100, 400, 300));
+            engine.set_rect(2, Rect::new(700, 100, 400, 300));
+            let over = |engine: &mut Engine, id: WindowId| {
+                let rect = engine.windows[&id].rect;
+                let under = Under {
+                    window: Some(id),
+                    ..Under::default()
+                };
+                let (x, y) = (f64::from(rect.x) + 200.0, f64::from(rect.y) + 250.0);
+                engine.handle(motion_at(x, y, under, 1), &mut Vec::new());
+            };
+            over(&mut engine, 2);
+            over(&mut engine, 1);
+            assert_eq!(engine.focus, Some(1));
+            if way == "menu" {
+                engine.open_menu("root-menu", (60, 110), None);
+                assert!(engine.menu.is_some());
+            }
+            engine.pause_follow_mouse(way == "paused");
+            over(&mut engine, 2);
+            assert_eq!(engine.focus, Some(1), "{way}");
+            engine.close_menu();
+            engine.pause_follow_mouse(false);
+            engine.set_focus(Some(2));
+            over(&mut engine, 1);
+            assert_eq!(engine.focus, Some(1), "{way}");
+        }
     }
 }

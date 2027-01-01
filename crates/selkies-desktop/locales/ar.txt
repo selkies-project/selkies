@@ -327,3 +327,5 @@ Full = ممتلئة
 Display = العرض
 Percentage = النسبة المئوية
 Both = كلاهما
+Focus = التركيز
+Focus follows mouse = التركيز يتبع المؤشر

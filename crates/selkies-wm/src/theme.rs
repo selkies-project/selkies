@@ -145,6 +145,8 @@ pub struct ThemeWatch {
     pub icon_theme: Option<String>,
     /// The number of virtual desktops the desktop's `desktops` setting names.
     pub desktops: Option<u32>,
+    /// Whether the desktop's `follow_mouse` setting enables focus-follows-mouse.
+    pub follow_mouse: Option<bool>,
     /// Whether the desktop's colors follow the browser's light or dark scheme
     /// ([`selkies_draw::appearance::follows_browser`]).
     pub follows_browser: bool,
@@ -163,14 +165,30 @@ impl ThemeWatch {
             look: Look::from_values(&values),
             icon_theme: icon_theme(&values),
             desktops: desktops(&values),
+            follow_mouse: follow_mouse(&values),
             follows_browser: selkies_draw::appearance::follows_browser(&values),
+        }
+    }
+
+    /// An empty watch that reads no host configuration files and never reloads on `poll`.
+    pub fn empty() -> ThemeWatch {
+        let empty = HashMap::new();
+        ThemeWatch {
+            path: std::path::PathBuf::new(),
+            seen: None,
+            checked: Instant::now(),
+            look: Look::from_values(&empty),
+            icon_theme: None,
+            desktops: None,
+            follow_mouse: None,
+            follows_browser: selkies_draw::appearance::follows_browser(&empty),
         }
     }
 
     /// Whether the file changed since the last look; the look is reloaded when it did. Looks
     /// at the file no more than once a [`POLL`].
     pub fn poll(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.checked) < POLL {
+        if self.path.as_os_str().is_empty() || now.duration_since(self.checked) < POLL {
             return false;
         }
         self.checked = now;
@@ -179,18 +197,25 @@ impl ThemeWatch {
             return false;
         }
         self.seen = modified;
-        let values = style::desktop_values();
-        let look = Look::from_values(&values);
-        let icon_theme = icon_theme(&values);
-        let desktops = desktops(&values);
-        let follows_browser = selkies_draw::appearance::follows_browser(&values);
+        self.apply_values(&style::desktop_values())
+    }
+
+    /// Take the settings in `values`; whether anything the window manager uses changed.
+    pub(crate) fn apply_values(&mut self, values: &HashMap<String, String>) -> bool {
+        let look = Look::from_values(values);
+        let icon_theme = icon_theme(values);
+        let desktops = desktops(values);
+        let follow_mouse = follow_mouse(values);
+        let follows_browser = selkies_draw::appearance::follows_browser(values);
         let changed = look != self.look
             || icon_theme != self.icon_theme
             || desktops != self.desktops
+            || follow_mouse != self.follow_mouse
             || follows_browser != self.follows_browser;
         self.look = look;
         self.icon_theme = icon_theme;
         self.desktops = desktops;
+        self.follow_mouse = follow_mouse;
         self.follows_browser = follows_browser;
         changed
     }
@@ -217,6 +242,15 @@ fn desktops(values: &HashMap<String, String>) -> Option<u32> {
         .get("desktops")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| *n >= 1)
+}
+
+/// The `follow_mouse` setting as a boolean, `None` where it is missing or malformed.
+fn follow_mouse(values: &HashMap<String, String>) -> Option<bool> {
+    match values.get("follow_mouse").map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if ["true", "yes", "1", "on"].contains(&v.as_str()) => Some(true),
+        Some(v) if ["false", "no", "0", "off"].contains(&v.as_str()) => Some(false),
+        _ => None,
+    }
 }
 
 fn icon_theme(values: &HashMap<String, String>) -> Option<String> {
@@ -246,5 +280,37 @@ mod tests {
             palette.title_shade(Surface::Gradient, true, 0.0),
             palette.title_shade(Surface::Gradient, true, 1.0)
         );
+    }
+
+    #[test]
+    fn follow_mouse_parses_and_updates_via_theme_watch() {
+        let mut values = HashMap::new();
+        assert_eq!(follow_mouse(&values), None);
+        for (raw, expected) in [
+            ("true", Some(true)),
+            ("yes", Some(true)),
+            ("1", Some(true)),
+            ("on", Some(true)),
+            ("false", Some(false)),
+            ("no", Some(false)),
+            ("0", Some(false)),
+            ("off", Some(false)),
+            ("maybe", None),
+        ] {
+            values.insert("follow_mouse".to_string(), raw.to_string());
+            assert_eq!(follow_mouse(&values), expected, "raw={raw}");
+        }
+
+        let mut watch = ThemeWatch::empty();
+        assert!(!watch.poll(watch.next_poll()));
+
+        values.insert("follow_mouse".to_string(), "true".to_string());
+        assert!(watch.apply_values(&values));
+        assert_eq!(watch.follow_mouse, Some(true));
+        assert!(!watch.apply_values(&values));
+
+        values.remove("follow_mouse");
+        assert!(watch.apply_values(&values));
+        assert_eq!(watch.follow_mouse, None);
     }
 }

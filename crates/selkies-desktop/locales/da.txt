@@ -327,3 +327,5 @@ Full = Fuld
 Display = Visning
 Percentage = Procent
 Both = Begge
+Focus = Fokus
+Focus follows mouse = Fokus følger musen
