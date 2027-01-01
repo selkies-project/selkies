@@ -12,7 +12,8 @@
  * (lib/signaling.ts) runs over a stand-in WebSocket, so it is pinned that
  * either is answered with one new socket: a second would register with the
  * session of the first, which the server then closes, and that close would be
- * answered with another.
+ * answered with another. It also pins what the client says first: its hello
+ * and its request for a session together, or the hello alone where it resumes.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -36,7 +37,9 @@ class FakeWebSocket extends EventTarget {
   readyState = 0;
   onmessage: ((event: { data: string }) => void) | null = null;
   constructor() { super(); sockets.push(this); }
-  send(): void {}
+  /** The first word of each line the client sent. */
+  sent: string[] = [];
+  send(line: string): void { this.sent.push(line.split(' ')[0]); }
   close(): void { this.readyState = 3; }
   /** The server takes the session on. */
   async accept(...lines: string[]): Promise<void> {
@@ -77,12 +80,15 @@ newest().fail();
 await wait(700);
 check('a handshake that failed is tried again once', sockets.length === 2, sockets.length);
 
-await newest().accept('HELLO', 'SESSION_OK 7');
+await newest().accept();
+check('a session is asked for along with the hello', newest().sent.join() === 'HELLO,SESSION', newest().sent);
+for (const data of ['HELLO', 'SESSION_OK 7']) newest().onmessage?.({ data });
 const before = sockets.length;
 console.log = () => {};
 newest().fail();
 console.log = said;
 await newest().accept('RESUMED 7');
+check('a client that resumes sends its hello alone', newest().sent.join() === 'HELLO', newest().sent);
 await wait(700);
 check('a session the network cut is resumed over one socket', sockets.length === before + 1 && newest().readyState === 1, sockets.length - before);
 
