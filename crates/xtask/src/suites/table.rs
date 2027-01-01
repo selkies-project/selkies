@@ -88,6 +88,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/output_device_audit.ts", "unit", 120),
     suite("tools/webrtc_uplink_audit.ts", "unit", 120),
     suite("tools/webrtc_playback_audit.ts", "unit", 120),
+    suite("tools/webrtc_stats_audit.ts", "unit", 120),
     suite("tools/input_hold_audit.ts", "unit", 120),
     suite("tools/signaling_reconnect_audit.ts", "unit", 120),
     suite("tools/worker_stripes_audit.ts", "unit", 120),

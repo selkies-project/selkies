@@ -227,6 +227,9 @@ function isClipboardMessage(msg: DataChannelMessage): msg is ClipboardChannelMes
 	return CLIPBOARD_MESSAGES.some((t) => t === msg.type);
 }
 
+/** How long the connection's statistics may take. Firefox never answers for a connection closed while it was asked. */
+const STATS_WAIT_MS = 5000;
+
 /** The dictionary each `getStats` report is, by its `type` (W3C webrtc-stats). */
 interface StatsByType {
 	'transport': RTCTransportStats;
@@ -1497,7 +1500,7 @@ export class WebRTCClient {
 	 * NetEQ concealment counters are the RED acceptance metric; Chrome reports
 	 * opus+red under the codec name `opus`, so RED presence is confirmed from
 	 * the SDP or the packet size, never from `codecName`.
-	 * @returns
+	 * @returns The figures; rejected where the browser gives none within STATS_WAIT_MS, so no caller waits for ever.
 	 */
 	getConnectionStats(): Promise<ConnectionStats> {
 		var pc = this.peerConnection!;
@@ -1545,6 +1548,7 @@ export class WebRTCClient {
 		};
 
 		return new Promise(function (resolve: (value: ConnectionStats) => void, reject: (reason: unknown) => void): void {
+			setTimeout((): void => reject(new Error("the browser gave no statistics")), STATS_WAIT_MS);
 			pc.getStats().then((stats: RTCStatsReport): void => {
 				var reports: ConnectionReports = {
 					transports: {},
