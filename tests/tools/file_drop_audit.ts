@@ -7,7 +7,7 @@
 /** The upload handler consumes a mixed drop and continues after a refusal. @module */
 import { join } from 'node:path';
 import { bind, readSource, WEB } from './core_source.ts';
-import { standIn } from './stand_in.ts';
+import { type StandIn, standIn } from './stand_in.ts';
 import { droppedFiles } from '../../web/selkies-web-core/lib/dropped-files.ts';
 import { distinctNames, randomId } from '../../web/selkies-web-core/lib/util.ts';
 import { elementByTag, isRecord, isTag, messageOf } from '../../web/selkies-web-core/lib/narrow.ts';
@@ -37,10 +37,18 @@ Object.assign(globalThis, {
     XMLHttpRequest: FakeRequest,
 });
 
+let creditUploads = 0;
+class FakeWorker implements StandIn<Worker> {
+    onmessage: Worker['onmessage'] = null;
+    onerror: Worker['onerror'] = null;
+    postMessage(): void { creditUploads++; this.onmessage?.call(standIn<Worker>(this), standIn<MessageEvent>({ data: { type: 'done' } })); }
+    terminate(): void {}
+}
+
 const source = readSource(join(WEB, 'lib', 'file-upload.ts'));
 const moduleBody = source.replace(/^import .*$/gm, '').replace(/^export /gm, '');
 const create = bind(`(() => { ${moduleBody} return createFileUploader; })()`, {
-    droppedFiles, distinctNames, randomId, elementByTag, isTag, messageOf, sessionAuthHeaders, withSessionToken, seeThrough,
+    droppedFiles, distinctNames, randomId, elementByTag, isTag, messageOf, sessionAuthHeaders, withSessionToken, seeThrough, UploadWorker: FakeWorker,
     UPLOAD_ENDPOINT: 'api/upload', UPLOAD_CREDIT_BYTES: 4 * 1024 * 1024, UPLOAD_CHUNK_BYTES: 64 * 1024 * 1024,
     ASK_TIMEOUT_MS: 60000, CREDIT_TIMEOUT_MS: 5000, WORKER_IDLE_MS: 5000,
     isFileEntry: (entry: FileSystemEntry): boolean => entry.isFile,
@@ -86,4 +94,36 @@ await Reflect.apply(made.handleDrop, made, [nextEvent]);
 const directoryFailed = reports.some((r) => r.fileName === 'broken' && r.status === 'error');
 const afterUploaded = requests.includes('after.txt') && reports.some((r) => r.fileName === 'after.txt' && r.status === 'end');
 console.log(`${directoryFailed && afterUploaded ? 'PASS' : 'FAIL'}  [file-drop] an unreadable directory reports its name and does not prevent later files`);
-process.exit(paths && continued && directoryFailed && afterUploaded ? 0 : 1);
+let asks = 0;
+Object.assign(globalThis, { fetch: () => {
+    asks++;
+    return Promise.resolve(new Response('', { status: asks === 1 ? 503 : 200, headers: { 'X-Upload-Credit': 'yes' } }));
+} });
+Object.assign(window, { setTimeout: (): number => 1 });
+const retry = create({});
+if (!isRecord(retry) || typeof retry.handleDragOver !== 'function' || typeof retry.handleDrop !== 'function') throw new Error('retry uploader not created');
+const drag = standIn<DragEvent>({ preventDefault() {}, dataTransfer: standIn<DataTransfer>({}) });
+Reflect.apply(retry.handleDragOver, retry, [drag]);
+await new Promise((resolve) => setTimeout(resolve, 0));
+Reflect.apply(retry.handleDragOver, retry, [drag]);
+await new Promise((resolve) => setTimeout(resolve, 0));
+const quietDrag = asks === 1;
+const large = new File([new Uint8Array(4 * 1024 * 1024)], 'large.bin');
+const transfer = standIn<DataTransfer>({ items: standIn<DataTransferItemList>([
+    standIn<DataTransferItem>({ kind: 'file', getAsFile: () => large }),
+]) });
+const drop = standIn<DragEvent>({ preventDefault() {}, stopPropagation() {}, dataTransfer: transfer });
+await Reflect.apply(retry.handleDrop, retry, [drop]);
+const recovered = asks === 2 && creditUploads === 1;
+console.log(`${quietDrag ? 'PASS' : 'FAIL'}  [file-drop] transient preflight errors do not repeat for drag events`);
+console.log(`${recovered ? 'PASS' : 'FAIL'}  [file-drop] large upload retries a transient preflight error: asks=${asks}, credit=${creditUploads}`);
+let unsupportedAsks = 0;
+Object.assign(globalThis, { fetch: () => { unsupportedAsks++; return Promise.resolve(new Response('', { status: 404 })); } });
+const unsupported = create({});
+if (!isRecord(unsupported) || typeof unsupported.handleDragOver !== 'function' || typeof unsupported.handleDrop !== 'function') throw new Error('unsupported uploader not created');
+Reflect.apply(unsupported.handleDragOver, unsupported, [drag]);
+await new Promise((resolve) => setTimeout(resolve, 0));
+await Reflect.apply(unsupported.handleDrop, unsupported, [drop]);
+const cachedUnsupported = unsupportedAsks === 1;
+console.log(`${cachedUnsupported ? 'PASS' : 'FAIL'}  [file-drop] unsupported preflight remains cached: asks=${unsupportedAsks}`);
+process.exit(paths && continued && directoryFailed && afterUploaded && quietDrag && recovered && cachedUnsupported ? 0 : 1);
