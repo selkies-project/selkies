@@ -1,5 +1,5 @@
 diff --git a/src/client/client_test.rs b/src/client/client_test.rs
-index 9c2f798..79fc68d 100644
+index 9c2f798..45212c3 100644
 --- a/src/client/client_test.rs
 +++ b/src/client/client_test.rs
 @@ -8,6 +8,16 @@ fn test_crypto_provider() -> std::sync::Arc<dyn crypto::RTCCryptoProvider> {
@@ -154,7 +154,7 @@ index 9c2f798..79fc68d 100644
  
      assert!(
          !client.relays.contains_key(&relayed_addr),
-@@ -940,6 +1002,693 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
+@@ -940,6 +1002,730 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
      Ok(())
  }
  
@@ -416,6 +416,43 @@ index 9c2f798..79fc68d 100644
 +        }
 +        other => panic!("expected CreatePermissionResponse, got {other:?}"),
 +    }
++    Ok(())
++}
++
++/// A permission asked for again while the server owes the answer is the same request, under the
++/// same id. Each call used to add one of its own, all of them repeated at every retransmission,
++/// until OSS-Fuzz had a thousand of them leave in one step.
++#[test]
++fn test_a_permission_asked_for_again_is_one_request_until_it_is_answered() -> Result<()> {
++    let start = Instant::now();
++    let (mut client, relayed_addr) = client_with_allocation(start)?;
++    let peer: SocketAddr = STALE_NONCE_PEER.parse().unwrap();
++    let id = client.relay(relayed_addr)?.create_permission(start, peer)?;
++    assert!(id.is_some(), "a new permission is requested");
++    for _ in 0..50 {
++        let again = client.relay(relayed_addr)?.create_permission(start, peer)?;
++        assert_eq!(again, id);
++    }
++    let requests = |client: &mut Client| std::iter::from_fn(|| next_request(client)).count();
++    assert_eq!(requests(&mut client), 1);
++    let due = client.poll_timeout().expect("a retransmission is due");
++    client.handle_timeout(due)?;
++    assert_eq!(requests(&mut client), 1, "and is sent again once");
++
++    // One that ran out of retransmissions makes room for the next.
++    while client.tr_map.size() > 0 {
++        let due = client.poll_timeout().expect("a retransmission is due");
++        client.handle_timeout(due)?;
++    }
++    while client.poll_write().is_some() {}
++    let next = client.relay(relayed_addr)?.create_permission(start, peer)?;
++    assert!(next.is_some() && next != id, "asked for anew");
++    assert_eq!(requests(&mut client), 1);
++    // Another peer's is another request.
++    let other = client
++        .relay(relayed_addr)?
++        .create_permission(start, "203.0.113.77:7000".parse().unwrap())?;
++    assert!(other.is_some() && other != next);
 +    Ok(())
 +}
 +
@@ -848,7 +885,7 @@ index 9c2f798..79fc68d 100644
  /// The authenticated retry after a 401 is a new transaction, and RFC 8489 §6 wants every new
  /// transaction under a fresh, cryptographically random 96-bit id. It used to go out under the
  /// anonymous request's id with its last byte bumped — predictable, and the only reason
-@@ -1355,7 +2104,11 @@ fn test_forged_success_responses_are_discarded() -> Result<()> {
+@@ -1355,7 +2141,11 @@ fn test_forged_success_responses_are_discarded() -> Result<()> {
  /// Servers can't sign all of their errors. One that is signed has to be signed right, though.
  #[test]
  fn test_error_responses_may_be_unsigned() -> Result<()> {
@@ -861,7 +898,7 @@ index 9c2f798..79fc68d 100644
          for (mut test, request) in signed_requests()? {
              let error = build(
                  &[
-@@ -1373,7 +2126,7 @@ fn test_error_responses_may_be_unsigned() -> Result<()> {
+@@ -1373,7 +2163,7 @@ fn test_error_responses_may_be_unsigned() -> Result<()> {
              assert_eq!(
                  !test.client.has_transaction(&request.transaction_id),
                  accepted,
@@ -870,7 +907,7 @@ index 9c2f798..79fc68d 100644
                  request.typ.method
              );
          }
-@@ -1414,11 +2167,12 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
+@@ -1414,11 +2204,12 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
      let mut test = TestClient::established()?;
      test.client.refresh_allocations(test.now)?;
      let request = test.request();
@@ -885,7 +922,7 @@ index 9c2f798..79fc68d 100644
      assert!(test.client.has_transaction(&request.transaction_id));
      test.receive(TURN_SERVER, &build(&response, Some("pass")))?;
      assert!(!test.client.has_transaction(&request.transaction_id));
-@@ -1430,7 +2184,7 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
+@@ -1430,7 +2221,7 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
      test.client.refresh_allocations(test.now)?;
      let request = test.request();
      let response = granted(&request, RELAYED, 300);
@@ -894,7 +931,7 @@ index 9c2f798..79fc68d 100644
      assert!(!test.client.has_transaction(&request.transaction_id));
      Ok(())
  }
-@@ -1597,3 +2351,268 @@ fn test_messages_from_strangers_are_silently_discarded() -> Result<()> {
+@@ -1597,3 +2388,268 @@ fn test_messages_from_strangers_are_silently_discarded() -> Result<()> {
      assert!(test.receive(STUN_SERVER, &malformed).is_err());
      Ok(())
  }
@@ -1318,7 +1355,7 @@ index 04c14e2..df25d31 100644
          #[allow(clippy::map_clone)]
          let relayed_addrs: Vec<SocketAddr> = self.relays.keys().map(|key| *key).collect();
 diff --git a/src/client/relay.rs b/src/client/relay.rs
-index a27d62f..0632957 100644
+index a27d62f..add3ab7 100644
 --- a/src/client/relay.rs
 +++ b/src/client/relay.rs
 @@ -22,7 +22,17 @@ const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -1352,7 +1389,33 @@ index a27d62f..0632957 100644
          }
      }
  }
-@@ -128,6 +138,7 @@ impl Relay<'_> {
+@@ -106,7 +116,8 @@ impl Relay<'_> {
+     ///
+     /// The relay silently drops data for peers with no permission, and permissions expire after
+     /// five minutes unless refreshed. Returns the transaction id to match against the resulting
+-    /// [`Event`], or `None` if a permission is already in place.
++    /// [`Event`], that of the request still waiting for its answer where there is one, or `None`
++    /// if a permission is already in place.
+     ///
+     /// # Errors
+     ///
+@@ -116,6 +127,15 @@ impl Relay<'_> {
+         now: Instant,
+         peer_addr: SocketAddr,
+     ) -> Result<Option<TransactionId>> {
++        // Asked once until it is answered: a server that says nothing would otherwise have every
++        // one of these repeated at each retransmission.
++        let asked = self
++            .client
++            .tr_map
++            .permission_request(self.relayed_addr, peer_addr);
++        if let Some(id) = asked {
++            return Ok(Some(id));
++        }
+         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
+             relay
+                 .perm_map
+@@ -128,6 +148,7 @@ impl Relay<'_> {
                      now,
                      &[peer_addr],
                      Some(peer_addr),
@@ -1360,7 +1423,7 @@ index a27d62f..0632957 100644
                  )?));
              }
              Ok(None)
-@@ -251,13 +262,14 @@ impl Relay<'_> {
+@@ -251,13 +272,14 @@ impl Relay<'_> {
                          bind_number,
                          nonce,
                          long_term_integrity_key,
@@ -1376,7 +1439,7 @@ index a27d62f..0632957 100644
                      Box::new(MessageType::new(METHOD_SEND, CLASS_INDICATION)),
                      Box::new(proto::data::Data(p.to_vec())),
                      Box::new(proto::peeraddr::PeerAddress {
-@@ -288,6 +300,7 @@ impl Relay<'_> {
+@@ -288,6 +310,7 @@ impl Relay<'_> {
                      bind_number,
                      nonce,
                      long_term_integrity_key,
@@ -1384,7 +1447,7 @@ index a27d62f..0632957 100644
                  )?;
              }
  
-@@ -314,12 +327,13 @@ impl Relay<'_> {
+@@ -314,12 +337,13 @@ impl Relay<'_> {
          now: Instant,
          peer_addrs: &[SocketAddr],
          peer_addr_opt: Option<SocketAddr>,
@@ -1399,7 +1462,7 @@ index a27d62f..0632957 100644
                      Box::new(MessageType::new(METHOD_CREATE_PERMISSION, CLASS_REQUEST)),
                  ];
  
-@@ -344,12 +358,13 @@ impl Relay<'_> {
+@@ -344,12 +368,13 @@ impl Relay<'_> {
                  msg
              };
  
@@ -1414,7 +1477,7 @@ index a27d62f..0632957 100644
                  Some(integrity_key),
              ))
          } else {
-@@ -359,51 +374,83 @@ impl Relay<'_> {
+@@ -359,51 +384,83 @@ impl Relay<'_> {
  
      pub(super) fn handle_create_permission_response(
          &mut self,
@@ -1524,7 +1587,7 @@ index a27d62f..0632957 100644
                  Box::new(MessageType::new(METHOD_REFRESH, CLASS_REQUEST)),
                  Box::new(proto::lifetime::Lifetime(lifetime)),
                  Box::new(username),
-@@ -416,12 +463,13 @@ impl Relay<'_> {
+@@ -416,12 +473,13 @@ impl Relay<'_> {
                  Box::new(FINGERPRINT),
              ])?;
  
@@ -1539,7 +1602,7 @@ index a27d62f..0632957 100644
                  Some(integrity_key),
              );
  
-@@ -435,8 +483,11 @@ impl Relay<'_> {
+@@ -435,8 +493,11 @@ impl Relay<'_> {
          &mut self,
          now: Instant,
          res: Message,
@@ -1551,7 +1614,7 @@ index a27d62f..0632957 100644
          let result = if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
              if res.typ.class == CLASS_ERROR_RESPONSE {
                  let mut code = ErrorCodeAttribute::default();
-@@ -445,7 +496,15 @@ impl Relay<'_> {
+@@ -445,7 +506,15 @@ impl Relay<'_> {
                      Err(Error::Other(format!("{}", res.typ)))
                  } else if code.code == CODE_STALE_NONCE {
                      relay.set_nonce_from_msg(&res);
@@ -1568,7 +1631,7 @@ index a27d62f..0632957 100644
                      Ok(())
                  } else {
                      Err(Error::Other(format!("{} (error {})", res.typ, code)))
-@@ -478,6 +537,10 @@ impl Relay<'_> {
+@@ -478,6 +547,10 @@ impl Relay<'_> {
              self.client.relays.remove(&self.relayed_addr);
              debug!("allocation released; relay {} dropped", self.relayed_addr);
          }
@@ -1579,7 +1642,7 @@ index a27d62f..0632957 100644
  
          result
      }
-@@ -490,13 +553,14 @@ impl Relay<'_> {
+@@ -490,13 +563,14 @@ impl Relay<'_> {
                  debug!("no permission to refresh");
                  return Ok(());
              }
@@ -1595,7 +1658,7 @@ index a27d62f..0632957 100644
      fn channel_bind(
          &mut self,
          now: Instant,
-@@ -505,10 +569,11 @@ impl Relay<'_> {
+@@ -505,10 +579,11 @@ impl Relay<'_> {
          bind_number: u16,
          nonce: Nonce,
          long_term_integrity_key: Vec<u8>,
@@ -1608,7 +1671,7 @@ index a27d62f..0632957 100644
                  Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_REQUEST)),
                  Box::new(proto::peeraddr::PeerAddress {
                      ip: bind_addr.ip(),
-@@ -534,11 +599,12 @@ impl Relay<'_> {
+@@ -534,11 +609,12 @@ impl Relay<'_> {
          };
  
          debug!("UDPConn.bind call PerformTransaction 1");
@@ -1622,7 +1685,7 @@ index a27d62f..0632957 100644
              Some(long_term_integrity_key),
          );
  
-@@ -550,6 +616,7 @@ impl Relay<'_> {
+@@ -550,6 +626,7 @@ impl Relay<'_> {
          now: Instant,
          res: Message,
          bind_addr: SocketAddr,
@@ -1630,7 +1693,7 @@ index a27d62f..0632957 100644
      ) -> Result<()> {
          if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
              let result = if res.typ.class == CLASS_ERROR_RESPONSE {
-@@ -559,7 +626,15 @@ impl Relay<'_> {
+@@ -559,7 +636,15 @@ impl Relay<'_> {
                      Err(Error::Other(format!("{}", res.typ)))
                  } else if code.code == CODE_STALE_NONCE {
                      relay.set_nonce_from_msg(&res);
@@ -1647,7 +1710,7 @@ index a27d62f..0632957 100644
                  } else {
                      Err(Error::Other(format!("{} (error {})", res.typ, code)))
                  }
-@@ -589,6 +664,97 @@ impl Relay<'_> {
+@@ -589,6 +674,97 @@ impl Relay<'_> {
          }
      }
  
@@ -1746,7 +1809,7 @@ index a27d62f..0632957 100644
          let mut ch_data = proto::chandata::ChannelData {
              data: data.to_vec(),
 diff --git a/src/client/transaction.rs b/src/client/transaction.rs
-index 95ec96e..a57d262 100644
+index 95ec96e..6fae0c0 100644
 --- a/src/client/transaction.rs
 +++ b/src/client/transaction.rs
 @@ -8,9 +8,28 @@ use std::time::{Duration, Instant};
@@ -1873,3 +1936,29 @@ index 95ec96e..a57d262 100644
      }
  
      pub(crate) fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {
+@@ -256,6 +316,25 @@ impl TransactionMap {
+         self.tr_map.values().any(|tr| same_addr(tr.peer_addr, addr))
+     }
+ 
++    /// The id the caller knows of the request for `peer`'s permission on `relayed` that is waiting
++    /// for its response, if there is one.
++    pub(crate) fn permission_request(
++        &self,
++        relayed: RelayedAddr,
++        peer: SocketAddr,
++    ) -> Option<TransactionId> {
++        self.tr_map
++            .values()
++            .find_map(|tr| match tr.transaction_type {
++                TransactionType::CreatePermissionRequest(on, Some(of), retry)
++                    if on == relayed && of == peer =>
++                {
++                    Some(retry.first_id)
++                }
++                _ => None,
++            })
++    }
++
+     pub(crate) fn get(&mut self, tid: &TransactionId) -> Option<&mut Transaction> {
+         self.tr_map.get_mut(tid)
+     }

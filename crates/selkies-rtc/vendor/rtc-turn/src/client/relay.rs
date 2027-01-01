@@ -116,7 +116,8 @@ impl Relay<'_> {
     ///
     /// The relay silently drops data for peers with no permission, and permissions expire after
     /// five minutes unless refreshed. Returns the transaction id to match against the resulting
-    /// [`Event`], or `None` if a permission is already in place.
+    /// [`Event`], that of the request still waiting for its answer where there is one, or `None`
+    /// if a permission is already in place.
     ///
     /// # Errors
     ///
@@ -126,6 +127,15 @@ impl Relay<'_> {
         now: Instant,
         peer_addr: SocketAddr,
     ) -> Result<Option<TransactionId>> {
+        // Asked once until it is answered: a server that says nothing would otherwise have every
+        // one of these repeated at each retransmission.
+        let asked = self
+            .client
+            .tr_map
+            .permission_request(self.relayed_addr, peer_addr);
+        if let Some(id) = asked {
+            return Ok(Some(id));
+        }
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
             relay
                 .perm_map

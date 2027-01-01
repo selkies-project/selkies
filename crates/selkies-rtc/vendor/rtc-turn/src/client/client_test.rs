@@ -1263,6 +1263,43 @@ fn test_a_permission_rejected_for_a_stale_nonce_is_retried_and_reported_under_it
     Ok(())
 }
 
+/// A permission asked for again while the server owes the answer is the same request, under the
+/// same id. Each call used to add one of its own, all of them repeated at every retransmission,
+/// until OSS-Fuzz had a thousand of them leave in one step.
+#[test]
+fn test_a_permission_asked_for_again_is_one_request_until_it_is_answered() -> Result<()> {
+    let start = Instant::now();
+    let (mut client, relayed_addr) = client_with_allocation(start)?;
+    let peer: SocketAddr = STALE_NONCE_PEER.parse().unwrap();
+    let id = client.relay(relayed_addr)?.create_permission(start, peer)?;
+    assert!(id.is_some(), "a new permission is requested");
+    for _ in 0..50 {
+        let again = client.relay(relayed_addr)?.create_permission(start, peer)?;
+        assert_eq!(again, id);
+    }
+    let requests = |client: &mut Client| std::iter::from_fn(|| next_request(client)).count();
+    assert_eq!(requests(&mut client), 1);
+    let due = client.poll_timeout().expect("a retransmission is due");
+    client.handle_timeout(due)?;
+    assert_eq!(requests(&mut client), 1, "and is sent again once");
+
+    // One that ran out of retransmissions makes room for the next.
+    while client.tr_map.size() > 0 {
+        let due = client.poll_timeout().expect("a retransmission is due");
+        client.handle_timeout(due)?;
+    }
+    while client.poll_write().is_some() {}
+    let next = client.relay(relayed_addr)?.create_permission(start, peer)?;
+    assert!(next.is_some() && next != id, "asked for anew");
+    assert_eq!(requests(&mut client), 1);
+    // Another peer's is another request.
+    let other = client
+        .relay(relayed_addr)?
+        .create_permission(start, "203.0.113.77:7000".parse().unwrap())?;
+    assert!(other.is_some() && other != next);
+    Ok(())
+}
+
 /// The periodic permission refresh is retried too. Nobody holds its id, so before this a 438
 /// was simply dropped, and the permissions lapsed when their 5 minutes ran out (#334).
 #[test]

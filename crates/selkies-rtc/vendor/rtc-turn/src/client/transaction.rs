@@ -316,6 +316,25 @@ impl TransactionMap {
         self.tr_map.values().any(|tr| same_addr(tr.peer_addr, addr))
     }
 
+    /// The id the caller knows of the request for `peer`'s permission on `relayed` that is waiting
+    /// for its response, if there is one.
+    pub(crate) fn permission_request(
+        &self,
+        relayed: RelayedAddr,
+        peer: SocketAddr,
+    ) -> Option<TransactionId> {
+        self.tr_map
+            .values()
+            .find_map(|tr| match tr.transaction_type {
+                TransactionType::CreatePermissionRequest(on, Some(of), retry)
+                    if on == relayed && of == peer =>
+                {
+                    Some(retry.first_id)
+                }
+                _ => None,
+            })
+    }
+
     pub(crate) fn get(&mut self, tid: &TransactionId) -> Option<&mut Transaction> {
         self.tr_map.get_mut(tid)
     }
