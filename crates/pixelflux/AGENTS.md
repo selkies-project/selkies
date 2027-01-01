@@ -279,7 +279,11 @@ headers FFmpeg codes there: where it reports no block sizes, blocks from 8x8 to 
 aligned to 16, and one quantizer delta per tree block. Its rate control codes its quantizer in every coding unit as a
 delta from the slice's, so a constant-rate slice there names the middle of the quantizer range (26 at 8 bits,
 `vaapi::h265::centered_qp`) and the rate control is bounded at 51: from 30, a unit under 4 needs a delta past the
-syntax's -26, which decoders refuse or misdecode. VP9 carries 4:4:4 as profile 1 (libvpx 1.13 on) at the same limited range as its 4:2:0, so the decoder hint the
+syntax's -26, which decoders refuse or misdecode. Intel's iHD driver is handed packed H.264 and HEVC slice headers
+without emulation-prevention bytes (`has_emulation_bytes = 0`, `vaapi::Buffers::push_packed_slice`) and H.264
+alternates `idr_pic_id` between `0` and `1`, since iHD loads a pre-escaped slice header's byte length into a four-bit
+hardware skip count (`0..=15`) that overflows past 15 bytes and its low-power H.264 slice-header ring holds 128 bits.
+VP9 carries 4:4:4 as profile 1 (libvpx 1.13 on) at the same limited range as its 4:2:0, so the decoder hint the
 client sends for it stays true. The CBR
 sessions of x264 and x265 cap the quantizer at 51: both libraries default to an out-of-spec range above
 it that forces macroblock skips on a VBV underflow, which freezes rows of a screen for a few frames, so a

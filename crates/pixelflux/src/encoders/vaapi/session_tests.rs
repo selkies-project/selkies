@@ -2425,30 +2425,24 @@ fn an_h264_picture_on_vce_is_one_slice() {
     }
 }
 
-/// An Intel Gen 9 or Gen 9.5 part (`whole_picture_vdenc`) encodes H.264 as a single slice on
-/// whichever entry point the session opens (`VAEntrypointEncSliceLP` at a constant quantizer, or
-/// `VAEntrypointEncSlice` where the low-power entry point is absent or lacks constant-rate mode),
-/// and takes no constant-quantizer regions of interest; its HEVC, and every later part, keep four
-/// slices on the low-power entry point.
+/// A part whose low-power H.264 encoder codes one slice a picture encodes H.264 on the full
+/// entry point, in four slices, where the driver offers one, and on the low-power one in a
+/// single slice where it does not; its HEVC, and every other part, stay on the low-power one.
 #[test]
-fn h264_on_gen9_codes_one_slice_on_both_entrypoints_without_cqp_roi() {
+fn h264_avoids_a_low_power_encoder_that_codes_one_slice() {
     let both = vec![VAEntrypointEncSliceLP, VAEntrypointEncSlice];
-    let full_only = vec![VAEntrypointEncSlice];
     let low_power_only = vec![VAEntrypointEncSliceLP];
-    for (whole_picture, entrypoints, codec, cbr, low_power, slices, refines) in [
-        (true, &both, Codec::H264, false, true, 1, false),
-        (true, &full_only, Codec::H264, false, false, 1, false),
-        (true, &full_only, Codec::H264, true, false, 1, true),
-        (true, &low_power_only, Codec::H264, false, true, 1, false),
-        (true, &both, Codec::H265, false, true, 4, false),
-        (false, &both, Codec::H264, false, true, 4, true),
+    for (whole_picture, entrypoints, codec, low_power, slices) in [
+        (true, &both, Codec::H264, false, 4),
+        (true, &low_power_only, Codec::H264, true, 1),
+        (true, &both, Codec::H265, true, 4),
+        (false, &both, Codec::H264, true, 4),
     ] {
         let mut driver = Driver::generous();
         driver.entrypoints = entrypoints.clone();
-        driver.attributes.push((VAConfigAttribEncROI, 0x208));
         mock::reset(driver);
         let node = std::fs::File::open("/dev/null").unwrap();
-        let mut device = Device::on(&mock::api(), node.into(), "Intel iHD stand-in").unwrap();
+        let mut device = Device::on(&mock::api(), node.into(), "stand-in").unwrap();
         assert!(
             !device.whole_picture_vdenc,
             "a node the kernel names no PCI device for is not such a part"
@@ -2456,14 +2450,13 @@ fn h264_on_gen9_codes_one_slice_on_both_entrypoints_without_cqp_roi() {
         device.whole_picture_vdenc = whole_picture;
         let mut enc = VaapiEncoder::on_device(
             Arc::new(device),
-            &settings(codec, cbr),
+            &settings(codec, false),
             codec,
             Input::Host { rgba: false },
         )
         .unwrap();
-        let case = format!("{codec:?}, whole-picture {whole_picture}, cbr {cbr}, {entrypoints:?}");
+        let case = format!("{codec:?}, whole-picture {whole_picture}, {entrypoints:?}");
         assert_eq!(enc.low_power(), low_power, "{case}");
-        assert_eq!(enc.refines().is_some(), refines, "{case}");
         encode(&mut enc, 0, true);
         assert_eq!(
             mock::with(|d| d.last_buffers(VAEncSliceParameterBufferType).len()),
@@ -2473,18 +2466,14 @@ fn h264_on_gen9_codes_one_slice_on_both_entrypoints_without_cqp_roi() {
     }
 }
 
-/// The PCI ids the kernel lists for Intel Gen 9 and Gen 9.5 parts (Skylake, Broxton / Apollo
-/// Lake, Gemini Lake, Kaby Lake, Amber Lake, Coffee / Whiskey Lake, and Comet Lake), and none of
-/// Gen 11 or later.
+/// The PCI ids the kernel lists for Skylake and Broxton, and none of a later part's.
 #[test]
-fn gen9_and_broxton_are_told_by_their_pci_ids() {
-    for id in [
-        0x1902, 0x1912, 0x1916, 0x193b, 0x0a84, 0x5a85, 0x3185, 0x5912, 0x87c0, 0x3e92, 0x9b41,
-    ] {
-        assert!(gen9_or_broxton(id), "{id:#x}");
+fn skylake_and_broxton_are_told_by_their_pci_ids() {
+    for id in [0x1902, 0x1912, 0x1916, 0x193b, 0x0a84, 0x5a85] {
+        assert!(skylake_or_broxton(id), "{id:#x}");
     }
-    for id in [0x8a52, 0x9a49, 0x46d1, 0x56a0, 0xa780] {
-        assert!(!gen9_or_broxton(id), "{id:#x}");
+    for id in [0x5912, 0x3e92, 0x3185, 0x9a49, 0x46d1, 0x56a0] {
+        assert!(!skylake_or_broxton(id), "{id:#x}");
     }
 }
 
@@ -3074,6 +3063,122 @@ fn regions_of_interest_span_whole_macroblocks_on_an_unaligned_picture() {
     );
     assert_eq!(w % 16, 0);
     assert_eq!(h % 16, 0);
+}
+
+/// Intel's iHD driver is handed `VAEncPackedHeaderSlice` buffers without emulation-prevention
+/// bytes (`has_emulation_bytes = 0`) so its four-bit hardware `SkipEmulationByteCount` skips only
+/// the start code and NAL header rather than overflowing once a slice header passes 15 bytes (such
+/// as H.264 slice 1 at `2496x1392` once `idr_pic_id` reaches `127`), while Mesa's radeonsi keeps
+/// pre-escaped slice headers (`has_emulation_bytes = 1`).
+#[test]
+fn ihd_gets_unescaped_packed_slice_headers_and_others_get_escaped_ones() {
+    for (vendor, want_emulation_flag, want_escaped) in [
+        (
+            c"Intel iHD driver for Intel(R) Gen Graphics - 26.1.2 ()",
+            0u8,
+            false,
+        ),
+        (
+            c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)",
+            1u8,
+            true,
+        ),
+    ] {
+        let mut driver = Driver::generous();
+        driver.vendor = Some(vendor);
+        mock::reset(driver);
+        let s = CaptureSettings {
+            width: 2496,
+            height: 1392,
+            video_crf: 20,
+            ..settings(Codec::H264, false)
+        };
+        let mut enc = open(Codec::H264, &s).expect("H.264 session");
+        let raw = vec![0x40; 2496 * 1392 * 4];
+        for (t, want_id) in [(0u64, 0u32), (1, 1), (2, 0), (3, 1)] {
+            enc.encode_host(&raw, 2496 * 4, false, t, 20, true)
+                .expect("toggled IDR");
+            mock::with(|d| {
+                let header = d
+                    .last_packed()
+                    .into_iter()
+                    .find(|p| p.0 == VAEncPackedHeaderSlice)
+                    .unwrap()
+                    .1;
+                let rbsp = nal(&header, 5, false);
+                let mut r = Reader {
+                    bytes: &rbsp,
+                    pos: 0,
+                };
+                assert_eq!(r.ue(), 0);
+                assert_eq!(r.ue(), 7);
+                assert_eq!(r.ue(), 0);
+                assert_eq!(r.u(16), 0);
+                assert_eq!(r.ue(), want_id, "{vendor:?} t={t}");
+            });
+        }
+        if let Arm::H264(arm) = &mut enc.arm {
+            arm.set_idr_pic_id(126);
+        }
+        enc.encode_host(&raw, 2496 * 4, false, 4, 20, true)
+            .expect("key frame at idr_pic_id 127");
+        mock::with(|d| {
+            let params: Vec<VAEncPackedHeaderParameterBuffer> = d
+                .last_buffers(VAEncPackedHeaderParameterBufferType)
+                .into_iter()
+                .map(|b| unsafe { ptr::read_unaligned(b.as_ptr() as *const _) })
+                .filter(|p: &VAEncPackedHeaderParameterBuffer| p.type_ == VAEncPackedHeaderSlice)
+                .collect();
+            assert_eq!(params.len(), 4, "{vendor:?}");
+            for p in &params {
+                assert_eq!(p.has_emulation_bytes, want_emulation_flag, "{vendor:?}");
+            }
+            let slices: Vec<Vec<u8>> = d
+                .last_packed()
+                .into_iter()
+                .filter(|p| p.0 == VAEncPackedHeaderSlice)
+                .map(|p| p.1)
+                .collect();
+            assert_eq!(slices.len(), 4, "{vendor:?}");
+            let slice1 = &slices[1];
+            let has_00000302 = slice1.windows(4).any(|w| w == [0x00, 0x00, 0x03, 0x02]);
+            let has_00000200 = slice1.windows(4).any(|w| w == [0x00, 0x00, 0x02, 0x00]);
+            assert_eq!(has_00000302, want_escaped, "{vendor:?}: {slice1:02x?}");
+            assert_eq!(has_00000200, !want_escaped, "{vendor:?}: {slice1:02x?}");
+            assert_eq!(
+                slice1.len(),
+                if want_escaped { 16 } else { 15 },
+                "{vendor:?}: {slice1:02x?}"
+            );
+            assert_eq!(
+                params[1].bit_length.div_ceil(8) as usize,
+                slice1.len(),
+                "{vendor:?}"
+            );
+        });
+
+        let mut driver = Driver::generous();
+        driver.vendor = Some(vendor);
+        mock::reset(driver);
+        let s_hevc = settings(Codec::H265, false);
+        let mut hevc = open(Codec::H265, &s_hevc).expect("HEVC session");
+        encode(&mut hevc, 0, true);
+        mock::with(|d| {
+            let slice_params: Vec<VAEncPackedHeaderParameterBuffer> = d
+                .last_buffers(VAEncPackedHeaderParameterBufferType)
+                .into_iter()
+                .map(|b| unsafe { ptr::read_unaligned(b.as_ptr() as *const _) })
+                .filter(|p: &VAEncPackedHeaderParameterBuffer| p.type_ == VAEncPackedHeaderSlice)
+                .collect();
+            assert!(!slice_params.is_empty(), "{vendor:?}");
+            for p in slice_params {
+                assert_eq!(
+                    p.has_emulation_bytes, want_emulation_flag,
+                    "{vendor:?} HEVC"
+                );
+            }
+        });
+    }
 }
 
 /// A driver offering HEVC temporal motion-vector prediction is told it on predicted frames, with

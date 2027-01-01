@@ -66,6 +66,11 @@ impl Arm {
         1 << (4 + LOG2_MAX_FRAME_NUM_MINUS4)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_idr_pic_id(&mut self, id: u16) {
+        self.idr_pic_id = id;
+    }
+
     pub(super) fn slices(&self) -> (u32, u32) {
         self.slices
     }
@@ -260,10 +265,12 @@ impl Arm {
     ) -> Result<(), String> {
         let frame_num = ((frame.pts - frame.key_pts) % u64::from(self.frame_num_range())) as u32;
         let poc = 2 * (frame.pts - frame.key_pts) as i32;
-        if frame.key {
-            self.idr_pic_id = self
-                .idr_pic_id
-                .wrapping_add(if frame.pts == 0 { 0 } else { 1 });
+        if frame.key && frame.pts > 0 {
+            // H.264 §7.4.3 asks only that two back-to-back IDR access units carry distinct
+            // `idr_pic_id` values; toggling `0` and `1` keeps `ue(idr_pic_id)` at 1–3 bits
+            // rather than growing to 33 bits and overflowing Intel VDEnc's 128-bit inline
+            // packed-slice-header buffer after thousands of key frames.
+            self.idr_pic_id ^= 1;
         }
         let long_term = |pts: u64| frame.long_term.iter().find(|l| l.0 == pts).map(|l| l.1);
         let picture = |pts: u64, surface: VASurfaceID| VAPictureH264 {
@@ -400,9 +407,12 @@ impl Arm {
                     w.ue(0);
                 }
                 w.se(slice_qp_delta);
-                let header = nal_unit(if frame.key { &[0x65] } else { &[0x41] }, w.as_bytes());
-                let bits = 8 * (header.len() as u32 - w.as_bytes().len() as u32) + w.len() as u32;
-                out.push_packed(VAEncPackedHeaderSlice, &header, bits);
+                out.push_packed_slice(
+                    if frame.key { &[0x65] } else { &[0x41] },
+                    w.as_bytes(),
+                    w.len() as u32,
+                    n.unescaped_slice_headers,
+                );
             }
 
             let mut slice: VAEncSliceParameterBufferH264 = unsafe { std::mem::zeroed() };

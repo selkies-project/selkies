@@ -75,8 +75,8 @@ use crate::CaptureSettings;
 /// AMD's VCE is the exception for H.264: it codes a picture cut into four slices at less than
 /// half its one-slice rate (Radeon Pro VII, 2160p: 44.6 against 20.4 ms a frame, 1080p: 8.7
 /// against 5.7), where its HEVC and every other engine measured here cost nothing for them.
-/// Intel's Gen 9 and Gen 9.5 H.264 encoders (`whole_picture_vdenc`) are the other, kept as one
-/// slice on both entry points so neither engine corrupts a slice band across frames.
+/// The low-power H.264 of Skylake and Broxton is the other (`whole_picture_vdenc`), one slice
+/// where a session takes it, which it does only where the driver offers no full entry point.
 const SLICES: u32 = 4;
 /// The bytes a coded buffer holds: the uncompressed picture and some, an upper bound on any
 /// frame.
@@ -307,18 +307,16 @@ pub(crate) struct Device {
     vendor: String,
     /// Whether the device encodes H.264 on AMD's VCE (`amd_vce`).
     vce: bool,
-    /// Whether the device is an Intel Gen 9 or Gen 9.5 part whose H.264 encoders are kept to one
-    /// slice a picture and no constant-quantizer regions of interest (`whole_picture_vdenc`).
+    /// Whether the device's low-power H.264 encoder codes a picture as one slice only
+    /// (`whole_picture_vdenc`).
     whole_picture_vdenc: bool,
 }
 
-/// Whether the render node `fd` is an Intel Gen 9 or Gen 9.5 part whose H.264 encoders are kept
-/// to a single slice a picture: Skylake, Broxton, Gemini Lake, Kaby Lake, Amber Lake, Coffee
-/// Lake, Whiskey Lake, and Comet Lake, told by the PCI device the kernel names, since their
-/// drivers list both entry points and iHD reports multi-slice structures on them. A four-slice
-/// H.264 picture corrupts slice bands below the first on Gen 9 and Gen 9.5 (measured on Skylake
-/// HD 530 and Comet Lake UHD 620, `0x9b41`, across both `VAEntrypointEncSliceLP` and
-/// `VAEntrypointEncSlice` at `2496x1392` and `2508x1402`).
+/// Whether the render node `fd` is an Intel part whose low-power H.264 encoder walks a picture
+/// once, top to bottom, wherever its slices are cut: Skylake and Broxton, told by the PCI
+/// device the kernel names, since their drivers list the entry point, and iHD a slice
+/// structure, as they do for the later parts that code the cut. A picture of four slices came
+/// out corrupt below the first there (HD 530), and whole from the full entry point.
 fn whole_picture_vdenc(fd: c_int) -> bool {
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
@@ -333,27 +331,14 @@ fn whole_picture_vdenc(fd: c_int) -> bool {
         let text = std::fs::read_to_string(path).ok()?;
         u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
     };
-    id("vendor") == Some(0x8086) && id("device").is_some_and(gen9_or_broxton)
+    id("vendor") == Some(0x8086) && id("device").is_some_and(skylake_or_broxton)
 }
 
-/// Whether an Intel PCI device id belongs to a Gen 9 or Gen 9.5 part (Skylake, Broxton / Apollo
-/// Lake, Gemini Lake, Kaby Lake, Amber Lake, Coffee / Whiskey Lake, or Comet Lake).
-fn gen9_or_broxton(device: u32) -> bool {
+/// Whether an Intel PCI device id is a Skylake or a Broxton part's.
+fn skylake_or_broxton(device: u32) -> bool {
     matches!(
         device,
-        0x1900..=0x19ff
-            | 0x0a84
-            | 0x1a84
-            | 0x1a85
-            | 0x5a84
-            | 0x5a85
-            | 0x3184
-            | 0x3185
-            | 0x5900..=0x59ff
-            | 0x87c0
-            | 0x87ca
-            | 0x3e00..=0x3eff
-            | 0x9b00..=0x9bff
+        0x1900..=0x19ff | 0x0a84 | 0x1a84 | 0x1a85 | 0x5a84 | 0x5a85
     )
 }
 
@@ -519,10 +504,10 @@ impl Device {
         self.vendor.contains("radeonsi") && !self.vce
     }
 
-    /// Whether an H.264 picture is left as one slice (`SLICES`): on AMD's VCE, and on Intel's
-    /// Gen 9 and Gen 9.5 encoders across both entry points.
-    fn one_slice_h264(&self, _entrypoint: VAEntrypoint) -> bool {
-        self.vce || self.whole_picture_vdenc
+    /// Whether an H.264 picture of `entrypoint` is left as one slice (`SLICES`): on AMD's VCE,
+    /// and on a low-power encoder that codes no other cut.
+    fn one_slice_h264(&self, entrypoint: VAEntrypoint) -> bool {
+        self.vce || (self.whole_picture_vdenc && entrypoint == VAEntrypointEncSliceLP)
     }
 
     /// Whether a session keeps anchors (`ReferenceWindow::with_anchors`): the driver codes a
@@ -937,6 +922,47 @@ impl Buffers {
             .push((VAEncPackedHeaderDataBufferType, bytes.to_vec()));
     }
 
+    /// One packed slice header (`VAEncPackedHeaderSlice`): unescaped RBSP behind the start code
+    /// and NAL header (`has_emulation_bytes = 0`) where the driver's hardware packetizer escapes
+    /// slice headers itself (`Negotiated::unescaped_slice_headers`), and pre-escaped
+    /// (`has_emulation_bytes = 1`) elsewhere. Intel's iHD driver implements `has_emulation_bytes`
+    /// on `VAEncPackedHeaderSlice` by loading the whole header's byte length into the hardware
+    /// packetizer's four-bit `SkipEmulationByteCount` field (`0..=15`) instead of turning
+    /// hardware emulation-prevention insertion off: any slice header past 15 bytes (such as H.264
+    /// slice 1 at 1440p once `idr_pic_id` reaches 127, or an HEVC slice carrying a full reference
+    /// picture set) overflows that four-bit skip count, double-escaping `0x00 0x00 0x03` on
+    /// `VAEntrypointEncSliceLP` and escaping the `0x00 0x00 0x00 0x01` start code itself into
+    /// `0x00 0x00 03 00 01` on `VAEntrypointEncSlice`. Handed `has_emulation_bytes = 0`, iHD
+    /// scans only the start code and NAL header (`4`–`6` bytes, always within `0..=15`) into
+    /// `SkipEmulationByteCount` and lets the packetizer escape the body.
+    pub(super) fn push_packed_slice(
+        &mut self,
+        nal_header: &[u8],
+        rbsp: &[u8],
+        rbsp_bits: u32,
+        unescaped: bool,
+    ) {
+        if unescaped {
+            let mut bytes = Vec::with_capacity(4 + nal_header.len() + rbsp.len());
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            bytes.extend_from_slice(nal_header);
+            bytes.extend_from_slice(rbsp);
+            let bits = 8 * (4 + nal_header.len() as u32) + rbsp_bits;
+            let param = VAEncPackedHeaderParameterBuffer {
+                type_: VAEncPackedHeaderSlice,
+                bit_length: bits,
+                has_emulation_bytes: 0,
+                va_reserved: [0; 4],
+            };
+            self.push(VAEncPackedHeaderParameterBufferType, &param);
+            self.entries.push((VAEncPackedHeaderDataBufferType, bytes));
+        } else {
+            let header = super::bits::nal_unit(nal_header, rbsp);
+            let bits = 8 * (header.len() as u32 - rbsp.len() as u32) + rbsp_bits;
+            self.push_packed(VAEncPackedHeaderSlice, &header, bits);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn entries(&self) -> &[(VABufferType, Vec<u8>)] {
         &self.entries
@@ -950,6 +976,9 @@ pub(super) struct Negotiated {
     pub entrypoint: VAEntrypoint,
     /// The packed headers the driver takes, `VA_ENC_PACKED_HEADER_*` bits.
     pub packed: u32,
+    /// Whether `VAEncPackedHeaderSlice` buffers are handed to the driver without emulation
+    /// prevention bytes (`has_emulation_bytes = 0`, on Intel's iHD).
+    pub unescaped_slice_headers: bool,
     /// The rate-control mode, `VA_RC_CQP` or `VA_RC_CBR`.
     pub rc_mode: u32,
     pub width: u32,
@@ -1149,20 +1178,16 @@ const REFINE_REACH: u32 = 10;
 const INTEL_VDENC_NATIVE_ROI: u32 = 3;
 
 /// The regions of interest a frame may name (`Negotiated::roi_regions`), from the driver's
-/// `VAConfigAttribEncROI`: none where it reports none, at a constant rate whose rate control
-/// takes no quantizer deltas (bit 9), or at a constant quantizer on Intel Gen 9 and Gen 9.5
-/// (`whole_picture_vdenc`), where iHD's H.264 quantizer-delta path corrupts slice bands across
-/// refreshes (`0x9b41` at `2496x1392` and `2508x1402`). On later Intel parts' low-power entry
-/// point at a constant
-/// quantizer no more than `INTEL_VDENC_NATIVE_ROI`: iHD's VDEnc from Gen9 to Gen12 copies the
-/// delta of every region it is handed into a stack array of three when they share at most three
-/// deltas, which one refinement always does, so a fourth region writes past it and a frame naming
-/// a dozen aborted the process on `__stack_chk_fail` inside `vaEndPicture` (N97, a window dragged
+/// `VAConfigAttribEncROI`: none where it reports none, or at a constant rate whose rate control
+/// takes no quantizer deltas (bit 9). On Intel's low-power entry point at a constant quantizer
+/// no more than `INTEL_VDENC_NATIVE_ROI`: iHD's VDEnc from Gen9 to Gen12 copies the delta of
+/// every region it is handed into a stack array of three when they share at most three deltas,
+/// which one refinement always does, so a fourth region writes past it and a frame naming a
+/// dozen aborted the process on `__stack_chk_fail` inside `vaEndPicture` (N97, a window dragged
 /// at 144 fps). Its rate control hands the regions to the firmware instead.
 fn roi_regions(
     attribute: Option<u32>,
     hardware: Hardware,
-    whole_picture_vdenc: bool,
     entrypoint: VAEntrypoint,
     cbr: bool,
 ) -> u32 {
@@ -1171,9 +1196,6 @@ fn roi_regions(
     };
     let qp_deltas_under_rate_control = v & (1 << 9) != 0;
     if cbr && !qp_deltas_under_rate_control {
-        return 0;
-    }
-    if !cbr && whole_picture_vdenc {
         return 0;
     }
     let regions = v & 0xff;
@@ -1345,7 +1367,7 @@ impl VaapiEncoder {
                 .filter(|p| listed.contains(p))
                 .map(|p| (p, device.encode_entrypoints(p)))
                 .find(|(_, entrypoints)| !entrypoints.is_empty());
-            let Some((profile, entrypoints)) = served else {
+            let Some((profile, mut entrypoints)) = served else {
                 last.get_or_insert_with(|| {
                     format!(
                         "this VA-API driver encodes no {} {} at {bit_depth} bits",
@@ -1356,8 +1378,14 @@ impl VaapiEncoder {
                 continue;
             };
             if codec == Codec::H264 && device.whole_picture_vdenc {
+                entrypoints.sort_by_key(|&e| e == VAEntrypointEncSliceLP);
                 crate::log::debug!(
-                    "[vaapi] Intel Gen9/Gen9.5 H.264 device: coding one slice a picture."
+                    "[vaapi] This device's low-power H.264 encoder codes one slice a picture: {}",
+                    if entrypoints[0] == VAEntrypointEncSliceLP {
+                        "the driver offers no full entry point, so the session codes one slice."
+                    } else {
+                        "H.264 tries the full entry point first."
+                    }
                 );
             }
             for entrypoint in entrypoints {
@@ -1531,6 +1559,7 @@ impl VaapiEncoder {
                 profile,
                 entrypoint,
                 packed,
+                unescaped_slice_headers: device.vendor.contains("iHD"),
                 rc_mode,
                 width,
                 height,
@@ -1555,7 +1584,6 @@ impl VaapiEncoder {
                 roi_regions: roi_regions(
                     device.attribute(profile, entrypoint, VAConfigAttribEncROI),
                     device.hardware(),
-                    device.whole_picture_vdenc,
                     entrypoint,
                     rate.cbr,
                 ),
@@ -3635,22 +3663,18 @@ mod tests {
     }
 
     /// Intel's low-power H.264 encoder is named no more regions than its three native zones at a
-    /// constant quantizer on Gen 11 and later, none at a constant quantizer on Gen 9 and Gen 9.5,
-    /// and every region it reports under its rate control.
+    /// constant quantizer, and every region it reports under its rate control.
     #[test]
     fn intel_low_power_constant_quantizer_names_at_most_three_regions() {
         let lp = VAEntrypointEncSliceLP;
         let full = VAEntrypointEncSlice;
         let intel = Hardware::VaapiIntel;
-        assert_eq!(roi_regions(Some(0x210), intel, false, lp, false), 3);
-        assert_eq!(roi_regions(Some(0x210), intel, false, lp, true), 16);
-        assert_eq!(roi_regions(Some(0x010), intel, false, lp, true), 0);
-        assert_eq!(roi_regions(Some(0x210), intel, false, full, false), 16);
-        assert_eq!(roi_regions(Some(0x210), intel, true, lp, false), 0);
-        assert_eq!(roi_regions(Some(0x210), intel, true, full, false), 0);
-        assert_eq!(roi_regions(Some(0x210), intel, true, full, true), 16);
-        assert_eq!(roi_regions(Some(0x002), intel, false, lp, false), 2);
-        assert_eq!(roi_regions(None, intel, false, lp, false), 0);
+        assert_eq!(roi_regions(Some(0x210), intel, lp, false), 3);
+        assert_eq!(roi_regions(Some(0x210), intel, lp, true), 16);
+        assert_eq!(roi_regions(Some(0x010), intel, lp, true), 0);
+        assert_eq!(roi_regions(Some(0x210), intel, full, false), 16);
+        assert_eq!(roi_regions(Some(0x002), intel, lp, false), 2);
+        assert_eq!(roi_regions(None, intel, lp, false), 0);
     }
 
     /// A held key frame gets a second of the rate, and never less than 1.6 bits a pixel.
@@ -4499,5 +4523,326 @@ mod tests {
             assert_painted(&format!("frame {frame}, buffer {name}"), block, bg, 6.0);
         }
         assert_eq!(enc.imports.len(), 2, "one import a buffer");
+    }
+
+    /// On an Intel iHD VA-API device (`cargo test vaapi_ -- --ignored --nocapture`): reproduce
+    /// iHD's four-bit `SkipEmulationByteCount` overflow on four-slice `2496x1392` and `2508x1402`
+    /// H.264 when `VAEncPackedHeaderSlice` is handed pre-escaped (`has_emulation_bytes = 1`,
+    /// `unescaped_slice_headers = false`) at `idr_pic_id = 127` (`16`-byte slice 1 header
+    /// containing `0x00 0x00 0x03 0x02`) on both `VAEntrypointEncSliceLP` and
+    /// `VAEntrypointEncSlice`, and verify that handing iHD unescaped slice RBSP
+    /// (`has_emulation_bytes = 0`, `unescaped_slice_headers = true`) encodes four decodable
+    /// slices matching the encoder's reconstruction across `15`–`16`-byte headers (`idr_pic_id`
+    /// `0..=4094`), zero-copy dmabuf rings, `VAEncROI` sweeps, and reference-loss recovery.
+    #[test]
+    #[ignore]
+    fn vaapi_ihd_four_slice_headers_escape_past_fifteen_bytes() {
+        use crate::encoders::FrameEncoder;
+        use crate::encoders::nvenc::gpu_tests::gpu_render_on;
+        use crate::encoders::software::StripeState;
+        use crate::pipeline::{
+            Damage, EncoderQuality, decide_hw_fullframe, plan_refinement, refinement_coded,
+        };
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        use gbm::{BufferObjectFlags, Format as GbmFormat};
+        use smithay::backend::renderer::{Bind, Color32F, Frame as _, Renderer as _};
+        use smithay::utils::{Physical, Rectangle, Size, Transform};
+
+        let Some((gbm, mut renderer)) = gpu_render_on(|| crate::render_node_path(0)) else {
+            return;
+        };
+        let probe = Arc::new(Device::open(&libva().expect("libva"), 0).expect("render node"));
+        if !probe.vendor.contains("iHD") {
+            println!("{}: skipping iHD-specific packed-slice test", probe.vendor);
+            return;
+        }
+        let paint = |renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+                     dmabuf: &mut Dmabuf,
+                     w: i32,
+                     h: i32,
+                     cursor: Option<(i32, i32, i32, i32)>| {
+            let mut fb = renderer.bind(dmabuf).expect("bind dmabuf");
+            let size: Size<i32, Physical> = (w, h).into();
+            let mut frame = renderer
+                .render(&mut fb, size, Transform::Normal)
+                .expect("render");
+            let stripes: [[f32; 3]; 4] = [
+                [0.20, 0.28, 0.64],
+                [0.70, 0.24, 0.30],
+                [0.24, 0.48, 0.62],
+                [0.64, 0.46, 0.20],
+            ];
+            for row in 0..16i32 {
+                let c = stripes[(row as usize) % stripes.len()];
+                let y0 = (row * h) / 16;
+                let y1 = ((row + 1) * h) / 16;
+                for col in 0..8i32 {
+                    let x0 = (col * w) / 8;
+                    let x1 = ((col + 1) * w) / 8;
+                    let boost: f32 = if (row + col) % 2 == 0 { 1.12 } else { 0.68 };
+                    let rect: Rectangle<i32, Physical> =
+                        Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into());
+                    frame
+                        .draw_solid(
+                            rect,
+                            &[Rectangle::from_size(rect.size)],
+                            Color32F::new(
+                                (c[0] * boost).min(0.95_f32),
+                                (c[1] * boost).min(0.95_f32),
+                                (c[2] * boost).min(0.95_f32),
+                                1.0,
+                            ),
+                        )
+                        .expect("draw cell");
+                }
+            }
+            if let Some((cx, cy, cw, ch)) = cursor {
+                let rect: Rectangle<i32, Physical> =
+                    Rectangle::new((cx, cy).into(), (cw, ch).into());
+                frame
+                    .draw_solid(
+                        rect,
+                        &[Rectangle::from_size(rect.size)],
+                        Color32F::new(0.92, 0.85, 0.20, 1.0),
+                    )
+                    .expect("draw cursor");
+            }
+            let sync = frame.finish().expect("finish");
+            let _ = sync.wait();
+        };
+
+        let listed = probe.encode_entrypoints(VAProfileH264High);
+        for (w, h) in [(2496i32, 1392i32), (2508i32, 1402i32)] {
+            let settings = CaptureSettings {
+                width: w,
+                height: h,
+                codec: Codec::H264,
+                target_fps: 60.0,
+                video_cbr_mode: false,
+                video_crf: 20,
+                video_paintover_crf: 16,
+                video_paintover_burst_frames: 5,
+                paint_over_trigger_frames: 4,
+                use_paint_over_quality: true,
+                keyframe_interval_s: 0.2,
+                omit_stripe_headers: true,
+                ..Default::default()
+            };
+            let bo = gbm
+                .create_buffer_object::<()>(
+                    w as u32,
+                    h as u32,
+                    GbmFormat::Argb8888,
+                    BufferObjectFlags::RENDERING,
+                )
+                .expect("bo");
+            let mut dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
+            paint(&mut renderer, &mut dmabuf, w, h, None);
+
+            for &ep in &[VAEntrypointEncSliceLP, VAEntrypointEncSlice] {
+                if !listed.contains(&ep) || probe.one_slice_h264(ep) {
+                    continue;
+                }
+                let ep_name = if ep == VAEntrypointEncSliceLP {
+                    "EncSliceLP"
+                } else {
+                    "EncSlice"
+                };
+
+                // 1. Reproduce pre-fix failure (`unescaped_slice_headers = false`) at idr_pic_id >= 127.
+                let mut unpatched = VaapiEncoder::open(
+                    &probe,
+                    &settings,
+                    Codec::H264,
+                    Input::Dmabuf,
+                    VAProfileH264High,
+                    ep,
+                    VA_FOURCC_NV12,
+                    false,
+                    8,
+                )
+                .expect("open unpatched");
+                unpatched.negotiated.unescaped_slice_headers = false;
+                if let Arm::H264(arm) = &mut unpatched.arm {
+                    arm.set_idr_pic_id(126);
+                }
+                let ok_126 = unpatched
+                    .encode_dmabuf(&dmabuf, 1, 20, true)
+                    .expect("encode idr 126");
+                let mut dec = VideoDecoder::new(Codec::H264).expect("dec 126");
+                assert!(
+                    dec.decode(&ok_126).expect("idr 126 decode"),
+                    "{w}x{h} {ep_name}: idr_pic_id 126 (14-byte header) still fits 4-bit skip"
+                );
+                let bad_127 = unpatched
+                    .encode_dmabuf(&dmabuf, 2, 20, true)
+                    .expect("encode idr 127");
+                let slices_127 = super::super::codec::annexb_nals(&bad_127)
+                    .filter(|n| (n[0] & 0x1f) == 5)
+                    .count();
+                let mut dec_bad = VideoDecoder::new(Codec::H264).expect("dec 127");
+                let res_127 = dec_bad.decode(&bad_127);
+                println!(
+                    "reproduced pre-fix {w}x{h} {ep_name} at idr_pic_id=127: slices={slices_127}, decode={res_127:?}"
+                );
+                assert!(
+                    slices_127 < 4 || !matches!(res_127, Ok(true)),
+                    "{w}x{h} {ep_name}: pre-fix escaped 16-byte slice 1 header must reproduce iHD corruption"
+                );
+                drop(unpatched);
+
+                // 2. Verify fix (`unescaped_slice_headers = true`, default on iHD) across 13..=16-byte slice headers.
+                let mut patched = VaapiEncoder::open(
+                    &probe,
+                    &settings,
+                    Codec::H264,
+                    Input::Dmabuf,
+                    VAProfileH264High,
+                    ep,
+                    VA_FOURCC_NV12,
+                    false,
+                    8,
+                )
+                .expect("open patched");
+                assert!(patched.negotiated.unescaped_slice_headers);
+                for (step, id) in [0u16, 1, 126, 127, 128, 255, 512, 2047, 4094]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let t = step as u64;
+                    if let Arm::H264(arm) = &mut patched.arm {
+                        arm.set_idr_pic_id(if t == 0 { id } else { id ^ 1 });
+                    }
+                    let pkt = patched
+                        .encode_dmabuf(&dmabuf, t, 20, true)
+                        .expect("encode patched key");
+                    let slices = super::super::codec::annexb_nals(&pkt)
+                        .filter(|n| (n[0] & 0x1f) == 5)
+                        .count();
+                    assert_eq!(
+                        slices, 4,
+                        "{w}x{h} {ep_name} idr_pic_id={id}: expected 4 IDR slices"
+                    );
+                    let mut fresh = VideoDecoder::new(Codec::H264).expect("fresh dec");
+                    assert!(
+                        fresh.decode(&pkt).expect("patched key decode"),
+                        "{w}x{h} {ep_name} idr_pic_id={id} must decode cleanly"
+                    );
+                    let vf = fresh.frame().expect("decoded frame");
+                    if patched.measures() {
+                        let recon = patched.surfaces_of[&t];
+                        let Some((VA_FOURCC_NV12, _, rows)) = patched.luma_rows(recon) else {
+                            panic!("no NV12 recon");
+                        };
+                        let uw = w as usize;
+                        let mut apart = 0u8;
+                        for (row, y) in rows.chunks(uw).zip((0..h as usize).step_by(PSNR_ROW_STEP))
+                        {
+                            for (x, &kept) in row.iter().enumerate() {
+                                apart = apart.max(vf.y[y * vf.y_stride + x].abs_diff(kept));
+                            }
+                        }
+                        assert_eq!(
+                            apart, 0,
+                            "{w}x{h} {ep_name} idr_pic_id={id}: decoder diverged from reconstruction"
+                        );
+                    }
+                }
+                println!(
+                    "verified fix {w}x{h} {ep_name}: 4 slices, 0 errors, recon_apart=0 across idr_pic_id 0..=4094"
+                );
+            }
+
+            // 3. Verify live multi-frame pipeline (`VAEncROI` sweeps + repeated key frames + loss recovery).
+            let va =
+                VaapiEncoder::on_device(Arc::clone(&probe), &settings, Codec::H264, Input::Dmabuf)
+                    .expect("default session");
+            let mut enc = FrameEncoder::Vaapi(va);
+            let mut st = StripeState {
+                hash_changed: true,
+                ..Default::default()
+            };
+            let mut stream_dec = VideoDecoder::new(Codec::H264).expect("stream dec");
+            let (mut rois, mut idrs) = (0usize, 0usize);
+            for t in 0..96usize {
+                let dirty = t == 0 || t % 8 >= 4;
+                let cursor = dirty.then_some((64 + (t as i32 * 16) % 400, 64, 96, 48));
+                paint(&mut renderer, &mut dmabuf, w, h, cursor);
+                if t == 40
+                    && let FrameEncoder::Vaapi(v) = &mut enc
+                {
+                    assert!(v.invalidate_reference((t - 2) as u16));
+                }
+                let damage = if t == 0 {
+                    Damage::Area(1.0)
+                } else if dirty {
+                    Damage::Area(0.01)
+                } else {
+                    Damage::None
+                };
+                let rects = [Rectangle::new((64, 64).into(), (512, 64).into())];
+                let changed: Option<&[Rectangle<i32, Physical>]> = if t == 0 {
+                    None
+                } else if dirty {
+                    Some(&rects)
+                } else {
+                    Some(&[])
+                };
+                let q = EncoderQuality::of(&enc);
+                let mut d = decide_hw_fullframe(
+                    &mut st,
+                    &settings,
+                    t as u16,
+                    damage,
+                    false,
+                    t.is_multiple_of(16),
+                    q,
+                );
+                plan_refinement(
+                    &mut st,
+                    &settings,
+                    &mut d,
+                    damage,
+                    changed,
+                    enc.refines(),
+                    enc.last_quality(),
+                    false,
+                );
+                if !d.send {
+                    continue;
+                }
+                rois += usize::from(d.refine.is_some());
+                d.prepare(&mut enc);
+                let FrameEncoder::Vaapi(v) = &mut enc else {
+                    unreachable!()
+                };
+                let pkt = v
+                    .encode_dmabuf(&dmabuf, t as u64, d.target_qp, d.force_idr)
+                    .expect("pipeline encode");
+                let reference = v.last_reference();
+                if matches!(reference, Reference::None) {
+                    idrs += 1;
+                }
+                let q_after = EncoderQuality::of(&enc);
+                refinement_coded(
+                    &mut st,
+                    &settings,
+                    &d,
+                    q_after,
+                    (t as u16, reference),
+                    pkt.len(),
+                    false,
+                    false,
+                );
+                assert!(
+                    stream_dec.decode(&pkt).expect("pipeline decode"),
+                    "{w}x{h} pipeline frame {t} must decode cleanly"
+                );
+            }
+            println!(
+                "verified pipeline {w}x{h}: {idrs} key frames, {rois} ROI-refined frames decoded cleanly"
+            );
+            assert!(idrs >= 5 && rois >= 1);
+        }
     }
 }
