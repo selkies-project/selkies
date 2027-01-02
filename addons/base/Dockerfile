@@ -30,10 +30,10 @@
 #   - Embedded coTURN for WebRTC firewall traversal
 #   - The Selkies server and the web client it serves
 #
-# Nothing is compiled here: the server, the desktop shell, the X server, the
-# interposers, and NVIDIA's X11 EGL platform are the glibc bundle's of this tree
-# for the image's architecture (infra/bundle), which every other channel
-# repackages too, so the image runs the binaries the bundle's checks ran.
+# Of Selkies nothing is compiled here: the server, the desktop shell, the X
+# server, the interposers, and NVIDIA's X11 EGL platform are the glibc bundle's
+# of this tree for the image's architecture (infra/bundle), which every other
+# channel repackages too, so the image runs the binaries the bundle's checks ran.
 #
 # Supported bases: Ubuntu 26.04 and Debian Trixie, and later releases of both
 # (select with --build-arg DISTRIB_IMAGE=ubuntu|debian DISTRIB_RELEASE=26.04|trixie).
@@ -109,6 +109,22 @@ FROM scratch AS bundle-from-source
 COPY --from=bundle-build /out/ /
 
 FROM ${BUNDLE} AS bundle-source
+
+# Ghostscript, which CUPS' filters print PostScript with, built again from
+# Ubuntu's source to read Brotli with the system's library rather than with a
+# copy of its own that updates do not reach. Empty on Debian, whose Ghostscript
+# reads none, and once Ubuntu's own package has the fix
+# (addons/base/ghostscript/build.sh); then this stage, its mount in the package
+# layer below, and that directory can go.
+FROM ${DISTRIB_IMAGE}:${DISTRIB_RELEASE} AS ghostscript-build
+# The archive's Ghostscript version, which CI reads before the build: a new one
+# rebuilds this stage where a build cache would hand back the last one's packages
+ARG GHOSTSCRIPT_VERSION=""
+RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries::Delay::Maximum "30";\n' \
+        > /etc/apt/apt.conf.d/99-selkies-retries
+COPY addons/base/ghostscript /build/ghostscript
+RUN echo "ghostscript ${GHOSTSCRIPT_VERSION:-as the archive serves}" && \
+    sh /build/ghostscript/build.sh /build/debs
 
 FROM ${DISTRIB_IMAGE}:${DISTRIB_RELEASE}
 
@@ -243,7 +259,10 @@ SHELL ["/usr/bin/fakeroot", "--", "/bin/sh", "-c"]
 ###
 # Debian packaging frontends: apt-get only, never dpkg
 ###
-RUN apt-get clean && apt-get update && apt-get install --no-install-recommends -y \
+RUN --mount=type=bind,from=ghostscript-build,source=/build/debs,target=/mnt \
+    apt-get clean && apt-get update && apt-get install --no-install-recommends -y \
+        # Ghostscript with the system's Brotli, where the archive's has its own
+        $(find /mnt -name '*.deb') \
         # Process supervision
         s6 \
         # Base utilities

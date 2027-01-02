@@ -1,0 +1,419 @@
+From 345290d8d4736218930a91a9c86ef1d1091702a3 Mon Sep 17 00:00:00 2001
+From: Chris Liddell <chris.liddell@artifex.com>
+Date: Thu, 11 Sep 2025 17:33:27 +0100
+Subject: [PATCH] Bug 708832: Make brotli work with both local source and share
+ libs
+
+As well as make it optional, since it's not in the spec (yet).
+---
+ Makefile.in     |  6 +++--
+ base/brotli.mak | 22 +++++++++++++----
+ base/lib.mak    | 65 ++++++++++++++++++++++++++++++++++++++++---------
+ base/sbrotlic.c |  2 ++
+ base/sbrotlid.c | 35 ++++++++++++++++++++++++++
+ base/sbrotlie.c | 40 ++++++++++++++++++++++++++++++
+ configure.ac    | 61 ++++++++++++++++++++++++++++------------------
+ 7 files changed, 188 insertions(+), 43 deletions(-)
+
+diff --git a/Makefile.in b/Makefile.in
+index 47ca57f585..1b085639cb 100644
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -326,7 +326,9 @@ ZLIB_CFLAGS=@ZLIBCFLAGS@
+ 
+ SHARE_BROTLI=@SHARE_BROTLI@
+ BROTLISRCDIR=@BROTLIDIR@
+-BROTLI_NAME=brotli
++BROTLI_COMMON_NAME=@BROTLI_COMMON_NAME@
++BROTLI_ENCODE_NAME=@BROTLI_ENCODE_NAME@
++BROTLI_DECODE_NAME=@BROTLI_DECODE_NAME@
+ BROTLI_CFLAGS=@BROTLICFLAGS@
+ 
+ # Choose shared or compiled in libjbig2dec and source location
+@@ -519,7 +521,7 @@ PDF_LDFLAGS_SO=@PDF_DYNAMIC_LDFLAGS@
+ # (Libraries required by individual drivers are handled automatically.)
+ 
+ EXTRALIBS=$(XTRALIBS) @LIBS@ @DYNAMIC_LIBS@ @FONTCONFIG_LIBS@ @FT_LIBS@ @JPX_AUTOCONF_LIBS@ @EXPAT_LIBS@
+-AUXEXTRALIBS=@AUXEXTRALIBS@ @AUX_SHARED_ZLIB@ @AUX_SHARED_BROTLI@
++AUXEXTRALIBS=@AUXEXTRALIBS@ @AUX_SHARED_ZLIB@
+ 
+ # Define the standard libraries to search at the end of linking.
+ # Most platforms require -lpthread for the POSIX threads library;
+diff --git a/base/brotli.mak b/base/brotli.mak
+index a44c5d93a3..71a6699cff 100644
+--- a/base/brotli.mak
++++ b/base/brotli.mak
+@@ -19,7 +19,7 @@
+ #	BROTLIGENDIR - the generated intermediate file directory
+ #	BROTLIOBJDIR - the object directory
+ #	SHARE_BROTLI - 0 to compile brotli, 1 to share
+-#	BROTLI_NAME - if SHARE_BROTLI=1, the name of the shared library
++#	BROTLI_COMMON_NAME,  BROTLI_ENCODE_NAME, BROTLI_DECODE_NAME- if SHARE_BROTLI=1, the name of the shared libraries
+ #	BROTLIAUXDIR - the directory for auxiliary objects
+ 
+ # This partial makefile compiles the brotli library for use in Ghostscript.
+@@ -68,8 +68,14 @@ brotlic_= \
+ 	  $(BROTLIOBJ)shared_dictionary.$(OBJ) \
+ 	  $(BROTLIOBJ)transform.$(OBJ)
+ 
+-$(BROTLIGEN)brotlic.dev : $(BROTLI_MAK) $(ECHOGS_XE) $(brotlic_)
+-	$(SETMOD) $(BROTLIGEN)brotlic $(brotlic_)
++$(BROTLIGEN)brotlic_0.dev : $(BROTLI_MAK) $(ECHOGS_XE) $(brotlic_)
++	$(SETMOD) $(BROTLIGEN)brotlic_0 $(brotlic_)
++
++$(BROTLIGEN)brotlic_1.dev : $(BROTLI_MAK) $(ECHOGS_XE)
++	$(SETMOD) $(BROTLIGEN)brotlic_1 -lib $(BROTLI_COMMON_NAME)
++
++$(BROTLIGEN)brotlic.dev : $(BROTLI_MAK) $(BROTLIGEN)brotlic_$(SHARE_BROTLI).dev $(MAKEDIRS)
++	$(CP_) $(BROTLIGEN)brotlic_$(SHARE_BROTLI).dev $(BROTLIGEN)brotlic.dev
+ 
+ $(BROTLIOBJ)constants.$(OBJ) : $(BROTLISRC)c$(D)common$(D)constants.c $(BROTLIDEP)
+ 	$(BROTLICC) $(BROTLIO_)constants.$(OBJ) $(C_) $(BROTLISRC)c$(D)common$(D)constants.c
+@@ -95,9 +101,10 @@ $(BROTLIGEN)brotlie.dev : $(BROTLI_MAK) $(BROTLIGEN)brotlie_$(SHARE_BROTLI).dev
+  $(MAKEDIRS)
+ 	$(CP_) $(BROTLIGEN)brotlie_$(SHARE_BROTLI).dev $(BROTLIGEN)brotlie.dev
+ 
+-$(BROTLIGEN)brotli_1.dev : $(BROTLI_MAK) $(BROTLI_MAK) $(ECHOGS_XE) \
++$(BROTLIGEN)brotlie_1.dev : $(BROTLI_MAK) $(ECHOGS_XE) $(BROTLIGEN)brotlic.dev \
+  $(MAKEDIRS)
+-	$(SETMOD) $(BROTLIGEN)brotlie_1 -lib $(BROTLI_NAME)
++	$(SETMOD) $(BROTLIGEN)brotlie_1 -lib $(BROTLI_ENCODE_NAME)
++	$(ADDMOD) $(BROTLIGEN)brotlie_1 -include $(BROTLIGEN)brotlic.dev
+ 
+ brotlie_= \
+ 	  $(BROTLIOBJ)backward_references.$(OBJ) \
+@@ -195,6 +202,11 @@ $(BROTLIOBJ)utf8_util.$(OBJ) : $(BROTLISRC)c$(D)enc$(D)utf8_util.c $(BROTLIDEP)
+ $(BROTLIGEN)brotlid.dev : $(BROTLI_MAK) $(BROTLIGEN)brotlid_$(SHARE_BROTLI).dev $(MAKEDIRS)
+ 	$(CP_) $(BROTLIGEN)brotlid_$(SHARE_BROTLI).dev $(BROTLIGEN)brotlid.dev
+ 
++$(BROTLIGEN)brotlid_1.dev : $(BROTLI_MAK) $(ECHOGS_XE) $(BROTLIGEN)brotlic.dev \
++ $(MAKEDIRS)
++	$(SETMOD) $(BROTLIGEN)brotlid_1 -lib $(BROTLI_DECODE_NAME)
++	$(ADDMOD) $(BROTLIGEN)brotlid_1 -include $(BROTLIGEN)brotlic.dev
++
+ brotlid_= \
+ 	  $(BROTLIOBJ)bit_reader.$(OBJ) \
+ 	  $(BROTLIOBJ)decode.$(OBJ) \
+diff --git a/base/lib.mak b/base/lib.mak
+index 9b314b9afd..115f13a6bb 100644
+--- a/base/lib.mak
++++ b/base/lib.mak
+@@ -2060,51 +2060,92 @@ $(GLOBJ)szlibd.$(OBJ) : $(GLOBJ)szlibd_$(SHARE_ZLIB).$(OBJ) $(LIB_MAK) $(MAKEDIR
+ 
+ sbrotlic_=$(GLOBJ)sbrotlic.$(OBJ)
+ 
++$(GLOBJ)sbrotlic_.$(OBJ) : $(GLSRC)sbrotlic.c $(AK) $(std_h)\
++ $(gserrors_h) $(gsmemory_h) \
++ $(gsstruct_h) $(gstypes_h)\
++ $(strimpl_h) $(sbrotlix_h_1) $(LIB_MAK) $(MAKEDIRS)
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=0$(_D) $(GLO_)sbrotlic_.$(OBJ) $(C_) $(GLSRC)sbrotlic.c
++
+ $(GLOBJ)sbrotlic_1.$(OBJ) : $(GLSRC)sbrotlic.c $(AK) $(std_h)\
+  $(gserrors_h) $(gsmemory_h) \
+  $(gsstruct_h) $(gstypes_h)\
+  $(strimpl_h) $(sbrotlix_h_1) $(LIB_MAK) $(MAKEDIRS)
+-	$(GLBROTLICC) $(GLO_)sbrotlic_1.$(OBJ) $(C_) $(GLSRC)sbrotlic.c
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=1$(_D) $(GLO_)sbrotlic_1.$(OBJ) $(C_) $(GLSRC)sbrotlic.c
+ 
+ $(GLOBJ)sbrotlic_0.$(OBJ) : $(GLSRC)sbrotlic.c $(AK) $(std_h)\
+  $(gserrors_h) $(gsmemory_h) \
+  $(gsstruct_h) $(gstypes_h) $(brotli_h)\
+  $(strimpl_h) $(sbrotlix_h_0) $(LIB_MAK) $(MAKEDIRS)
+-	$(GLBROTLICC) $(GLO_)sbrotlic_0.$(OBJ) $(C_) $(GLSRC)sbrotlic.c
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=1$(_D) $(GLO_)sbrotlic_0.$(OBJ) $(C_) $(GLSRC)sbrotlic.c
+ 
+ $(GLOBJ)sbrotlic.$(OBJ) : $(GLOBJ)sbrotlic_$(SHARE_BROTLI).$(OBJ) $(LIB_MAK) $(MAKEDIRS)
+ 	$(CP_) $(GLOBJ)sbrotlic_$(SHARE_BROTLI).$(OBJ) $(GLOBJ)sbrotlic.$(OBJ)
+ 
+ sbrotlie_=$(sbrotlic_) $(GLOBJ)sbrotlie.$(OBJ)
+-$(GLD)sbrotlie.dev : $(LIB_MAK) $(ECHOGS_XE) $(ZGENDIR)$(D)brotlie.dev $(sbrotlie_) \
++
++$(GLD)sbrotlie_.dev : $(LIB_MAK) $(ECHOGS_XE) $(sbrotlie_) \
++ $(LIB_MAK) $(MAKEDIRS)
++	$(SETMOD) $(GLD)sbrotlie_ $(sbrotlie_)
++
++$(GLD)sbrotlie_0.dev : $(LIB_MAK) $(ECHOGS_XE) $(ZGENDIR)$(D)brotlie.dev $(sbrotlie_) \
++ $(LIB_MAK) $(MAKEDIRS)
++	$(SETMOD) $(GLD)sbrotlie_0 $(sbrotlie_)
++	$(ADDMOD) $(GLD)sbrotlie_0 -include $(ZGENDIR)$(D)brotlie.dev
++
++$(GLD)sbrotlie_1.dev : $(LIB_MAK) $(ECHOGS_XE) $(ZGENDIR)$(D)brotlie.dev $(sbrotlie_) \
++ $(LIB_MAK) $(MAKEDIRS)
++	$(SETMOD) $(GLD)sbrotlie_1 $(sbrotlie_)
++	$(ADDMOD) $(GLD)sbrotlie_1 -include $(ZGENDIR)$(D)brotlie.dev
++
++$(GLD)sbrotlie.dev : $(LIB_MAK) $(ECHOGS_XE) $(GLD)sbrotlie_$(SHARE_BROTLI).dev $(sbrotlie_) \
+  $(LIB_MAK) $(MAKEDIRS)
+-	$(SETMOD) $(GLD)sbrotlie $(sbrotlie_)
+-	$(ADDMOD) $(GLD)sbrotlie -include $(ZGENDIR)$(D)brotlie.dev
++	$(CP_) $(GLD)sbrotlie_$(SHARE_BROTLI).dev $(GLD)sbrotlie.dev
++
++$(GLOBJ)sbrotlie_.$(OBJ) : $(GLSRC)sbrotlie.c $(AK) $(std_h)\
++ $(strimpl_h) $(sbrotlix_h_1) $(LIB_MAK) $(MAKEDIRS)
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=0$(_D) $(GLO_)sbrotlie_.$(OBJ) $(C_) $(GLSRC)sbrotlie.c
+ 
+ $(GLOBJ)sbrotlie_1.$(OBJ) : $(GLSRC)sbrotlie.c $(AK) $(std_h)\
+  $(strimpl_h) $(sbrotlix_h_1) $(LIB_MAK) $(MAKEDIRS)
+-	$(GLBROTLICC) $(GLO_)sbrotlie_1.$(OBJ) $(C_) $(GLSRC)sbrotlie.c
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=1$(_D) $(GLO_)sbrotlie_1.$(OBJ) $(C_) $(GLSRC)sbrotlie.c
+ 
+ $(GLOBJ)sbrotlie_0.$(OBJ) : $(GLSRC)sbrotlie.c $(AK) $(std_h)\
+  $(strimpl_h) $(sbrotlix_h_0) $(brotli_h) $(LIB_MAK) $(MAKEDIRS)
+-	$(GLBROTLICC) $(GLO_)sbrotlie_0.$(OBJ) $(C_) $(GLSRC)sbrotlie.c
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=1$(_D) $(GLO_)sbrotlie_0.$(OBJ) $(C_) $(GLSRC)sbrotlie.c
+ 
+ $(GLOBJ)sbrotlie.$(OBJ) : $(GLOBJ)sbrotlie_$(SHARE_BROTLI).$(OBJ)  $(LIB_MAK) $(MAKEDIRS)
+ 	$(CP_) $(GLOBJ)sbrotlie_$(SHARE_BROTLI).$(OBJ) $(GLOBJ)sbrotlie.$(OBJ)
+ 
+ sbrotlid_=$(sbrotlic_) $(GLOBJ)sbrotlid.$(OBJ)
+-$(GLD)sbrotlid.dev : $(LIB_MAK) $(ECHOGS_XE) $(ZGENDIR)$(D)brotlid.dev $(sbrotlid_) \
++$(GLD)sbrotlid_.dev : $(LIB_MAK) $(ECHOGS_XE) $(sbrotlid_) \
++ $(LIB_MAK) $(MAKEDIRS)
++	$(SETMOD) $(GLD)sbrotlid_ $(sbrotlid_)
++
++$(GLD)sbrotlid_0.dev : $(LIB_MAK) $(ECHOGS_XE) $(ZGENDIR)$(D)brotlid.dev $(sbrotlid_) \
++ $(LIB_MAK) $(MAKEDIRS)
++	$(SETMOD) $(GLD)sbrotlid_0 $(sbrotlid_)
++	$(ADDMOD) $(GLD)sbrotlid_0 -include $(ZGENDIR)$(D)brotlid.dev
++
++$(GLD)sbrotlid_1.dev : $(LIB_MAK) $(ECHOGS_XE) $(ZGENDIR)$(D)brotlid.dev $(sbrotlid_) \
++ $(LIB_MAK) $(MAKEDIRS)
++	$(SETMOD) $(GLD)sbrotlid_1 $(sbrotlid_)
++	$(ADDMOD) $(GLD)sbrotlid_1 -include $(ZGENDIR)$(D)brotlid.dev
++
++$(GLD)sbrotlid.dev : $(LIB_MAK) $(ECHOGS_XE) $(GLD)sbrotlid_$(SHARE_BROTLI).dev \
+  $(LIB_MAK) $(MAKEDIRS)
+-	$(SETMOD) $(GLD)sbrotlid $(sbrotlid_)
+-	$(ADDMOD) $(GLD)sbrotlid -include $(ZGENDIR)$(D)brotlid.dev
++	$(CP_) $(GLD)sbrotlid_$(SHARE_BROTLI).dev $(GLD)sbrotlid.dev
++
++$(GLOBJ)sbrotlid_.$(OBJ) : $(GLSRC)sbrotlid.c $(AK) $(std_h) $(memory__h)\
++ $(strimpl_h) $(sbrotlix_h_1) $(LIB_MAK) $(MAKEDIRS)
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=0$(_D) $(GLO_)sbrotlid_.$(OBJ) $(C_) $(GLSRC)sbrotlid.c
+ 
+ $(GLOBJ)sbrotlid_1.$(OBJ) : $(GLSRC)sbrotlid.c $(AK) $(std_h) $(memory__h)\
+  $(strimpl_h) $(sbrotlix_h_1) $(LIB_MAK) $(MAKEDIRS)
+-	$(GLBROLICC) $(GLO_)sbrotlid_1.$(OBJ) $(C_) $(GLSRC)sbrotlid.c
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=1$(_D) $(GLO_)sbrotlid_1.$(OBJ) $(C_) $(GLSRC)sbrotlid.c
+ 
+ $(GLOBJ)sbrotlid_0.$(OBJ) : $(GLSRC)sbrotlid.c $(AK) $(std_h) $(memory__h)\
+  $(strimpl_h) $(sbrotlix_h_0) $(brotli_h) $(LIB_MAK) $(MAKEDIRS)
+-	$(GLBROTLICC) $(GLO_)sbrotlid_0.$(OBJ) $(C_) $(GLSRC)sbrotlid.c
++	$(GLBROTLICC) $(D_)ENABLE_BROTLI=1$(_D) $(GLO_)sbrotlid_0.$(OBJ) $(C_) $(GLSRC)sbrotlid.c
+ 
+ $(GLOBJ)sbrotlid.$(OBJ) : $(GLOBJ)sbrotlid_$(SHARE_BROTLI).$(OBJ) $(LIB_MAK) $(MAKEDIRS)
+ 	$(CP_) $(GLOBJ)sbrotlid_$(SHARE_BROTLI).$(OBJ) $(GLOBJ)sbrotlid.$(OBJ)
+diff --git a/base/sbrotlic.c b/base/sbrotlic.c
+index 7548e96379..341f3a8de6 100644
+--- a/base/sbrotlic.c
++++ b/base/sbrotlic.c
+@@ -23,6 +23,7 @@
+ #include "strimpl.h"
+ #include "sbrotlix.h"
+ 
++#if defined(ENABLE_BROTLI) && ENABLE_BROTLI==1
+ /* Provide brotli-compatible allocation and freeing functions. */
+ void *
+ s_brotli_alloc(void *zmem, size_t size)
+@@ -38,3 +39,4 @@ s_brotli_free(void *zmem, void *data)
+ 
+     gs_free_object(mem, data, "s_brotli_free");
+ }
++#endif
+diff --git a/base/sbrotlid.c b/base/sbrotlid.c
+index aa3c9037b1..2512333456 100644
+--- a/base/sbrotlid.c
++++ b/base/sbrotlid.c
+@@ -20,8 +20,14 @@
+ #include "strimpl.h"
+ #include "sbrotlix.h"
+ 
++#if defined(ENABLE_BROTLI) && ENABLE_BROTLI==1
++#define ENABLE_BROTLI_DECODE 1
+ #include "brotli/decode.h"
++#else
++#define ENABLE_BROTLI_DECODE 0
++#endif
+ 
++#if ENABLE_BROTLI_DECODE
+ /* Initialize the filter. */
+ static int
+ s_brotliD_init(stream_state * st)
+@@ -95,6 +101,35 @@ brotliD_final(const gs_memory_t *mem, void *st)
+         ss->dec_state = NULL;
+     }
+ }
++#else
++static int
++s_brotliD_init(stream_state * st)
++{
++    (void)st;
++    return ERRC;
++}
++static void
++brotliD_final(const gs_memory_t *mem, void *st)
++{
++    (void)mem;
++    (void)st;
++}
++static int
++s_brotliD_process(stream_state * st, stream_cursor_read * pr,
++                stream_cursor_write * pw, bool ignore_last)
++{
++    (void)st;
++    (void)pr;
++    (void)pw;
++    (void)ignore_last;
++    return ERRC;
++}
++static void
++s_brotliD_release(stream_state * st)
++{
++    (void)st;
++}
++#endif
+ 
+ gs_public_st_simple_final(st_brotlid_state, stream_brotlid_state,
+         "brotli decode state", brotliD_final);
+diff --git a/base/sbrotlie.c b/base/sbrotlie.c
+index 5019c4979b..85237bab44 100644
+--- a/base/sbrotlie.c
++++ b/base/sbrotlie.c
+@@ -19,8 +19,14 @@
+ #include "strimpl.h"
+ #include "sbrotlix.h"
+ 
++#if defined(ENABLE_BROTLI) && ENABLE_BROTLI==1
++#define ENABLE_BROTLI_ENCODE 1
+ #include "brotli/encode.h"
++#else
++#define ENABLE_BROTLI_ENCODE 0
++#endif
+ 
++#if ENABLE_BROTLI_ENCODE
+ /* Set defaults for stream parameters. */
+ void
+ s_brotliE_set_defaults(stream_state * st)
+@@ -130,6 +136,40 @@ brotliE_final(const gs_memory_t *mem, void *st)
+         ss->enc_state = NULL;
+     }
+ }
++#else
++void
++s_brotliE_set_defaults(stream_state * st)
++{
++    (void)st;
++}
++static int
++s_brotliE_init(stream_state * st)
++{
++    (void)st;
++    return ERRC;
++}
++static int
++s_brotliE_process(stream_state * st, stream_cursor_read * pr,
++                  stream_cursor_write * pw, bool last)
++{
++    (void)st;
++    (void)pr;
++    (void)pw;
++    (void)last;
++    return ERRC;
++}
++static void
++s_brotliE_release(stream_state * st)
++{
++    (void)st;
++}
++static void
++brotliE_final(const gs_memory_t *mem, void *st)
++{
++    (void)mem;
++    (void)st;
++}
++#endif
+ 
+ gs_public_st_simple_final(st_brotlie_state, stream_brotlie_state,
+   "brotli encode state", brotliE_final);
+diff --git a/configure.ac b/configure.ac
+index ddd0e76c16..7935cde6d4 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1632,40 +1632,53 @@ AC_ARG_WITH([local-brotli], AS_HELP_STRING([--without-local-brotli],
+ 
+ AC_MSG_CHECKING([for local brotli source])
+ BROTLIDIR=src
+-AUX_SHARED_BROTLI=
++SHARE_BROTLI=
+ BROTLICFLAGS=""
+ 
+-if test x"$with_local_brotli" = x"no" ; then
+-  AC_MSG_RESULT([skip])
+-  AC_CHECK_LIB(z, deflate, [
+-    AC_CHECK_HEADERS(zlib.h, [SHARE_BROTLI=1; AUX_SHARED_BROTLI="-l\$(BROTLI_NAME)"])
+-  ])
+-else
+-  if test -d $srcdir/brotli; then
+-        AC_MSG_RESULT([yes])
+-        SHARE_BROTLI=0
+-        BROTLIDIR=$srcdir/brotli
++BROTLI_COMMON_NAME=""
++BROTLI_ENCODE_NAME=""
++BROTLI_DECODE_NAME=""
+ 
+-        if test x"$GCC" = x"yes"; then
+-          BROTLICFLAGS="-Wno-write-strings"
+-        fi
++if test x"$with_local_brotli" = x"no" || [[ ! -d $srcdir/brotli ]] ; then
++  AC_MSG_RESULT([no.])
++
++  AC_CHECK_LIB(brotlicommon, BrotliDefaultAllocFunc, [
++          AC_CHECK_HEADERS(brotli/shared_dictionary.h, [BROTLI_COMMON_NAME="brotlicommon"])
++        ], [], [-lbrotlicommon])
++
++  AC_CHECK_LIB(brotlienc, BrotliEncoderCreateInstance, [
++          AC_CHECK_HEADERS(brotli/encode.h, [BROTLI_ENCODE_NAME="brotlienc"])
++        ], [], [-lbrotlicommon])
++
++
++  AC_CHECK_LIB(brotlidec, BrotliDecoderCreateInstance, [
++          AC_CHECK_HEADERS(brotli/decode.h, [BROTLI_DECODE_NAME="brotlidec"])
++        ], [], [-lbrotlicommon])
++
++  if test x"$BROTLI_COMMON_NAME" = x"" || test x"$BROTLI_ENCODE_NAME" = x"" || test x"$BROTLI_DECODE_NAME" = x"" ; then
++    BROTLI_COMMON_NAME=""
++    BROTLI_ENCODE_NAME=""
++    BROTLI_DECODE_NAME=""
+   else
+-        AC_MSG_RESULT([no])
+-        AC_CHECK_LIB(brotli, deflate, [
+-          AC_CHECK_HEADERS(brotli.h, [SHARE_BROTLI=1; AUX_SHARED_BROTLI="-l\$(BROTLI_NAME)"])
+-        ])
++    SHARE_BROTLI=1
++  fi
++else
++  AC_MSG_RESULT([yes])
++  SHARE_BROTLI=0
++  BROTLIDIR=$srcdir/brotli
++  if test x"$GCC" = x"yes"; then
++    BROTLICFLAGS="-Wno-write-strings"
+   fi
+ fi
+ if test -z "$SHARE_BROTLI"; then
+-  AC_MSG_ERROR([I did not find a copy of brotli on your system.
+-  Please either install it, or unpack a copy of the source in a
+-  local directory named 'brotli'. See https://github.com/google/brotli
+-  for more information.
+-  ])
++  AC_MSG_WARN([I did not find a copy of brotli on your system.])
+ fi
+ 
++AC_SUBST(BROTLI_COMMON_NAME)
++AC_SUBST(BROTLI_ENCODE_NAME)
++AC_SUBST(BROTLI_DECODE_NAME)
++
+ AC_SUBST(SHARE_BROTLI)
+-AC_SUBST(AUX_SHARED_BROTLI)
+ AC_SUBST(BROTLICFLAGS)
+ AC_SUBST(BROTLIDIR)
+ 

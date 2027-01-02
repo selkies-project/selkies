@@ -35,7 +35,11 @@ libraries they link, and the RTP layer packetizes their output through an
 Everything else a Selkies installation links or loads is LGPL or permissive.
 The container images also install the distribution's `ffmpeg`, a GPL build on
 Debian and Ubuntu, for the desktop's own players and browsers, so an image is
-distributed under GPL terms for that part as well.
+distributed under GPL terms for that part as well. The Ubuntu images carry
+Ghostscript (AGPL-3.0-or-later) built from Ubuntu's source package with the
+change in `addons/base/ghostscript`, which is under its license; that
+directory, and the source package it fetches, are its source, and
+`/usr/share/doc/libgs10/copyright` in the image names both.
 
 ## Rust dependencies
 
