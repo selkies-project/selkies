@@ -1,17 +1,18 @@
 ---
-title: Proxmox and TrueNAS
-description: Use Selkies as the console of a virtual machine on Proxmox VE or TrueNAS, in the browser, with nothing of Selkies in the guest.
+title: Proxmox, TrueNAS, and Unraid
+description: Use Selkies as the console of a virtual machine on Proxmox VE, TrueNAS, or Unraid, in the browser, with nothing of Selkies in the guest.
 ---
 
-`selkies qemu` shows a virtual machine of Proxmox VE or TrueNAS in the browser,
+`selkies qemu` shows a virtual machine of Proxmox VE, TrueNAS, or Unraid in the browser,
 from the firmware's screen to the desktop, with its keyboard, pointer, sound,
 and clipboard, and files uploaded in the page. This page has what is particular
-to the two. [The README of `selkies-qemu`](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md)
+to the three. [The README of `selkies-qemu`](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md)
 has the rest: every QEMU device, the webcam, Windows guests, and all options.
 
 ## How it fits together
 
-Two processes run on the host for each virtual machine:
+Two processes run on the host for each virtual machine, and on [Unraid](#unraid)
+the second alone:
 
 - **The relay** may talk to QEMU. It builds the few commands Selkies needs by
   itself, for the machine's display and its buttons, and refuses every other.
@@ -258,6 +259,91 @@ in the file. Docker starts both again with TrueNAS.
   lines: with the same number, whoever takes over the Selkies of one machine
   reaches the other through `pid: host`.
 
+## Unraid
+
+Unraid runs its virtual machines through libvirt, which gives each one with a
+D-Bus display a message bus of its own. Selkies connects to that bus and can reach
+neither libvirt nor QMP, so no relay is needed. The bus lets in only root, so
+Selkies runs as root in its container, without any capability. The container sees
+the bus of every machine set up this way, so whoever takes over one Selkies
+reaches all of their displays. The commands run in Unraid's terminal, as root,
+here for the virtual machine `myvm`.
+
+**1. Give the machine a D-Bus display.** Shut it down, choose **Edit**, and switch
+to **XML View**. Inside `<devices>`, remove `<video>`, `<audio>`, `<sound>`, and
+the `<channel>` whose target is `com.redhat.spice.0`, as far as they are there, and
+add these in their place:
+
+```xml
+<video><model type='virtio'/></video>
+<graphics type='dbus'><audio id='1'/></graphics>
+<audio id='1' type='dbus'/>
+<sound model='ich9'/>
+<channel type='dbus'>
+  <source channel='com.redhat.spice.0'/>
+  <target type='virtio' name='com.redhat.spice.0'/>
+</channel>
+```
+
+- The VNC display can stay. The clipboard of Unraid's own console stops working;
+  its picture and keyboard stay.
+- Saving in the form view undoes parts of this, so make later changes in the XML
+  view too.
+
+**2. Make a folder**, `/mnt/user/appdata/selkies-myvm`, with this `Dockerfile`:
+
+```dockerfile
+FROM debian:trixie-slim
+ARG SELKIES_VERSION
+ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-amd64.deb /tmp/selkies.deb
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends /tmp/selkies.deb xkb-data \
+ && rm -rf /var/lib/apt/lists/* /tmp/selkies.deb
+COPY console.sh /
+CMD ["bash", "/console.sh"]
+```
+
+In the same folder, make a password:
+
+```bash
+(umask 077; tr -dc A-Za-z0-9 < /dev/urandom | head -c 40 > password)
+```
+
+**3. Add `console.sh`** beside them. The bus is named after a number that changes
+each time the machine starts, and the first 20 characters of the machine's name.
+This looks it up again after every start:
+
+```bash
+while sleep 2; do
+  bus=$(ls /run/libvirt/qemu/dbus | grep -x "[0-9]*-${VM:0:20}-dbus.sock") &&
+    selkies qemu --runtime-dir /run/selkies-vm --dbus-addr "unix:path=/run/libvirt/qemu/dbus/$bus"
+done
+```
+
+**4. Build and start it**, in that folder, with the
+[version of Selkies](https://github.com/selkies-project/selkies/releases) in place
+of `VERSION`, and the full name of the machine as `VM`, in quotes if it has spaces:
+
+```bash
+docker build -t selkies-vm --build-arg SELKIES_VERSION=VERSION .
+docker run -d --name selkies-myvm --restart unless-stopped \
+  --cap-drop ALL --security-opt no-new-privileges -p 8443:8443 \
+  -v /run/libvirt/qemu/dbus:/run/libvirt/qemu/dbus:ro \
+  -v "$PWD/password":/run/secrets/password:ro \
+  -v "$PWD/state":/root/.local/state/selkies \
+  -e VM=myvm -e SELKIES_PUBLIC=true -e SELKIES_HTTPS_PORT=8443 \
+  -e SELKIES_BASIC_AUTH_USER=admin \
+  -e SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/secrets/password \
+  selkies-vm
+```
+
+Start the machine. While it runs, the console is at `https://UNRAID:8443`, for the
+user `admin` with the password in the file. An open page waits while the machine is
+off, and returns by itself. It has no reset or power button here; use Unraid's
+**VMs** tab. For another machine, repeat step 1, make a folder with a password of
+its own, and there run the same image with another container name, another `VM`,
+and another port, such as `-p 8444:8443`.
+
 ## Good to know
 
 - **Restarts:** when the guest restarts itself, the connection stays and the
@@ -457,7 +543,8 @@ vm.example.com {
 `selkies.pem` is the certificate Selkies made for itself, which is issued for
 `localhost` and lasts ten years. Caddy gives the login to nobody else with it,
 whoever answers at `HOST`. Each machine has its own. On Proxmox it is
-`/var/lib/selkies-vm/100/tls.pem`, and on TrueNAS this copies it out:
+`/var/lib/selkies-vm/100/tls.pem`, on Unraid it is `state/selkies.pem` in the
+machine's folder, and on TrueNAS this copies it out:
 
 ```bash
 docker compose cp selkies:/home/selkies-vm/.local/state/selkies/selkies.pem .
