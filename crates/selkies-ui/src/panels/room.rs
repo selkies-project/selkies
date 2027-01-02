@@ -19,8 +19,8 @@ const LONGEST_LINE: usize = 500;
 const SNIPPET: usize = 70;
 /// The gamepads a session has.
 const PADS: u8 = 4;
-/// The widest a camera is drawn in the panel.
-const FACE: f32 = 132.0;
+/// The least a camera is wide in the panel: two of them stand beside each other on a phone.
+const FACE: f32 = 156.0;
 
 /// What a control of the room does.
 fn does(name: impl std::fmt::Display) -> Act {
@@ -136,6 +136,7 @@ fn people(make: &Make<'_>, room: &Room) -> Option<Node> {
         .map(|person| face(make, room, person, Act::None).sharing(FACE))
         .collect();
     let mut rows = Vec::new();
+    rows.extend(streams(make.s));
     if !seen.is_empty() {
         rows.push(Node::group("room:cameras", seen));
     }
@@ -401,10 +402,10 @@ fn apps(make: &Make<'_>, room: &Room) -> Option<Node> {
     make.card("room_apps", "sections.apps.title", rows)
 }
 
-/// What is the user's own in the room: the camera, the microphone, the name, and how it is shown.
+/// What is the user's own in the room beside the camera and the microphone: the name, and how the room
+/// is shown.
 fn own(make: &Make<'_>, room: &Room) -> Option<Node> {
     let mut rows = Vec::new();
-    rows.extend(streams(make.s));
     if room.role != RoomRole::Host {
         let asks = make.words("room.name");
         let field = Node::field(NAME, asks, make.s.text(NAME), does("rename"));
@@ -426,7 +427,7 @@ fn own(make: &Make<'_>, room: &Room) -> Option<Node> {
 
 /// The switches of the user's camera and microphone in the room, which are not those of the session:
 /// these go to its people, and those to its applications.
-pub fn streams(state: &UiState) -> Option<Node> {
+fn streams(state: &UiState) -> Option<Node> {
     let room = state.room.as_deref()?;
     let make = Make::new(state);
     let chip = |id: &str, name: &str, on, marks: [&'static str; 2]| {

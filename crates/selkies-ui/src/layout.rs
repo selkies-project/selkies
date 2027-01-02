@@ -444,7 +444,22 @@ impl<'a> Flow<'a> {
                 .iter()
                 .map(|node| self.least(node))
                 .fold(1.0, f32::max);
-            let most = (((width + gap) / (widest + gap)) as usize).clamp(1, run);
+            let fit = (((width + gap) / (widest + gap)) as usize).max(1);
+            if nodes[from..from + run]
+                .iter()
+                .all(|node| matches!(node.what, What::Face { .. }))
+            {
+                // A picture is no larger for having its row to itself.
+                let wide = (width - gap * (fit as f32 - 1.0)) / fit as f32;
+                rows.extend((from..from + run).step_by(fit).map(|start| Row {
+                    from: start,
+                    to: (start + fit).min(from + run),
+                    width: wide,
+                }));
+                from += run;
+                continue;
+            }
+            let most = fit.min(run);
             let count = run.div_ceil(most);
             let each = run.div_ceil(count);
             for start in (from..from + run).step_by(each) {

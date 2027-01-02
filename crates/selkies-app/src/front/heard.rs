@@ -134,15 +134,16 @@ impl FrontController {
         self.heard.demand = demand;
     }
 
-    /// Whether the session has the microphone now, which the window's own bar shows.
+    /// Whether the session or its room has the microphone now, which the window's own bar shows.
     #[must_use]
     pub fn has_microphone(&self) -> bool {
         let own = self.ui.state.settings.client_override("microphone_enabled");
-        self.session.is_some() && own == Some(&Value::Bool(true))
+        self.room_mic.is_on() || (self.session.is_some() && own == Some(&Value::Bool(true)))
     }
 
     /// The user turns the microphone off, with its badge.
     pub fn close_microphone(&mut self) {
+        self.turn_room_mic(false);
         self.turn_microphone(false);
         self.microphone_is_the_users();
     }

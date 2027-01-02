@@ -28,7 +28,7 @@ impl DesktopApp {
         };
         if self.front.has_camera() && renderer.canvas.stands(now) {
             log::warn!(target: "desktop", "the camera goes off, as the window cannot show it");
-            self.front.turn_camera(false);
+            self.front.close_camera();
         }
     }
 }

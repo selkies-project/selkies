@@ -23,6 +23,10 @@
 //! that may have changed either. The camera is open while its switch is on and the session is on the
 //! screen: back in the hub it is closed, and opened again with the session. It stays open while the
 //! connection is found again, and sends nothing meanwhile.
+//!
+//! A room around the session has the camera by a switch of its own ([`FrontController::film_for_room`]),
+//! which no server asks for. It is one camera that is open while either has it, and the room keeps it
+//! while the session is another.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -39,7 +43,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::{FrontController, FrontMode, SessionUpdate};
-use crate::camera::uplink::{Aim, Sends, Uplink};
+use crate::camera::uplink::{Aim, Sends, Shows, Uplink};
 use crate::camera::{self, Cameras, Wish};
 use crate::consent;
 
@@ -178,6 +182,8 @@ pub(super) struct Capture {
     /// They ask for the camera as the session starts, and its user was not asked yet.
     begins: bool,
     uplink: Option<Uplink>,
+    /// What shows the camera to a room, while its user has it on there.
+    shows: Option<Shows>,
     /// The thread of the camera that was open last.
     closing: Option<JoinHandle<()>>,
     /// The program is out of its user's sight.
@@ -191,7 +197,7 @@ impl Default for Capture {
 }
 
 impl Capture {
-    fn of(cameras: Arc<dyn Cameras>) -> Self {
+    pub(super) fn of(cameras: Arc<dyn Cameras>) -> Self {
         Self {
             cameras,
             webcam: Switch::default(),
@@ -205,6 +211,7 @@ impl Capture {
             settled: false,
             begins: false,
             uplink: None,
+            shows: None,
             closing: None,
         }
     }
@@ -248,13 +255,28 @@ fn through(carrier: Arc<Carrier>, runtime: &tokio::runtime::Handle) -> Sends {
 }
 
 impl FrontController {
-    /// Forgets the camera of a session that is over, and closes it.
+    /// Forgets the camera of a session that is over, and closes it where no room has it.
     pub(super) fn end_capture(&mut self) {
-        self.capture.close_camera();
+        if self.capture.shows.is_none() {
+            self.capture.close_camera();
+        }
         let capture = Capture::of(Arc::clone(&self.capture.cameras));
         let ended = std::mem::replace(&mut self.capture, capture);
         (self.capture.closing, self.capture.put_away) = (ended.closing, ended.put_away);
+        (self.capture.uplink, self.capture.shows) = (ended.uplink, ended.shows);
         self.tend_capture();
+    }
+
+    /// Shows the camera to a room by `shows`, or to none any more.
+    pub(super) fn film_for_room(&mut self, shows: Option<Shows>) {
+        self.capture.shows = shows;
+        self.tend_capture();
+    }
+
+    /// Closes the camera for everybody, by its user's hand.
+    pub fn close_camera(&mut self) {
+        self.turn_room_camera(false);
+        self.turn_camera(false);
     }
 
     /// Turns the camera on or off by its user's hand.
@@ -269,7 +291,7 @@ impl FrontController {
         self.tend_capture();
     }
 
-    /// Whether the session has the camera now, which the window's own bar shows.
+    /// Whether the session or its room has the camera now, which the window's own bar shows.
     #[must_use]
     pub fn has_camera(&self) -> bool {
         self.capture.uplink.is_some()
@@ -409,6 +431,7 @@ impl FrontController {
         if let Some(why) = self.capture.uplink.as_ref().and_then(Uplink::take_failure) {
             self.capture.close_camera();
             self.capture.webcam.failed(why.is_refusal());
+            self.turn_room_camera(false);
             self.notice(ToastLevel::Error, "client.noCamera", &why.to_string());
             seen = true;
         }
@@ -424,16 +447,24 @@ impl FrontController {
                 self.notice(ToastLevel::Warn, why, "");
             }
         }
+        if self.seamless.wanted && self.capture.shows.is_some() {
+            self.turn_room_camera(false);
+            self.notice(ToastLevel::Warn, "client.camSeamless", "");
+        }
         self.end_question();
         seen |= self.show_switch(consent::CAMERA, self.capture.webcam.on);
 
         // A phone takes the camera from a program that is put away.
         let shown =
             self.session.is_some() && self.mode == FrontMode::Streaming && !self.capture.put_away;
-        let camera = shown && consent::CAMERA.granted(&self.ui.state.settings);
-        let aim = camera.then(|| Aim {
+        let sent = shown && consent::CAMERA.granted(&self.ui.state.settings);
+        let sends = self.capture.sends.clone().filter(|_| sent);
+        let shows = self.capture.shows.clone();
+        let shows = shows.filter(|_| self.mode != FrontMode::Hub && !self.capture.put_away);
+        self.tell_room_camera(shows.is_some());
+        let aim = (sent || shows.is_some()).then(|| Aim {
             wish: Wish {
-                jpeg: self.ui.state.word("webcam_encoder") == "mjpeg",
+                jpeg: sent && self.ui.state.word("webcam_encoder") == "mjpeg",
                 ..self.capture.wish
             },
             bitrate: self.capture.bitrate.min(self.capture.room),
@@ -443,13 +474,15 @@ impl FrontController {
             self.capture.close_camera();
         }
         if self.capture.uplink.is_none()
-            && let Some((aim, sends)) = aim.zip(self.capture.sends.clone())
+            && let Some(aim) = aim.filter(|_| sends.is_some() || shows.is_some())
         {
             let cameras = Arc::clone(&self.capture.cameras);
             let before = self.capture.closing.take();
-            self.capture.uplink = Some(Uplink::start(cameras, aim, sends, before));
+            self.capture.uplink = Some(Uplink::start(cameras, aim, before));
         }
         if let Some(uplink) = &self.capture.uplink {
+            uplink.send_by(sends);
+            uplink.show_by(shows);
             uplink.connected(self.capture.connected, self.capture.takes_jpeg);
             if let Some(name) = uplink.take_opened() {
                 self.notice(ToastLevel::Info, "client.camOpened", &name);

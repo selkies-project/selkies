@@ -104,7 +104,7 @@ pub use pointer::{CursorImage, draw_over};
 pub use seen::{Seen, rate_of};
 use tells::Tells;
 
-use crate::audio_io::Unheard;
+use crate::audio_io::{RoomMic, Unheard};
 use crate::clipboard_io::{
     ClipboardBridge, ClipboardPolicy, ClipboardSession, Failure, Shown, Way,
 };
@@ -754,6 +754,8 @@ pub struct FrontController {
     pub ear: Ear,
     /// What takes the voices of the room around it.
     pub voices: Voices,
+    /// The microphone as that room has it.
+    pub room_mic: RoomMic,
     /// Whether the interface was open when it was last told of the session.
     interface_open: bool,
     /// The page of the server's assistant, where it has one a browser can open.
@@ -1130,6 +1132,7 @@ impl FrontController {
             painter,
             ear: Ear::default(),
             voices: Voices::default(),
+            room_mic: RoomMic::default(),
             settling: None,
             saves: BTreeMap::new(),
             picking: BTreeSet::new(),
@@ -1851,7 +1854,12 @@ impl FrontController {
     /// Starts an asynchronous streaming session using `config` with the certificates
     /// its user has trusted ([`Self::pin_store`]).
     fn stream_from(&mut self, mut config: ClientConfig) {
-        self.end_session();
+        // What the room around it has open does not close for a moment in between.
+        self.end_session(if self.mode == FrontMode::Hub {
+            FrontMode::Hub
+        } else {
+            FrontMode::Connecting
+        });
         config.read_address();
         config.device_id = self.vault.device_id(&config);
         config.only_watches = Arc::default();
@@ -2108,11 +2116,11 @@ impl FrontController {
     /// [`FrontMode::Hub`].
     pub fn disconnect(&mut self) {
         self.leave_room();
-        self.end_session();
+        self.end_session(FrontMode::Hub);
     }
 
-    /// Ends the session, whatever is around it.
-    fn end_session(&mut self) {
+    /// Ends the session, whatever is around it, which leaves the window `to` another mode.
+    fn end_session(&mut self, to: FrontMode) {
         *self.backlog.lock() = Backlog::default();
         if let Some(session) = self.session.take() {
             let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
@@ -2128,7 +2136,7 @@ impl FrontController {
         self.server_displays.clear();
         self.host = HostDisplays::default();
         self.displays_max = DISPLAYS;
-        self.mode = FrontMode::Hub;
+        self.mode = to;
         "Selkies Hub".clone_into(&mut self.stream_title);
         self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
         self.ui.state.say_lost(false);
@@ -2841,8 +2849,7 @@ impl FrontController {
     pub(crate) fn say_unheard(&mut self, why: &Unheard) {
         match why {
             Unheard::NotAllowed => {
-                self.turn_microphone(false);
-                self.microphone_is_the_users();
+                self.close_microphone();
                 self.notice(ToastLevel::Error, "client.micNotAllowed", "");
             }
             Unheard::NotOpened(reason) => {

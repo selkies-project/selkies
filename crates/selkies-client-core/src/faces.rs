@@ -16,6 +16,10 @@
 //! the session has one of them. Where nothing decodes the format, its key frames are shown, which are
 //! the pictures of a WebP each: all of them from a client that sends nothing else, and one every four
 //! seconds from a browser.
+//!
+//! The user's own camera is made into such pictures by [`OwnFace`].
+
+mod own;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -28,6 +32,8 @@ use parking_lot::{Condvar, Mutex};
 use crate::decode::color::{Colors, PlaneLayout, Planes};
 use crate::decode::{AutoVideoDecoder, Tier, VideoDecoder as _, hardware, read_key_frame};
 use crate::types::{ClientCoreError, EncodedVideoFrame, Result, VideoCodec};
+
+pub use own::OwnFace;
 
 /// The pictures of a camera that wait at most: a quarter of a second of them.
 const WAIT: usize = 8;

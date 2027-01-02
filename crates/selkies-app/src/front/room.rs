@@ -17,13 +17,21 @@
 //! ([`Voices`](selkies_client_core::audio::Voices)), and their cameras to a thread that decodes them
 //! ([`Faces`]). This thread has to do with neither: it says whom to hear and to look at, and is told
 //! who speaks and that there are pictures.
+//!
+//! The user's own camera and microphone are off until they are turned on in the room, whatever the
+//! session has of them, and off again with the room. Of the microphone the room hears what is not the
+//! noise of the place ([`Gate`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use parking_lot::Mutex;
+use selkies_client_core::audio::Gate;
 use selkies_client_core::audio::voices::Said;
-use selkies_client_core::faces::Faces;
+use selkies_client_core::camera::RawPicture;
+use selkies_client_core::faces::{Face, Faces, OwnFace};
 use selkies_client_core::{AuthConfig, ClientConfig, TlsPolicy};
 use selkies_sealskin::room::{
     self, Ask, DoorError, Heard, Kind, Packet, Permission, Person, PersonSize, RoomHandle,
@@ -37,8 +45,11 @@ use selkies_ui::state::ToastLevel;
 use selkies_ui::tree::clean_to;
 use tokio::sync::{Notify, mpsc};
 
+use crate::camera;
+
 use super::tells::{self, Tells};
 use super::{CertificateQuestion, FrontController, FrontMode, Waiting};
+use crate::audio_io::TakesVoice;
 use crate::failure::shown;
 use crate::painter::Painter;
 
@@ -93,6 +104,10 @@ struct Inside {
     name: Option<String>,
     state: RoomState,
     faces: Faces,
+    /// What the room is shown of the user's own camera, until it was drawn here.
+    own_face: Arc<Mutex<Option<Face>>>,
+    /// Whether the room was told that the user's own camera is on.
+    films: bool,
     /// Whether the cameras could be seen when it was last said whom to look at.
     sees: bool,
     sizes: BTreeMap<String, PersonSize>,
@@ -343,6 +358,7 @@ impl FrontController {
             }
         });
         let rules = &ticket.rules;
+        let takes_part = ticket.permission != Permission::ReadOnly;
         self.ui.state.room = Some(Box::new(Room {
             me: ticket.token().to_owned(),
             role: role_of(ticket.permission),
@@ -350,6 +366,8 @@ impl FrontController {
                 chat: rules.chat,
                 cameras: rules.webcams,
                 microphones: rules.microphones,
+                show: rules.webcams && takes_part && camera::SUPPORTED,
+                speak: rules.microphones && takes_part,
                 apps: rules.app_switcher,
                 pads: rules.gamepads,
                 input: rules.input_handoff,
@@ -371,6 +389,8 @@ impl FrontController {
             name,
             state: RoomState::default(),
             faces,
+            own_face: Arc::default(),
+            films: false,
             sees: false,
             sizes: BTreeMap::new(),
             sized: None,
@@ -398,10 +418,11 @@ impl FrontController {
             return false;
         }
         let behind = self.mode == FrontMode::Hub;
-        self.end_session();
-        if !behind {
-            self.mode = FrontMode::Connecting;
-        }
+        self.end_session(if behind {
+            FrontMode::Hub
+        } else {
+            FrontMode::Connecting
+        });
         self.ui.state.snapshot.status = ConnectionStatus::Reconnecting;
         self.ui.state.say_lost(true);
         if let Some(inside) = &mut self.rooms.inside
@@ -421,6 +442,8 @@ impl FrontController {
         self.rooms.visit += 1;
         (self.rooms.door, self.rooms.unnamed) = (None, None);
         if self.rooms.inside.take().is_some() {
+            self.film_for_room(None);
+            self.room_mic.turn(None);
             self.voices.keep(BTreeSet::new());
             self.ui.state.leave_room();
         }
@@ -533,6 +556,83 @@ impl FrontController {
                 self.ui.state.set_room_face(who, size.0, size.1, pixels);
             }
         }
+        let face = inside.own_face.lock().take();
+        let own = inside.ticket.token();
+        if let Some(face) = face.filter(|_| inside.state.person(own).is_some_and(|own| own.camera))
+        {
+            let (width, height) = (face.width, face.height);
+            self.ui.state.set_room_face(own, width, height, face.pixels);
+        }
+    }
+
+    /// Shows the room the user's own camera, or no more.
+    pub(super) fn turn_room_camera(&mut self, on: bool) {
+        let (Some(inside), Some(room)) = (&self.rooms.inside, &mut self.ui.state.room) else {
+            return;
+        };
+        if std::mem::replace(&mut room.camera, on) == on {
+            return;
+        }
+        let shows = on.then(|| {
+            let (tells, visit) = (self.rooms.tells.clone(), self.rooms.visit);
+            let outbox = Arc::clone(&inside.handle.outbox);
+            let (own, shown) = (Mutex::<OwnFace>::default(), Arc::clone(&inside.own_face));
+            let shows = move |raw: &RawPicture<'_>| {
+                if outbox.is_behind() {
+                    return Ok(());
+                }
+                let (face, frame) = own.lock().take(raw)?;
+                outbox.picture(frame);
+                if shown.lock().replace(face).is_none() {
+                    let _ = tells.try_send((visit, Told::Faces));
+                }
+                Ok(())
+            };
+            Arc::new(shows) as camera::uplink::Shows
+        });
+        self.film_for_room(shows);
+        self.ui.mark_dirty();
+    }
+
+    /// Tells the room that the user's own camera is on or off, where that changed: it is off in the hub
+    /// and while the program is put away, and the others are to see no picture that stands still.
+    pub(super) fn tell_room_camera(&mut self, on: bool) {
+        let Some(inside) = &mut self.rooms.inside else {
+            return;
+        };
+        if std::mem::replace(&mut inside.films, on) != on {
+            *inside.own_face.lock() = None;
+            let _ = inside.handle.ask(Ask::Camera(on));
+        }
+    }
+
+    /// Has the room hear the user's microphone, or no more.
+    pub(super) fn turn_room_mic(&mut self, on: bool) {
+        let (Some(inside), Some(room)) = (&self.rooms.inside, &mut self.ui.state.room) else {
+            return;
+        };
+        if std::mem::replace(&mut room.mic, on) == on {
+            return;
+        }
+        let _ = inside.handle.ask(Ask::Microphone(on));
+        self.room_mic.turn(on.then(|| {
+            let outbox = Arc::clone(&inside.handle.outbox);
+            let mut gate = Gate::default();
+            // The one before the first that passes has the beginning of its word.
+            let mut before: Option<Bytes> = None;
+            let hears = move |sound: &[f32], packet: &Bytes| {
+                if !gate.hear(sound) {
+                    before = Some(packet.clone());
+                    return;
+                }
+                if let Some(before) = before.take() {
+                    outbox.sound(before);
+                }
+                outbox.sound(packet.clone());
+            };
+            Box::new(hears) as TakesVoice
+        }));
+        self.ui.mark_dirty();
     }
 
     /// Ends the room with a word on why.
@@ -574,6 +674,12 @@ impl FrontController {
         }
         if let Some(room) = self.ui.state.room.as_deref_mut() {
             room.connected = true;
+            if inside.films {
+                let _ = inside.handle.ask(Ask::Camera(true));
+            }
+            if room.mic {
+                let _ = inside.handle.ask(Ask::Microphone(true));
+            }
         }
         self.tell_size(true);
     }
@@ -780,8 +886,16 @@ impl FrontController {
                 self.attend();
                 return;
             }
-            // The interface has these where the room's user may do them, which nobody may yet.
-            RoomAsk::Camera(_) | RoomAsk::Microphone(_) | RoomAsk::KeepSize(_) => return,
+            RoomAsk::Camera(on) => {
+                self.turn_room_camera(on);
+                return;
+            }
+            RoomAsk::Microphone(on) => {
+                self.turn_room_mic(on);
+                return;
+            }
+            // The interface has this where the host may do it, which is not yet.
+            RoomAsk::KeepSize(_) => return,
         };
         let taken = self
             .rooms

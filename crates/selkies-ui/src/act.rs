@@ -10,10 +10,10 @@ use serde_json::json;
 
 use crate::chord::Chord;
 use crate::contract::{
-    ConnectionStatus, DisplayMode, InputOwnership, Rect, StreamKind, UiCommand, UiShellId,
+    ConnectionStatus, DisplayMode, InputOwnership, Rect, RoomAsk, StreamKind, UiCommand, UiShellId,
 };
 use crate::field::CLIPBOARD_BOX;
-use crate::panels::hub::typed_host;
+use crate::panels::hub::{hears, typed_host};
 use crate::room::{LINE, NAME};
 use crate::state::{HubTab, LaunchProgress, ModalKind, StatsOverlayMode, UiState};
 use crate::tree::{Act, Node, What};
@@ -521,6 +521,22 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             return vec![UiCommand::HubOpenLink { url }];
         }
         "hub:choose_file" => return vec![UiCommand::HubChooseFile],
+        "hub:microphone_off" => {
+            let (by_session, by_room) = hears(state);
+            let mut off = Vec::new();
+            if by_session {
+                let key = stream_key(StreamKind::Microphone);
+                state.settings.set_client_override(key, json!(false), true);
+                off.push(UiCommand::ToggleStream {
+                    kind: StreamKind::Microphone,
+                    enabled: false,
+                });
+            }
+            if by_room {
+                off.push(UiCommand::Room(RoomAsk::Microphone(false)));
+            }
+            return off;
+        }
         "hub:open_nothing" => return vec![UiCommand::HubOpenNothing],
         "hub:home_create" => {
             let name = state.text("home:name").trim().to_owned();

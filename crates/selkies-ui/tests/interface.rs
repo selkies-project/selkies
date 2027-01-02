@@ -1013,9 +1013,20 @@ fn the_hub_says_that_the_session_behind_it_hears_the_microphone() {
                 kind: StreamKind::Microphone,
                 enabled: false,
             };
-            assert_eq!(done, [off]);
+            assert_eq!(done, std::slice::from_ref(&off));
             ui.rebuild();
             assert!(ui.scene().find("hub:microphone").is_none());
+            // The room behind the hub has it by a switch of its own.
+            enter_room(&mut ui, RoomRole::Participant);
+            ui.state.room.as_mut().expect("a room").mic = true;
+            ui.rebuild();
+            let room = UiCommand::Room(RoomAsk::Microphone(false));
+            let done = press(&mut ui, "hub:microphone_off");
+            assert_eq!(done, std::slice::from_ref(&room));
+            let settings = &mut ui.state.settings;
+            settings.set_client_override("microphone_enabled", json!(true), true);
+            ui.rebuild();
+            assert_eq!(press(&mut ui, "hub:microphone_off"), [off, room]);
         }
     }
 }
@@ -3612,6 +3623,32 @@ fn what_strangers_wrote_is_shown_as_plain_text() {
         !name.chars().any(|c| c.is_control() || c == '\u{202e}'),
         "{name:?}"
     );
+}
+
+#[test]
+fn a_camera_is_as_large_alone_as_among_others() {
+    for (look, preset) in [
+        (UiShellId::Aura, ViewportPreset::Desktop1080p),
+        (UiShellId::Aura, ViewportPreset::MobilePortrait),
+    ] {
+        let width = |online: usize| {
+            let mut ui = open_at(look, preset.metrics(), room_view());
+            let room = ui.state.room.as_mut().expect("a room");
+            for (at, person) in room.people.iter_mut().enumerate() {
+                person.camera = at < online;
+            }
+            ui.rebuild();
+            let scene = ui.scene();
+            let faces = scene
+                .items()
+                .filter(|item| item.node.id.starts_with("room:face:"));
+            let widths: Vec<f32> = faces.map(|item| item.rect[2]).collect();
+            assert_eq!(widths.len(), online, "{preset:?}");
+            widths[0]
+        };
+        let alone = width(1);
+        assert!((alone - width(2)).abs() < 0.5, "{preset:?}: {alone}");
+    }
 }
 
 #[test]

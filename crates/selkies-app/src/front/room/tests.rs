@@ -7,12 +7,15 @@
 //! A room as its user meets it, at a server that stands in for SealSkin's: it has the door and the
 //! socket, and says what a test has it say.
 
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
-use selkies_client_core::ClientConfig;
 use selkies_client_core::audio::{Chorus, OpusMicEncoder};
+use selkies_client_core::decode::read_key_frame;
+use selkies_client_core::{ClientConfig, VideoCodec};
 use selkies_sealskin::room::{Kind, Packet, PublicId};
 use selkies_ui::contract::{ClientCapabilities, RoomAsk, UiCommand};
 use selkies_ui::input::ViewportPreset;
@@ -24,6 +27,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio_websockets::{CloseCode, Message, ServerBuilder};
 
+use crate::camera::uplink::tests::Painted;
+use crate::front::capture::Capture;
 use crate::front::tests::TempDirGuard;
 use crate::front::{FrontController, FrontMode, Linked};
 use crate::vault::ClientVault;
@@ -40,6 +45,7 @@ enum Came {
     Door(String),
     Socket(String),
     Said(Value),
+    Sent(Vec<u8>),
 }
 
 /// The server, and what it is to send: nothing ends the socket.
@@ -89,14 +95,14 @@ impl Stand {
             .expect("a runtime");
         let (tells, came) = std_mpsc::channel();
         let (says, said) = mpsc::unbounded_channel::<Option<Message>>();
-        let said = std::sync::Arc::new(tokio::sync::Mutex::new(said));
+        let said = Arc::new(tokio::sync::Mutex::new(said));
         let listener = runtime
             .block_on(TcpListener::bind("127.0.0.1:0"))
             .expect("a port");
         let port = listener.local_addr().expect("its address").port();
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (tells, said) = (tells.clone(), std::sync::Arc::clone(&said));
+                let (tells, said) = (tells.clone(), Arc::clone(&said));
                 tokio::spawn(async move { serve(stream, tells, said).await });
             }
         });
@@ -133,7 +139,7 @@ impl Stand {
 async fn serve(
     mut stream: TcpStream,
     tells: std_mpsc::Sender<Came>,
-    said: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<Message>>>>,
+    said: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<Message>>>>,
 ) {
     let mut head = vec![0; 8192];
     let Ok(read) = stream.peek(&mut head).await else {
@@ -167,6 +173,9 @@ async fn serve(
             },
             came = socket.next() => match came {
                 Some(Ok(came)) => {
+                    if came.is_binary() {
+                        let _ = tells.send(Came::Sent(came.as_payload().to_vec()));
+                    }
                     if let Some(said) = came.as_text().and_then(|t| serde_json::from_str(t).ok()) {
                         let _ = tells.send(Came::Said(said));
                     }
@@ -279,12 +288,17 @@ impl Stage {
 }
 
 fn state(own: &str) -> Value {
+    state_of(own, false)
+}
+
+/// The state of the room, in which the guest's own camera may be on.
+fn state_of(own: &str, films: bool) -> Value {
     let person = |token: &str, name: &str, permission: &str| {
         let is_host = permission == "controller";
         json!({
             "token": token, "username": name, "online": true, "permission": permission,
             "has_mk": is_host, "publicId": if is_host { HOST } else { ANN }, "slot": null,
-            "camera": is_host, "mic": is_host,
+            "camera": is_host || films, "mic": is_host,
         })
     };
     let host = if own == "host" { "host" } else { "p-1" };
@@ -549,6 +563,76 @@ fn others_are_heard_and_seen_until_their_user_does_not_want_to() {
         selkies_client_core::audio::voices::Said::Opus(&[0xFC]),
         Instant::now(),
     ));
+}
+
+#[test]
+fn the_users_own_camera_and_microphone_are_the_rooms_only_while_they_are_on_there() {
+    let mut stage = Stage::guest("room-own");
+    let cameras = Arc::new(Painted::default());
+    stage.front.capture = Capture::of(Arc::clone(&cameras) as _);
+    let open = |cameras: &Painted| cameras.open.load(Ordering::SeqCst);
+    assert!(!stage.front.has_camera() && !stage.front.has_microphone());
+    stage.ask(RoomAsk::Camera(true));
+    assert_eq!(stage.asked("video_state")["state"], true);
+    let is_sent = |kind: Kind| {
+        move |came: &Came| {
+            let Came::Sent(bytes) = came else {
+                return None;
+            };
+            let packet = Packet::read(bytes).expect("a packet");
+            (packet.kind == kind).then(|| (packet.from, packet.payload.to_vec()))
+        }
+    };
+    let (from, picture) = stage.came("a picture", is_sent(Kind::Picture { key: true }));
+    assert_eq!(Some(from), PublicId::read(ANN));
+    let head = read_key_frame(VideoCodec::Vp8, &picture).expect("a key frame");
+    assert_eq!((head.width, head.height), (240, 180));
+    stage.stand.say(&state_of("own", true));
+    stage.until("its user sees it too", |front| {
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.own().is_some_and(|own| room.sees(own))
+    });
+    // The stand-in's stream ends over and over, which the camera does not.
+    stage.until("the stream is lost", |front| !front.has_active_session());
+    stage.until("it is opened again", FrontController::has_active_session);
+    assert!(stage.front.has_camera());
+    assert_eq!(cameras.opened.load(Ordering::SeqCst), 1);
+
+    stage.ask(RoomAsk::Microphone(true));
+    assert_eq!(stage.asked("audio_state")["state"], true);
+    assert!(stage.front.has_microphone());
+    let hears = |stage: &Stage, level: f32, name: u8| {
+        let packet = Bytes::from(vec![name]);
+        stage.front.room_mic.hear(&[level; 960], &packet);
+    };
+    hears(&stage, 0.0, 1);
+    hears(&stage, 0.0, 2);
+    hears(&stage, 0.1, 3);
+    for name in [2, 3] {
+        let (_, sound) = stage.came("sound", is_sent(Kind::Opus));
+        assert_eq!(sound, [name], "a word and the moment before it");
+    }
+
+    // The hub shows no badge, so the camera is off there, and the room is told.
+    stage.front.return_to_hub();
+    assert_eq!(stage.asked("video_state")["state"], false);
+    stage.until("it is closed in the hub", |_| open(&cameras) == 0);
+    assert!(stage.front.has_microphone(), "of which the hub has a line");
+    stage.until("there is a stream", FrontController::has_active_session);
+    stage.front.resume_active_session();
+    assert_eq!(stage.asked("video_state")["state"], true);
+
+    stage.front.close_camera();
+    stage.front.close_microphone();
+    assert_eq!(stage.asked("video_state")["state"], false);
+    assert_eq!(stage.asked("audio_state")["state"], false);
+    stage.until("the camera is closed", |_| open(&cameras) == 0);
+    stage.ask(RoomAsk::Camera(true));
+    stage.ask(RoomAsk::Microphone(true));
+    stage.until("it is open again", |_| open(&cameras) == 1);
+    stage.front.disconnect();
+    assert!(!stage.front.has_camera() && !stage.front.has_microphone());
+    stage.until("it is closed with the room", |_| open(&cameras) == 0);
 }
 
 #[test]

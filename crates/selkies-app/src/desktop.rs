@@ -422,7 +422,11 @@ impl DesktopApp {
         if let Some(spec) = &launch.grab_shortcut {
             front.set_grab_shortcut_spec(spec);
         }
-        let audio = AudioEngine::new(front.ear.clone(), front.voices.clone());
+        let audio = AudioEngine::new(
+            front.ear.clone(),
+            front.voices.clone(),
+            front.room_mic.clone(),
+        );
         let waker = wake.clone();
         front.painter.wake_by(move || {
             let _ = waker.send_event(());
@@ -2097,7 +2101,7 @@ impl DesktopApp {
                         self.front.disconnect();
                         event_loop.exit();
                     }
-                    ChromeButton::CameraOff => self.front.turn_camera(false),
+                    ChromeButton::CameraOff => self.front.close_camera(),
                     ChromeButton::MicrophoneOff => self.front.close_microphone(),
                 }
                 true
@@ -2772,7 +2776,7 @@ impl ApplicationHandler for DesktopApp {
         self.drops.close();
         // The window may take its time to go, and shows nothing more meanwhile.
         if self.front.has_camera() {
-            self.front.turn_camera(false);
+            self.front.close_camera();
         }
         // Release Wayland idle-inhibit proxies and windows while the event loop's display
         // connection is still alive.

@@ -9,7 +9,7 @@
 use serde_json::json;
 
 use super::Make;
-use crate::contract::{ConnectionStatus, StreamKind, UiCommand};
+use crate::contract::{ConnectionStatus, UiCommand};
 use crate::icons::ui as icon;
 use crate::state::{Homes, HubTab, SavedHost, SealSkinAppCard, SealSkinWorkspace, UiState};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
@@ -61,20 +61,28 @@ pub fn tabs(state: &UiState) -> Vec<Node> {
     .collect()
 }
 
-/// That the session behind the hub goes on hearing the microphone, with the button that ends it. It
-/// goes by the switch, which ends with the session, and not by the state of the connection: a server
+/// Whether the session hears the microphone, and whether its room does.
+pub(crate) fn hears(state: &UiState) -> (bool, bool) {
+    let own = state.settings.client_override("microphone_enabled");
+    (
+        own.and_then(serde_json::Value::as_bool) == Some(true),
+        state.room.as_deref().is_some_and(|room| room.mic),
+    )
+}
+
+/// That the session behind the hub, or its room, goes on hearing the microphone, with the button that
+/// ends it. It goes by the switch, which ends with the session, and not by the state of the connection: a server
 /// that says nothing may hear all the same.
 pub fn microphone(state: &UiState) -> Option<Node> {
     let make = Make::new(state);
-    let own = state.settings.client_override("microphone_enabled");
-    let is_heard = own.and_then(serde_json::Value::as_bool) == Some(true);
-    is_heard.then(|| {
+    let (by_session, by_room) = hears(state);
+    (by_session || by_room).then(|| {
         let mut says = Node::notice(
             "hub:microphone",
             make.words("client.microphoneOpen"),
             Some(false),
         );
-        let off = Act::Stream(StreamKind::Microphone, false);
+        let off = Act::named("hub:microphone_off");
         says.children.push(
             Node::button(
                 "hub:microphone_off",

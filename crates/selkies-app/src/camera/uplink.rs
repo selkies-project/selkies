@@ -5,7 +5,8 @@
  */
 
 //! A camera on its way to the session: a thread that opens it, encodes its pictures, and hands them
-//! to whoever sends them, until its [`Uplink`] is dropped.
+//! to whoever sends them, until its [`Uplink`] is dropped. Most systems give a camera to one at a time,
+//! so the people of a room ([`Shows`]) have their pictures from the same thread, behind the session.
 //!
 //! No picture waits anywhere. The camera gives its newest alone, so one that comes while another is
 //! encoded is let go, and none is encoded while [`UNSENT`] frames still wait for the connection.
@@ -34,11 +35,16 @@ const UNSENT: usize = 8;
 const LOOK: Duration = Duration::from_millis(50);
 /// How long a camera may give nothing; some take seconds to begin.
 const SILENT: Duration = Duration::from_secs(10);
+/// The pictures a second a room is shown.
+const ROOM_RATE: f32 = 15.0;
 /// The pictures in a row that may be unreadable, as those a cable spoils are.
 const SPOILED: u32 = 60;
 
 /// What sends a frame: its codec, its flags, and its bytes, which it drops once the frame is out.
 pub type Sends = Arc<dyn Fn(u8, u8, Bytes) + Send + Sync>;
+
+/// What shows a picture to the people of a room.
+pub type Shows = Arc<dyn Fn(&RawPicture<'_>) -> selkies_client_core::Result<()> + Send + Sync>;
 
 /// How a camera is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +69,9 @@ struct Shared {
     /// The [`Aim`] as it is now.
     jpeg: AtomicBool,
     bitrate: AtomicU32,
+    /// Who has the camera: the session, and a room.
+    sends: Mutex<Option<Sends>>,
+    shows: Mutex<Option<Shows>>,
     /// The name of the camera, until it was told.
     opened: Mutex<Option<String>>,
     failure: Mutex<Option<CameraError>>,
@@ -77,13 +86,9 @@ pub struct Uplink {
 }
 
 impl Uplink {
-    /// Opens the first of `cameras` that is free and sends its pictures, once `before` has let go of it.
-    pub fn start(
-        cameras: Arc<dyn Cameras>,
-        aim: Aim,
-        sends: Sends,
-        before: Option<JoinHandle<()>>,
-    ) -> Self {
+    /// Opens the first of `cameras` that is free, once `before` has let go of it. Its pictures go
+    /// where [`Self::send_by`] and [`Self::show_by`] have them go.
+    pub fn start(cameras: Arc<dyn Cameras>, aim: Aim, before: Option<JoinHandle<()>>) -> Self {
         let shared = Arc::new(Shared {
             jpeg: AtomicBool::new(aim.wish.jpeg),
             bitrate: AtomicU32::new(aim.bitrate),
@@ -94,7 +99,7 @@ impl Uplink {
             if let Some(before) = before {
                 let _ = before.join();
             }
-            if let Err(why) = send(&*cameras, aim.wish, &on, &sends) {
+            if let Err(why) = send(&*cameras, aim.wish, &on) {
                 log::warn!(target: "camera", "{why}");
                 *on.failure.lock() = Some(why);
             }
@@ -118,6 +123,21 @@ impl Uplink {
         self.shared.jpeg.store(aim.wish.jpeg, Ordering::Release);
         self.shared.bitrate.store(aim.bitrate, Ordering::Release);
         self.for_jpeg || !aim.wish.jpeg
+    }
+
+    /// Sends it to a session, or to none any more. One it was not sent to just before has seen none of
+    /// its frames.
+    pub fn send_by(&self, sends: Option<Sends>) {
+        let begins = sends.is_some();
+        let before = std::mem::replace(&mut *self.shared.sends.lock(), sends);
+        if begins && before.is_none() {
+            self.renewed();
+        }
+    }
+
+    /// Shows it to a room, or to none any more.
+    pub fn show_by(&self, shows: Option<Shows>) {
+        *self.shared.shows.lock() = shows;
     }
 
     /// The name of the camera that was opened, once.
@@ -174,15 +194,24 @@ impl AsRef<[u8]> for Waiting {
 /// Lets pictures through at a rate: those of a camera at it pass whole however unevenly they come,
 /// and of one that is faster the rest is left out.
 struct Pace {
+    rate: f32,
     credit: f32,
     at: Instant,
 }
 
 impl Pace {
+    fn of(rate: f32) -> Self {
+        Self {
+            rate,
+            credit: 1.0,
+            at: Instant::now(),
+        }
+    }
+
     fn admits(&mut self, now: Instant) -> bool {
         let since = now.duration_since(self.at).as_secs_f32();
         self.at = now;
-        self.credit = (self.credit + since * RATE * 1.05).min(2.0);
+        self.credit = (self.credit + since * self.rate * 1.05).min(2.0);
         let admits = self.credit >= 1.0;
         if admits {
             self.credit -= 1.0;
@@ -231,12 +260,46 @@ impl Coder {
     }
 }
 
-fn send(
-    cameras: &dyn Cameras,
-    wish: Wish,
-    shared: &Shared,
-    sends: &Sends,
-) -> Result<(), CameraError> {
+/// The pictures' way to the session.
+struct ToSession {
+    coder: Coder,
+    pace: Pace,
+    /// The frames that may still wait for the connection.
+    room: Arc<Semaphore>,
+}
+
+impl ToSession {
+    /// Sends a picture, where there is a session to take it; nothing where it is let go.
+    fn take(
+        &mut self,
+        raw: &RawPicture<'_>,
+        now: Instant,
+        shared: &Shared,
+    ) -> Option<selkies_client_core::Result<()>> {
+        let sends = shared.sends.lock().clone()?;
+        if !shared.connected.load(Ordering::Acquire) || !self.pace.admits(now) {
+            return None;
+        }
+        if shared.renewed.swap(false, Ordering::AcqRel) {
+            self.room = Arc::new(Semaphore::new(UNSENT));
+            shared.keyframe.store(true, Ordering::Release);
+        }
+        let place = Arc::clone(&self.room).try_acquire_owned().ok()?;
+        let coded = match self.coder.code(raw, shared) {
+            Ok(coded) => coded?,
+            Err(why) => return Some(Err(why)),
+        };
+        let (codec, flags) = coded.head();
+        let waiting = Waiting {
+            data: coded.data,
+            _place: place,
+        };
+        sends(codec, flags, Bytes::from_owner(waiting));
+        Some(Ok(()))
+    }
+}
+
+fn send(cameras: &dyn Cameras, wish: Wish, shared: &Shared) -> Result<(), CameraError> {
     let stopped = || shared.stop.load(Ordering::Acquire);
     if stopped() {
         return Ok(());
@@ -249,12 +312,12 @@ fn send(
         camera.name(), mode.width, mode.height, mode.format, mode.rate
     );
     *shared.opened.lock() = Some(camera.name().to_owned());
-    let mut room = Arc::new(Semaphore::new(UNSENT));
-    let mut coder = Coder::default();
-    let mut pace = Pace {
-        credit: 1.0,
-        at: Instant::now(),
+    let mut session = ToSession {
+        coder: Coder::default(),
+        pace: Pace::of(RATE),
+        room: Arc::new(Semaphore::new(UNSENT)),
     };
+    let mut pace = Pace::of(ROOM_RATE);
     let (mut came, mut spoiled) = (Instant::now(), 0);
     while !stopped() {
         let Some(raw) = camera.next(LOOK)? else {
@@ -264,33 +327,18 @@ fn send(
             continue;
         };
         came = Instant::now();
-        if !shared.connected.load(Ordering::Acquire) || !pace.admits(came) {
-            continue;
-        }
-        if shared.renewed.swap(false, Ordering::AcqRel) {
-            room = Arc::new(Semaphore::new(UNSENT));
-            shared.keyframe.store(true, Ordering::Release);
-        }
-        let Ok(place) = Arc::clone(&room).try_acquire_owned() else {
-            continue;
-        };
-        match coder.code(&raw, shared) {
-            Ok(None) => {}
-            Ok(Some(frame)) => {
+        let sent = session.take(&raw, came, shared);
+        let shows = shared.shows.lock().clone();
+        let shown = shows.filter(|_| pace.admits(came)).map(|shows| shows(&raw));
+        for done in [sent, shown].into_iter().flatten() {
+            let Err(e) = done else {
                 spoiled = 0;
-                let (codec, flags) = frame.head();
-                let waiting = Waiting {
-                    data: frame.data,
-                    _place: place,
-                };
-                sends(codec, flags, Bytes::from_owner(waiting));
-            }
-            Err(e) => {
-                spoiled += 1;
-                log::debug!(target: "camera", "a picture is left out: {e}");
-                if spoiled >= SPOILED {
-                    return Err(CameraError::Failed(e.to_string()));
-                }
+                continue;
+            };
+            spoiled += 1;
+            log::debug!(target: "camera", "a picture is left out: {e}");
+            if spoiled >= SPOILED {
+                return Err(CameraError::Failed(e.to_string()));
             }
         }
     }
@@ -421,10 +469,21 @@ pub(crate) mod tests {
         (Arc::new(sends), frames)
     }
 
+    fn begin(
+        cameras: Arc<dyn Cameras>,
+        aim: Aim,
+        sends: Sends,
+        before: Option<JoinHandle<()>>,
+    ) -> Uplink {
+        let uplink = Uplink::start(cameras, aim, before);
+        uplink.send_by(Some(sends));
+        uplink
+    }
+
     #[test]
     fn frames_follow_from_the_first_and_a_key_frame_comes_when_asked() {
         let (sends, frames) = collected();
-        let uplink = Uplink::start(Arc::new(Painted::default()), AIM, sends, None);
+        let uplink = begin(Arc::new(Painted::default()), AIM, sends, None);
         let early = frames.recv_timeout(S / 5);
         assert!(early.is_err(), "nothing is sent on no connection");
         uplink.connected(true, true);
@@ -443,7 +502,7 @@ pub(crate) mod tests {
     #[test]
     fn no_picture_is_encoded_while_frames_wait() {
         let (sends, frames) = collected();
-        let uplink = Uplink::start(Arc::new(Painted::default()), AIM, sends, None);
+        let uplink = begin(Arc::new(Painted::default()), AIM, sends, None);
         uplink.connected(true, true);
         let mut waiting: Vec<Frame> = Vec::new();
         while let Ok(frame) = frames.recv_timeout(S / 2) {
@@ -460,7 +519,7 @@ pub(crate) mod tests {
     #[test]
     fn frames_a_lost_connection_holds_do_not_hold_up_the_next() {
         let (sends, frames) = collected();
-        let uplink = Uplink::start(Arc::new(Painted::default()), AIM, sends, None);
+        let uplink = begin(Arc::new(Painted::default()), AIM, sends, None);
         uplink.connected(true, true);
         let mut held: Vec<Frame> = Vec::new();
         while let Ok(frame) = frames.recv_timeout(S / 2) {
@@ -478,7 +537,7 @@ pub(crate) mod tests {
         let mut before = None;
         for _ in 0..3 {
             let (sends, frames) = collected();
-            let uplink = Uplink::start(Arc::clone(&cameras) as _, AIM, sends, before);
+            let uplink = begin(Arc::clone(&cameras) as _, AIM, sends, before);
             uplink.connected(true, true);
             frames.recv_timeout(5 * S).expect("a frame");
             before = uplink.stop();
@@ -497,7 +556,7 @@ pub(crate) mod tests {
             })
         };
         let (sends, frames) = collected();
-        let uplink = Uplink::start(cameras(), JPEG, sends, None);
+        let uplink = begin(cameras(), JPEG, sends, None);
         uplink.connected(true, true);
         let (codec, flags, data) = frames.recv_timeout(5 * S).expect("a frame");
         assert_eq!((codec, flags, &data[..2]), (0, 1, &[0xff, 0xd8][..]));
@@ -521,7 +580,7 @@ pub(crate) mod tests {
             ..Painted::default()
         });
         let (sends, frames) = collected();
-        let uplink = Uplink::start(Arc::clone(&cameras) as _, JPEG, sends, None);
+        let uplink = begin(Arc::clone(&cameras) as _, JPEG, sends, None);
         uplink.connected(true, true);
         let frame = || frames.recv_timeout(5 * S).expect("a frame");
         assert_eq!(frame().0, 0, "a JPEG");
@@ -536,7 +595,7 @@ pub(crate) mod tests {
         assert_eq!(cameras.opened.load(Ordering::SeqCst), 1);
 
         let (sends, _frames) = collected();
-        let uplink = Uplink::start(Arc::new(Painted::default()), AIM, sends, None);
+        let uplink = begin(Arc::new(Painted::default()), AIM, sends, None);
         assert!(uplink.follow(slower), "the encoder alone");
         assert!(!uplink.follow(JPEG), "it is asked for its JPEG as it opens");
         let mut larger = AIM;
@@ -545,13 +604,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_room_is_shown_half_the_pictures_beside_a_session_and_without_one() {
+        let (sends, frames) = collected();
+        let cameras = Arc::new(Painted::default());
+        let uplink = begin(Arc::clone(&cameras) as _, AIM, sends, None);
+        uplink.connected(true, true);
+        let (tells, told) = mpsc::channel();
+        uplink.show_by(Some(Arc::new(move |raw: &RawPicture<'_>| {
+            let _ = tells.send(raw.width);
+            Ok(())
+        })));
+        let mut shown = 0;
+        let sent = (0..30).filter(|_| {
+            let sent = frames.recv_timeout(5 * S).is_ok();
+            shown += told.try_iter().count();
+            sent
+        });
+        assert_eq!(sent.count(), 30);
+        assert!((12..=18).contains(&shown), "{shown} beside 30");
+        uplink.send_by(None);
+        while frames.recv_timeout(S / 5).is_ok() {}
+        while told.try_recv().is_ok() {}
+        assert_eq!(told.recv_timeout(5 * S), Ok(64), "the session is over");
+        uplink.show_by(None);
+        assert!(uplink.take_failure().is_none());
+        assert_eq!(cameras.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_camera_that_is_faster_is_thinned_and_one_at_the_rate_is_not() {
         let passed = |every: u32, jitter: u32| {
             let start = Instant::now();
-            let mut pace = Pace {
-                credit: 1.0,
-                at: start,
-            };
+            let mut pace = Pace::of(RATE);
+            pace.at = start;
             let at =
                 |i: u32| start + Duration::from_micros(u64::from(every * i + jitter * (i % 2)));
             (1..=300).filter(|i| pace.admits(at(*i))).count()

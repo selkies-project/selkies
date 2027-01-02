@@ -11,7 +11,8 @@
 //! in between. The microphone is converted to 48 kHz mono, encoded in 20 ms frames by
 //! [`OpusMicEncoder`], and forwarded as raw Opus [`Bytes`] packets over a non-blocking channel.
 //! The voices of a room around the session are mixed in behind its volume, and are heard whether the
-//! session is or not.
+//! session is or not. The room has the microphone by itself too ([`RoomMic`]): it is one device, which
+//! is open while the session or the room wants it, and its packets go to whoever does.
 //! If no OS audio device exists (such as in headless CI or sandboxed containers), [`AudioEngine`]
 //! degrades silently to a safe no-op without failing startup.
 
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use selkies_client_core::audio::{
     Chorus, Ear, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS, OPUS_SAMPLE_RATE,
     OpusMicEncoder, Order, Resampler, Speakers, Voices,
@@ -197,6 +199,50 @@ impl Render {
     }
 }
 
+/// Takes what the microphone hears for a room, a packet's samples and the packet, on the device's
+/// thread.
+pub type TakesVoice = Box<dyn FnMut(&[f32], &Bytes) + Send>;
+
+/// The microphone as a room has it. A copy is the same one.
+#[derive(Clone, Default)]
+pub struct RoomMic(Arc<Mutex<Option<TakesVoice>>>);
+
+impl std::fmt::Debug for RoomMic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RoomMic").field(&self.is_on()).finish()
+    }
+}
+
+impl RoomMic {
+    /// Has the microphone heard by `takes`, or by no room any more.
+    pub fn turn(&self, takes: Option<TakesVoice>) {
+        *self.0.lock() = takes;
+    }
+
+    /// Whether a room wants it.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.0.lock().is_some()
+    }
+
+    /// Hands on what the microphone heard.
+    pub(crate) fn hear(&self, sound: &[f32], packet: &Bytes) {
+        // It is held for no longer than another takes its place.
+        if let Some(mut takes) = self.0.try_lock()
+            && let Some(takes) = takes.as_mut()
+        {
+            takes(sound, packet);
+        }
+    }
+}
+
+/// Where the microphone's packets go.
+#[derive(Clone)]
+struct MicWays {
+    session: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    room: RoomMic,
+}
+
 /// Plays a session's sound, and hears the microphone for it.
 pub struct AudioEngine {
     heard: Heard,
@@ -228,6 +274,7 @@ pub struct AudioEngine {
     is_silent: bool,
     #[cfg(not(target_family = "wasm"))]
     mic_tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    room_mic: RoomMic,
     mic_enabled: bool,
     #[cfg(target_os = "android")]
     may_hear: crate::permission::Permission,
@@ -257,11 +304,11 @@ impl std::fmt::Debug for AudioEngine {
 }
 
 impl AudioEngine {
-    /// An engine that looks for devices to play what `ear` hears and the `voices` of a room, and opens
-    /// none before a session is there ([`Self::tend`]).
+    /// An engine that looks for devices to play what `ear` hears and the `voices` of a room, and to hear
+    /// for its `room_mic`, and opens none before a session is there ([`Self::tend`]).
     /// Without one it takes the sound all the same, and [`Self::take_silence`] says why none is heard.
     #[must_use]
-    pub fn new(ear: Ear, voices: Voices) -> Self {
+    pub fn new(ear: Ear, voices: Voices, room_mic: RoomMic) -> Self {
         let level = Arc::new(Level(AtomicU32::new(1.0f32.to_bits())));
         Self {
             heard: Heard { ear, voices, level },
@@ -288,6 +335,7 @@ impl AudioEngine {
             is_silent: false,
             #[cfg(not(target_family = "wasm"))]
             mic_tx: None,
+            room_mic,
             mic_enabled: false,
             #[cfg(target_os = "android")]
             may_hear: crate::permission::Permission::microphone(),
@@ -386,8 +434,9 @@ impl AudioEngine {
             }
             return changed;
         }
+        let hears = self.mic_tx.is_some() || self.room_mic.is_on();
         #[cfg(target_os = "ios")]
-        self.session.fit(self.mic_tx.is_some());
+        self.session.fit(hears);
         let channels = self.heard.ear.channels().unwrap_or(self.channels);
         let packet = self.heard.ear.packet();
         if std::mem::replace(&mut self.channels, channels) != channels {
@@ -442,12 +491,18 @@ impl AudioEngine {
             _ => {}
         }
         #[cfg(target_os = "android")]
-        if self.mic_tx.is_some() && !self.may_hear(now) {
+        if hears && !self.may_hear(now) {
             return changed;
         }
-        if let Some(mic) = &self.mic_tx {
+        if !hears {
+            self.input.close();
+            (self.unheard, self.is_unheard) = (None, false);
+        } else {
             let picked = &known.selected_input;
-            let mic = mic.clone();
+            let mic = MicWays {
+                session: self.mic_tx.clone(),
+                room: self.room_mic.clone(),
+            };
             let tried = self.input.tend(&known.inputs, picked, now, move |id| {
                 let opened = input_of(id, mic.clone());
                 if id.is_some() {
@@ -680,10 +735,7 @@ fn is_mixed(host: &cpal::Host, device: &Device) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn input_of(
-    asked: Option<&str>,
-    mic: tokio::sync::mpsc::Sender<Bytes>,
-) -> Result<(Stream, Alive), String> {
+fn input_of(asked: Option<&str>, mic: MicWays) -> Result<(Stream, Alive), String> {
     let host = cpal::default_host();
     let candidates = input_candidates(&host, asked);
     let mut last_err = None;
@@ -700,10 +752,7 @@ fn input_of(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn open_input_device(
-    device: Device,
-    mic: tokio::sync::mpsc::Sender<Bytes>,
-) -> Result<(Stream, Alive), String> {
+fn open_input_device(device: Device, mic: MicWays) -> Result<(Stream, Alive), String> {
     let named = |err: &dyn std::fmt::Display| format!("{device}: {err}");
     let config = device.default_input_config().map_err(|err| named(&err))?;
     let (format, rate) = (config.sample_format(), config.sample_rate());
@@ -830,7 +879,7 @@ struct Voice {
     turn: Resampler,
     heard: Vec<f32>,
     frame: Vec<f32>,
-    mic: tokio::sync::mpsc::Sender<Bytes>,
+    mic: MicWays,
 }
 
 impl Voice {
@@ -849,8 +898,11 @@ impl Voice {
             self.turn.give(&self.heard[..needed], &mut self.frame);
             self.heard.drain(..needed);
             if let Ok(packet) = self.encoder.encode_f32_to_bytes(&self.frame) {
-                // One that finds no room is late already.
-                let _ = self.mic.try_send(packet);
+                self.mic.room.hear(&self.frame, &packet);
+                if let Some(session) = &self.mic.session {
+                    // One that finds no room is late already.
+                    let _ = session.try_send(packet);
+                }
             }
         }
     }
@@ -881,7 +933,7 @@ mod tests {
     #[test]
     fn a_session_plays_on_the_devices_terms() {
         let ear = Ear::default();
-        let mut engine = AudioEngine::new(ear.clone(), Voices::default());
+        let mut engine = AudioEngine::new(ear.clone(), Voices::default(), RoomMic::default());
         let samples: Vec<u8> = [0.5f32, -0.25]
             .repeat(960)
             .iter()
@@ -927,7 +979,7 @@ mod tests {
     #[test]
     fn the_people_of_a_room_are_heard_while_the_session_is_muted() {
         let voices = Voices::default();
-        let mut engine = AudioEngine::new(Ear::default(), voices.clone());
+        let mut engine = AudioEngine::new(Ear::default(), voices.clone(), RoomMic::default());
         engine.set_muted(true);
         voices.keep(std::collections::BTreeSet::from([7]));
         let mut coder = OpusMicEncoder::new_48k_mono(64_000).expect("an encoder");
@@ -958,7 +1010,7 @@ mod tests {
     #[test]
     fn a_missing_output_is_told_once_and_only_where_there_is_sound() {
         let ear = Ear::default();
-        let mut engine = AudioEngine::new(ear.clone(), Voices::default());
+        let mut engine = AudioEngine::new(ear.clone(), Voices::default(), RoomMic::default());
         engine.silence = Some("no device".to_owned());
         assert_eq!(engine.take_silence(), None);
         ear.told(
@@ -979,15 +1031,26 @@ mod tests {
     #[test]
     fn the_microphone_is_sent_in_whole_packets_whatever_it_gives() {
         let (mic, mut sent) = tokio::sync::mpsc::channel(100);
+        let room = RoomMic::default();
         let mut voice = Voice {
             channels: 2,
             encoder: OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE).expect("an encoder"),
             turn: Resampler::new(1, 44_100, OPUS_SAMPLE_RATE),
             heard: Vec::new(),
             frame: vec![0.0; OPUS_FRAME_SAMPLES_20MS],
-            mic,
+            mic: MicWays {
+                session: Some(mic),
+                room: room.clone(),
+            },
         };
+        let (tells, told) = std::sync::mpsc::channel();
         for turn in 0..100 {
+            if turn == 50 {
+                let tells = tells.clone();
+                room.turn(Some(Box::new(move |sound, packet| {
+                    let _ = tells.send((sound.len(), packet.len()));
+                })));
+            }
             let sound = tone(44_100, 300.0, turn * 441, 441);
             voice.hear(sound.into_iter().flat_map(|sample| [sample, sample]));
         }
@@ -996,6 +1059,15 @@ mod tests {
             count += 1;
         }
         assert!((49..=50).contains(&count), "a second is {count} packets");
+        let heard: Vec<(usize, usize)> = told.try_iter().collect();
+        assert!((24..=26).contains(&heard.len()), "{heard:?}");
+        assert!(
+            heard
+                .iter()
+                .all(|(samples, bytes)| *samples == 960 && *bytes > 0)
+        );
+        room.turn(None);
+        assert!(!room.is_on());
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1005,6 +1077,10 @@ mod tests {
         use std::time::Duration;
 
         let (mic, mut sent) = tokio::sync::mpsc::channel(1_000);
+        let mic = MicWays {
+            session: Some(mic),
+            room: RoomMic::default(),
+        };
         let (_stream, _alive) = input_of(None, mic).expect("a microphone");
         let _ = sent.blocking_recv().expect("sound");
         std::thread::sleep(Duration::from_secs(1));
@@ -1042,7 +1118,7 @@ mod tests {
             outputs.len(),
             inputs.len()
         );
-        let heard = AudioEngine::new(Ear::default(), Voices::default()).heard;
+        let heard = AudioEngine::new(Ear::default(), Voices::default(), RoomMic::default()).heard;
         let (_stream, alive) = output_of(None, 2, LINUX_PERIOD_MAX, &heard)
             .expect("default audio output should open on PipeWire/PulseAudio/ALSA");
         std::thread::sleep(std::time::Duration::from_millis(120));
@@ -1083,7 +1159,8 @@ mod tests {
         };
         let left = |what: &str| std::fs::read_dir(what).expect("its own").count();
         for goes_the_usual_way in [false, true] {
-            let mut engine = AudioEngine::new(Ear::default(), Voices::default());
+            let mut engine =
+                AudioEngine::new(Ear::default(), Voices::default(), RoomMic::default());
             let mut known = AudioDevicesState::default();
             if goes_the_usual_way {
                 engine.route.leave("the test says so");
