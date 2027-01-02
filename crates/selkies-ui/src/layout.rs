@@ -249,6 +249,9 @@ const fn is_beside(node: &Node) -> bool {
 /// How much of a card's width its cover takes at most.
 const COVER_MOST: f32 = 0.4;
 
+/// How far in the words of a [`Prose::Quote`] stand, for the line beside them.
+pub(crate) const QUOTE_BAR: f32 = 12.0;
+
 /// How many of the nodes are words before the first that is not.
 fn words_first(nodes: &[Node]) -> usize {
     let words = |node: &&Node| matches!(node.what, What::Text(_));
@@ -904,7 +907,11 @@ impl<'a> Flow<'a> {
             }
             What::Text(prose) => {
                 let (face, size) = self.prose(*prose);
-                lines(face, size, &node.name, width, prose.lines()).len() as f32 * size * 1.4
+                let room = match prose {
+                    Prose::Quote => width - look.px(QUOTE_BAR),
+                    _ => width,
+                };
+                lines(face, size, &node.name, room, prose.lines()).len() as f32 * size * 1.4
             }
             What::Listing(text) => {
                 let size = look.small();
@@ -1023,7 +1030,7 @@ impl<'a> Flow<'a> {
     pub fn prose(&self, prose: Prose) -> (Face, f32) {
         match prose {
             Prose::Heading => (Face::Bold, self.look.body() + self.look.px(1.0)),
-            Prose::Body | Prose::Alarm => (Face::Regular, self.look.body()),
+            Prose::Body | Prose::Alarm | Prose::Quote => (Face::Regular, self.look.body()),
             Prose::Console => (Face::Mono, self.look.small()),
         }
     }

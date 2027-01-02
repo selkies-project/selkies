@@ -26,73 +26,10 @@ import { Checks } from '../lib/checks.ts';
 import { named } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { Agent } from '../lib/mcp.ts';
 import { launchClient } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo } from '../lib/stream.ts';
-import { fields, hasFields, isRecord, type Fields } from '../../web/selkies-web-core/lib/narrow.ts';
-
-const VERSION = '2026-07-28';
-
-/** What one call of a tool came to. */
-interface Outcome {
-    text: string;
-    failed: boolean;
-    picture: boolean;
-    ms: number;
-}
-
-interface Answer { status: number; result: Fields }
-
-/** The objects of a list. */
-const listed = (value: unknown): Fields[] => (Array.isArray(value) ? value.filter(isRecord) : []);
-
-/** An agent's own client, which keeps nothing between its requests. */
-class Agent {
-    readonly #address: string;
-    readonly #key: string;
-    #last = 0;
-
-    constructor(address: string, key: string) {
-        this.#address = address;
-        this.#key = key;
-    }
-
-    async ask(method: string, params: Record<string, unknown> = {}): Promise<Answer> {
-        this.#last += 1;
-        const response = await fetch(this.#address, {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${this.#key}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
-                'MCP-Protocol-Version': VERSION, 'Mcp-Method': method, ...(typeof params.name === 'string' ? { 'Mcp-Name': params.name } : {}),
-            },
-            body: JSON.stringify({
-                jsonrpc: '2.0', id: this.#last, method,
-                params: {
-                    ...params,
-                    _meta: {
-                        'io.modelcontextprotocol/protocolVersion': VERSION, 'io.modelcontextprotocol/clientCapabilities': {},
-                        'io.modelcontextprotocol/clientInfo': { name: 'agents.spec', version: '1' },
-                    },
-                },
-            }),
-        });
-        const body: unknown = await response.json().catch(() => ({}));
-        return { status: response.status, result: fields(fields(body).result) };
-    }
-
-    async tools(): Promise<string[]> {
-        return listed((await this.ask('tools/list')).result.tools).map(({ name }) => String(name));
-    }
-
-    async call(name: string, args: Record<string, unknown> = {}): Promise<Outcome> {
-        const began = Date.now();
-        const { result } = await this.ask('tools/call', { name, arguments: args });
-        const content = listed(result.content);
-        return {
-            text: content.map(({ text }) => (typeof text === 'string' ? text : '')).join('\n'), failed: result.isError !== false,
-            picture: content.some(({ type, mimeType }) => type === 'image' && mimeType === 'image/png'), ms: Date.now() - began,
-        };
-    }
-}
+import { hasFields } from '../../web/selkies-web-core/lib/narrow.ts';
 
 interface Round { mode: 'websockets' | 'webrtc'; wayland: boolean }
 

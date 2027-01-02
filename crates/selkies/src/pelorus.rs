@@ -30,7 +30,8 @@
 //! ([`crate::http::auth`]), since a run or a tool call acts as the session user.
 //!
 //! An agent that brings its own model comes in by [`mcp`] instead, on a credential of its own. Who
-//! is at work, and what a person does about it, is [`presence`]'s.
+//! is at work, and what a person does about it, is [`presence`]'s, and what such an agent asks the
+//! person [`questions`]'.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -42,7 +43,9 @@ pub mod credentials;
 mod launch;
 mod mcp;
 mod model;
+mod pace;
 pub mod presence;
+mod questions;
 #[cfg_attr(windows, path = "pelorus/session_win.rs")]
 mod session;
 mod surfaces;

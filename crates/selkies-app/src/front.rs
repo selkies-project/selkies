@@ -70,11 +70,11 @@ use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AGENTS_NOTICE, AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt,
-    HomeAsk, Homes, HubTab, HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk,
-    MediaPlayerInfo, ModalKind, Opening, RunningSessionCard, SavedHost, SealSkinAppCard,
-    SealSkinAuthKind, SealSkinWorkspace, StatsOverlayMode, TelemetrySample, ToastLevel,
-    TransportUse, UiState,
+    AGENT_QUESTION, AGENTS_NOTICE, AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk,
+    FileEntry, FilePrompt, HomeAsk, Homes, HubTab, HubTransitionKind,
+    LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo, ModalKind, Opening,
+    RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
+    StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -801,6 +801,8 @@ pub struct FrontController {
     refusing: Arc<()>,
     /// Whether the agents are paused or stopped.
     agents_held: bool,
+    /// The id of the question an agent has for the user, or empty.
+    agent_asks: String,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -1127,6 +1129,7 @@ impl FrontController {
             uploads: Underway::new(),
             refusing: Arc::default(),
             agents_held: false,
+            agent_asks: String::new(),
         };
         if !front.vault.keeps() {
             let words = front.ui.state.translator().t("client.notKept").to_owned();
@@ -2435,6 +2438,8 @@ impl FrontController {
             UiCommand::PageTool(id) => self.use_tool(&id),
             UiCommand::UsePageNotice(id) if id == AGENTS_NOTICE => self.control_agents(false),
             UiCommand::OtherPageNotice(id) if id == AGENTS_NOTICE => self.control_agents(true),
+            UiCommand::UsePageNotice(id) if id == AGENT_QUESTION => self.answer_agent(true),
+            UiCommand::OtherPageNotice(id) if id == AGENT_QUESTION => self.answer_agent(false),
             UiCommand::OtherPageNotice(_) => {}
             UiCommand::UsePageNotice(id) => self.answer_print_notice(&id, "open"),
             UiCommand::AlwaysUsePageNotice(id) => self.answer_print_notice(&id, "always"),

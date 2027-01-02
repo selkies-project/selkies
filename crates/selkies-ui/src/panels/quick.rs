@@ -9,8 +9,8 @@
 use super::{Make, session, stream};
 use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind, UiCommand};
 use crate::icons::ui as icon;
-use crate::state::{AGENTS_NOTICE, DOWNLOADS, ToastLevel, UPLOADS, UiState};
-use crate::tree::{Act, Node, Tone, What, Width, clean};
+use crate::state::{AGENT_QUESTION, AGENTS_NOTICE, DOWNLOADS, ToastLevel, UPLOADS, UiState};
+use crate::tree::{Act, Node, Prose, Tone, What, Width, clean};
 
 /// The streams' switches as buttons.
 pub fn streams(state: &UiState) -> Vec<Node> {
@@ -327,11 +327,25 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
         };
         let id = format!("notice:{}", notice.id);
         let mut node = Node::notice(id.clone(), clean(&notice.message), good);
+        for (part, words, prose) in [
+            ("quote", &notice.quote, Prose::Quote),
+            ("note", &notice.note, Prose::Body),
+        ] {
+            if !words.is_empty() {
+                let words = Node::text(format!("{id}:{part}"), clean(words), prose);
+                node.children.push(words);
+            }
+        }
         if !notice.action.is_empty() {
             let act = Act::Run(UiCommand::UsePageNotice(notice.id.clone()));
             let button = Node::button(format!("{id}:use"), clean(&notice.action), act);
-            node.children
-                .push(button.with_tone(Tone::Primary).sharing(100.0));
+            // No answer to another's question is the one to give.
+            let tone = if notice.quote.is_empty() {
+                Tone::Primary
+            } else {
+                Tone::Plain
+            };
+            node.children.push(button.with_tone(tone).sharing(100.0));
         }
         if !notice.other.is_empty() {
             let act = Act::Run(UiCommand::OtherPageNotice(notice.id.clone()));
@@ -353,9 +367,13 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
         }
         ("toast", node)
     }));
-    let agents = |(_, node): &(&str, Node)| node.id.strip_prefix("notice:") == Some(AGENTS_NOTICE);
-    let standing = out.iter().position(agents).map(|at| out.remove(at));
-    let most = super::MOST_NOTICES - usize::from(standing.is_some());
+    // The agents' own is on top of the question, so that none of its buttons gives way to an answer.
+    let mut standing = Vec::new();
+    for id in [AGENT_QUESTION, AGENTS_NOTICE] {
+        let is = |(_, node): &(&str, Node)| node.id.strip_prefix("notice:") == Some(id);
+        standing.extend(out.iter().position(is).map(|at| out.remove(at)));
+    }
+    let most = super::MOST_NOTICES - standing.len();
     let over = out.len().saturating_sub(most);
     out.drain(..over);
     out.extend(standing);

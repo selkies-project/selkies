@@ -18,6 +18,7 @@
 //! changed login password leaves them in, as nothing of it is kept to tell by.
 
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use axum::Extension;
@@ -49,6 +50,9 @@ const NAME_MOST: usize = 80;
 
 /// How long the file may be behind on when an agent was last at work, in seconds.
 const LAST_KEPT_EVERY: i64 = 60 * 60;
+
+/// How often it is looked at whether a credential still holds, while its agent's question waits.
+const LOOKED_AT_EVERY: Duration = Duration::from_secs(5);
 
 /// What a credential made on a server that asks nobody for one was made under.
 const OPEN: &str = "open";
@@ -171,17 +175,22 @@ pub struct Granted {
     pub(super) sees: bool,
 }
 
-/// A name as others are shown it: one line of [`NAME_MOST`] characters, without those that only
-/// steer how a line is written, which could have it read as something else.
-fn shown_name(name: &str) -> String {
+/// `text` as others are shown it: one line, without the characters that only steer how a line is
+/// written, which could have it read as something else.
+pub(super) fn written_line(text: &str) -> String {
     let steers = |c: char| {
         c.is_control()
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
                 | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
     };
-    let shown: String = name.chars().filter(|c| !steers(*c)).collect();
-    let shown: String = shown.trim().chars().take(NAME_MOST).collect();
+    let shown: String = text.chars().filter(|c| !steers(*c)).collect();
+    shown.trim().to_string()
+}
+
+/// A name as others are shown it, of no more than [`NAME_MOST`] characters.
+fn shown_name(name: &str) -> String {
+    let shown: String = written_line(name).chars().take(NAME_MOST).collect();
     shown.trim_end().to_string()
 }
 
@@ -195,6 +204,25 @@ pub fn grant(state: &AppState, headers: &HeaderMap) -> Option<Granted> {
         .ok()?
         .strip_prefix("Bearer ")?;
     KEPT.find(given, |made_under| holds(state, made_under))
+}
+
+/// Resolves once a grant's credential is revoked, or what it was made under is gone, which is looked
+/// at now and then.
+pub(super) async fn over(state: &AppState, granted: &Granted) {
+    let made_under = KEPT.with(|list| {
+        let credential = list.iter().find(|c| c.id == granted.id);
+        credential.map(|c| c.made_under.clone())
+    });
+    let Some(made_under) = made_under else { return };
+    let gone = async {
+        while holds(state, &made_under) {
+            tokio::time::sleep(LOOKED_AT_EVERY).await;
+        }
+    };
+    tokio::select! {
+        () = revoked(granted) => {}
+        () = gone => {}
+    }
 }
 
 /// Resolves once a grant's credential is revoked.

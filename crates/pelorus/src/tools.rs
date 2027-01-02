@@ -17,6 +17,10 @@
 //! opened. A model names a control by the reference number `look` gave it and never handles a
 //! coordinate, except for a place it read off a screenshot.
 //!
+//! An agent from outside works far from the session and from whoever is at it, so it has more:
+//! `batch` takes several steps in one call, and `confirm`, `request_help`, and `check_answer` put a
+//! question to the person at the desktop. A model whose user reads what it says needs none of them.
+//!
 //! [`definitions`] is the one description of the tools, as JSON Schema, which each provider
 //! wraps in its own envelope; [`system_prompt`] is the method a model is told to work by.
 
@@ -35,7 +39,26 @@ pub struct Capabilities {
     pub apps: bool,
     /// The caller may only look: no tool that acts, and a look that leaves the windows as they are.
     pub looking: bool,
+    /// The caller is an agent from outside, which the person at the desktop does not talk with.
+    pub outside: bool,
 }
+
+/// The tools a step of a `batch` may be.
+pub const BATCHED: [&str; 10] = [
+    "look",
+    "click",
+    "type",
+    "key",
+    "scroll",
+    "drag",
+    "window",
+    "launch",
+    "screenshot",
+    "wait",
+];
+
+/// The most steps of a `batch`.
+pub const STEPS_MOST: usize = 10;
 
 /// What a tool does to the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +318,99 @@ fn offered(capabilities: Capabilities) -> Vec<Definition> {
             "required": ["seconds"],
         }),
     });
+    // One that may only look has nothing to ask leave for, and disturbs nobody.
+    if capabilities.outside && !capabilities.looking {
+        let batch = batch(&tools);
+        tools.push(batch);
+        tools.extend(questions());
+    }
     tools
+}
+
+/// The tool that takes several steps of `tools` in one call.
+fn batch(tools: &[Definition]) -> Definition {
+    let taken: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool.name)
+        .filter(|name| BATCHED.contains(name))
+        .collect();
+    Definition {
+        name: "batch",
+        effect: Effect::Changes,
+        description: "Several steps in one call, in order, such as typing into three fields, pressing a \
+                      button, and looking at the result. It stops at the first step that fails, or when the \
+                      user takes over, and says which steps were done. Only steps that need nothing an \
+                      earlier one would show fit in one batch. A `wait` in it takes at most 10 seconds, and \
+                      of several pictures the last is returned.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": STEPS_MOST,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"type": "string", "enum": taken},
+                            "arguments": {"type": "object", "description": "As the tool itself takes them."},
+                        },
+                        "required": ["tool"],
+                    },
+                },
+            },
+            "required": ["steps"],
+        }),
+    }
+}
+
+/// The tools that ask the person at the desktop.
+fn questions() -> [Definition; 3] {
+    [
+        Definition {
+            name: "confirm",
+            effect: Effect::Reads,
+            description: "Ask the user at the desktop for a yes or a no before something that is hard to undo: \
+                          deleting, sending, buying, overwriting. Say exactly what you are about to do. The \
+                          answer may not come at once: `check_answer` then waits on. Until there is one you \
+                          cannot act.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "One plain sentence, at most 240 characters, such as: Delete the folder Reports with its 12 files?"},
+                },
+                "required": ["question"],
+            }),
+        },
+        Definition {
+            name: "request_help",
+            effect: Effect::Reads,
+            description: "Ask the user to do something at the desktop themselves that is not for you: signing \
+                          in, a password, a code, a captcha, a choice only they can make. Bring the window up \
+                          first, and say what to do in it. Never ask for a password or a code itself: the \
+                          user enters it in the desktop and only says that it is done. Until then you neither \
+                          look nor act.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "what": {"type": "string", "description": "One plain sentence, at most 240 characters, such as: Sign in to the mail window."},
+                },
+                "required": ["what"],
+            }),
+        },
+        Definition {
+            name: "check_answer",
+            effect: Effect::Reads,
+            description: "Wait on for the user's answer to your last `confirm` or `request_help`, or collect it. \
+                          With `withdraw` the question is taken back instead, where you go on without.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "withdraw": {"type": "boolean", "description": "Take the question back. Default false."},
+                },
+            }),
+        },
+    ]
 }
 
 /// The instructions a model works by in a session with `capabilities`.
@@ -318,6 +433,16 @@ pub fn system_prompt(capabilities: Capabilities, date: &str) -> String {
         }
     } else {
         prompt.push_str(&method(capabilities));
+    }
+    if capabilities.outside && !capabilities.looking {
+        prompt.push_str(
+            "- The user may be at the desktop and not read what you write, so ask them there. Before \
+             something that is hard to undo, `confirm` it, and do it only on a yes. For signing in, a \
+             password, a code, or a captcha use `request_help`: the user does it in the desktop, and you \
+             never ask for the secret itself or type one. An answer that takes long is collected with \
+             `check_answer`.\n\
+             - Steps that need nothing an earlier one would show can go in one `batch`.\n",
+        );
     }
     prompt.push_str(
         "\nRules:\n\
@@ -434,6 +559,7 @@ mod tests {
             windows: true,
             apps: true,
             looking: false,
+            outside: false,
         };
         assert_eq!(
             names(all),
@@ -485,6 +611,7 @@ mod tests {
             windows: true,
             apps: true,
             looking: true,
+            outside: true,
         };
         assert_eq!(names(looking), ["look", "screenshot", "wait"]);
         let prompt = system_prompt(looking, "Monday");
@@ -504,6 +631,40 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_from_outside_can_ask_and_take_several_steps() {
+        let outside = Capabilities {
+            shell: true,
+            windows: true,
+            outside: true,
+            ..Capabilities::default()
+        };
+        let all = names(outside);
+        assert!(all.ends_with(&["batch", "confirm", "request_help", "check_answer"]));
+        let tools = definitions(outside);
+        let batch = tools.iter().find(|tool| tool.name == "batch").unwrap();
+        let taken = &batch.parameters["properties"]["steps"]["items"]["properties"]["tool"]["enum"];
+        let taken: Vec<&str> = taken
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(taken.contains(&"click") && !taken.contains(&"screenshot"));
+        assert!(!taken.contains(&"shell") && !taken.contains(&"confirm"));
+        let prompt = system_prompt(outside, "Monday");
+        assert!(prompt.contains("`confirm`") && prompt.contains("`batch`"));
+        let chat = Capabilities {
+            outside: false,
+            ..outside
+        };
+        assert!(
+            !names(chat).contains(&"confirm"),
+            "its user reads what it says"
+        );
+        assert!(!system_prompt(chat, "Monday").contains("`confirm`"));
+    }
+
+    #[test]
     fn every_schema_is_an_object_whose_required_arguments_exist() {
         let all = Capabilities {
             shell: true,
@@ -511,6 +672,7 @@ mod tests {
             windows: true,
             apps: true,
             looking: false,
+            outside: false,
         };
         for tool in definitions(all) {
             assert_eq!(tool.parameters["type"], "object", "{}", tool.name);
@@ -536,6 +698,7 @@ mod tests {
                 windows: true,
                 apps: true,
                 looking: false,
+                outside: false,
             },
             "Monday",
         );

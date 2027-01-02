@@ -26,14 +26,24 @@
 //! `agent,<control>` ([`Control`]). Stopping ends the calls under way and the chat's runs; the
 //! agents that come from outside, which nothing here can end, are refused each call from then on
 //! until a person lets them go on.
+//!
+//! An agent from outside may put a question to the person ([`super::questions`]), one at a time. The
+//! announcement carries the one that has waited longest as `question`, and a page answers it with
+//! `agent,yes,<id>` or `agent,no,<id>` ([`answer`]); the first answer counts. Until it has one, its
+//! agent is held back from acting, and where it asked for help also from looking, since the person
+//! may be typing what is not for it. A stop and a revocation take the question back.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
-use serde_json::{Value as Json, json};
+use serde_json::{Map, Value as Json, json};
 use tokio::sync::{MutexGuard, watch};
 use tokio::time::Instant;
+
+use super::pace::Pace;
+use super::questions::{Kind, Question};
 
 /// The announcement's kind.
 pub const KIND: &str = "agents";
@@ -43,7 +53,7 @@ const QUIET: Duration = Duration::from_secs(3);
 
 /// How long a call from outside waits for a person before it is answered that one is there, below
 /// the minute a client commonly gives a call.
-const PATIENCE: Duration = Duration::from_secs(25);
+pub(super) const PATIENCE: Duration = Duration::from_secs(25);
 
 /// How long a call of the chat's own run waits, which has no client's patience to keep to.
 const RUN_PATIENCE: Duration = Duration::from_secs(600);
@@ -63,7 +73,20 @@ const PAUSED_PART_WAY: &str = "The user paused the agents part of the way throug
                                Wait a while, then look again before you go on.";
 const PAUSED_AFTER: &str = "The user paused the agents as this was done, so its result is held back. Wait a \
                             while, then look again before you go on.";
+const UNANSWERED: &str = "The user has not answered your question yet, so nothing was done. Call `check_answer` first, \
+                          or take the question back with its `withdraw`.";
+const HELPING: &str = "You asked the user for help, and the desktop is theirs until they answer, so you neither \
+                       look nor act. Call `check_answer` first, or take the question back with its `withdraw`.";
 const BUSY: &str = "The user is using the desktop. Wait a while, then look again before you go on.";
+
+/// How many questions wait for the person at once, of all agents.
+const MOST_QUESTIONS: usize = 4;
+const TOO_MANY: &str =
+    "Other agents have questions waiting for the user already. Try again in a few minutes.";
+const ONE_AT_A_TIME: &str = "Another question of yours waits for the user. Call `check_answer` first, or take it back \
+                             with its `withdraw`.";
+const TOO_OFTEN: &str =
+    "You have asked the user too often. Go on without, or ask again in a few minutes.";
 
 /// Who is at the desktop, and what a person has asked of the agents.
 struct Desk {
@@ -74,6 +97,8 @@ struct Desk {
     epoch: Instant,
     /// One tool call at a time.
     acting: tokio::sync::Mutex<()>,
+    /// How often each agent asks the person something: five at once, and one more a minute.
+    asking: Pace,
 }
 
 static DESK: LazyLock<Desk> = LazyLock::new(Desk::new);
@@ -98,11 +123,40 @@ struct Present {
     calls: usize,
     waiting: usize,
     seen: Instant,
+    /// What it asked the person last, until that is over.
+    question: Option<Question>,
 }
 
 impl Present {
     fn at_work(&self, now: Instant) -> bool {
-        self.calls > 0 || now < self.seen + LINGER
+        self.calls > 0 || now < self.seen + LINGER || self.asks(now).is_some()
+    }
+
+    /// Its question that waits for the person.
+    fn asks(&self, now: Instant) -> Option<&Question> {
+        self.question.as_ref().filter(|asked| asked.waits(now))
+    }
+
+    /// Whether there is anything left to know of it.
+    fn is_kept(&self, now: Instant) -> bool {
+        self.at_work(now)
+            || self
+                .question
+                .as_ref()
+                .is_some_and(|asked| asked.is_kept(now))
+    }
+}
+
+impl State {
+    /// Why the agent `id` is held back by its own question: from acting, and from looking as well
+    /// where it asked for help, which a call that is no more than a wait (`beside`) is not.
+    fn held_by_question(&self, id: &str, acts: bool, beside: bool) -> Option<&'static str> {
+        let present = self.present.iter().find(|present| present.id == id)?;
+        match present.asks(Instant::now())?.kind {
+            Kind::Help if !beside => Some(HELPING),
+            _ if acts => Some(UNANSWERED),
+            _ => None,
+        }
     }
 }
 
@@ -133,6 +187,7 @@ impl Desk {
             person: AtomicU64::new(0),
             epoch: Instant::now(),
             acting: tokio::sync::Mutex::const_new(()),
+            asking: Pace::new(Duration::from_secs(60), Duration::from_secs(300)),
         }
     }
 
@@ -163,8 +218,41 @@ impl Desk {
                 state.paused = false;
                 state.stopped |= state.present.iter().any(|present| present.outside);
                 state.stops += 1;
+                for present in &mut state.present {
+                    present.question = None;
+                }
             }
         });
+    }
+
+    /// Answers the question `id` where it still waits, and returns whose it was and of which kind.
+    fn answer(&self, id: &str, yes: bool) -> Option<(String, Kind)> {
+        let now = Instant::now();
+        let mut answered = None;
+        self.state.send_if_modified(|state| {
+            let asking = state
+                .present
+                .iter_mut()
+                .find(|present| present.asks(now).is_some_and(|asked| asked.id == id));
+            if let Some(present) = asking
+                && let Some(asked) = &mut present.question
+            {
+                asked.answer(yes);
+                answered = Some((present.id.clone(), asked.kind));
+            }
+            answered.is_some()
+        });
+        answered
+    }
+
+    /// Takes the question of the agent `id` back, and returns whether it waited.
+    fn withdraw(&self, id: &str) -> bool {
+        let now = Instant::now();
+        self.state.send_if_modified(|state| {
+            let present = state.present.iter_mut().find(|present| present.id == id);
+            let taken = present.and_then(|present| present.question.take());
+            taken.is_some_and(|asked| asked.waits(now))
+        })
     }
 }
 
@@ -184,6 +272,39 @@ pub fn control(control: Control) {
     DESK.control(control);
 }
 
+/// Takes the answer of a page to the question `id`. One that is answered already, or over, has none.
+/// What was asked is the agent's text and is recorded nowhere, but whose it was and the answer are.
+pub fn answer(id: &str, yes: bool) {
+    let word = if yes { "yes" } else { "no" };
+    let Some((agent, kind)) = DESK.answer(id, yes) else {
+        log::debug!(target: "pelorus", "a page answered {word} to a question that is over");
+        return;
+    };
+    log::info!(target: "pelorus", "a page answered {word} to an agent's question");
+    let mut fields = Map::new();
+    fields.insert("agent".into(), json!(agent));
+    fields.insert("question".into(), json!(kind.word()));
+    fields.insert("answer".into(), json!(word));
+    crate::http::audit::emit("agent.answer", fields);
+}
+
+/// How many pages there are that are told of a question.
+type Pages = Box<dyn Fn() -> usize + Send + Sync>;
+static PAGES: OnceLock<Pages> = OnceLock::new();
+
+/// Has `pages` say how many controllers' pages there are.
+pub fn install_pages(pages: impl Fn() -> usize + Send + Sync + 'static) {
+    let _ = PAGES.set(Box::new(pages));
+}
+
+/// Whether anyone is there who could answer.
+pub(super) fn anyone_there() -> bool {
+    PAGES.get().is_none_or(|pages| pages() > 0)
+}
+
+/// What resolves once an agent may come in no more.
+type Over = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Who makes a tool call.
 #[derive(Clone)]
 pub struct Agent {
@@ -192,6 +313,7 @@ pub struct Agent {
     name: String,
     /// For the chat's own run, how often the agents had been stopped as it began.
     run: Option<u64>,
+    over: Option<Over>,
 }
 
 impl Agent {
@@ -200,12 +322,23 @@ impl Agent {
         Agent::outside_at(&DESK, id.into(), name.into())
     }
 
+    /// Has the agent's questions taken back once what `over` makes resolves. It ends with the
+    /// agent's calls otherwise, but a question waits on between two of them.
+    pub(super) fn until<F>(mut self, over: impl Fn() -> F + Send + Sync + 'static) -> Agent
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.over = Some(Arc::new(move || Box::pin(over())));
+        self
+    }
+
     fn outside_at(desk: &'static Desk, id: String, name: String) -> Agent {
         Agent {
             desk,
             id,
             name,
             run: None,
+            over: None,
         }
     }
 
@@ -220,6 +353,7 @@ impl Agent {
             id: format!("run:{session}"),
             name: "Pelorus".to_string(),
             run: Some(desk.state.borrow().stops),
+            over: None,
         }
     }
 
@@ -240,6 +374,77 @@ impl Agent {
         match self.run {
             Some(began) => state.stops > began,
             None => state.stopped,
+        }
+    }
+
+    /// Puts `asked` to the person, or says why not. The same question again is the one that waits
+    /// already, for a client that gave up on the call it was asked in.
+    pub(super) fn ask(&self, asked: Question) -> Result<(), &'static str> {
+        let now = Instant::now();
+        let mut answer = Ok(());
+        let put = self.desk.state.send_if_modified(|state| {
+            let waiting = state.present.iter().filter(|p| p.asks(now).is_some());
+            let waiting = waiting.count();
+            let Some(present) = state.present.iter_mut().find(|p| p.id == self.id) else {
+                return false;
+            };
+            if let Some(before) = present.asks(now) {
+                if !before.is_same(&asked) {
+                    answer = Err(ONE_AT_A_TIME);
+                }
+                return false;
+            }
+            if waiting >= MOST_QUESTIONS {
+                answer = Err(TOO_MANY);
+            } else if !self.desk.asking.take(&self.id, now.into_std()) {
+                answer = Err(TOO_OFTEN);
+            } else {
+                present.question = Some(asked);
+            }
+            answer.is_ok()
+        });
+        if let Some(over) = self.over.as_ref().filter(|_| put) {
+            let (agent, over) = (self.clone(), over());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = agent.heard() => {}
+                    () = over => {
+                        agent.withdraw();
+                    }
+                }
+            });
+        }
+        answer
+    }
+
+    /// The agent's last question, until it is over.
+    pub(super) fn question(&self) -> Option<Question> {
+        let state = self.desk.state.borrow();
+        let present = state.present.iter().find(|present| present.id == self.id)?;
+        present.question.clone()
+    }
+
+    /// Takes the agent's question back, and returns whether it waited.
+    pub(super) fn withdraw(&self) -> bool {
+        self.desk.withdraw(&self.id)
+    }
+
+    /// Resolves as the agent's question no longer waits: answered, taken back, or over.
+    pub(super) async fn heard(&self) {
+        let mut state = self.desk.state.subscribe();
+        loop {
+            let over = {
+                let state = state.borrow_and_update();
+                let present = state.present.iter().find(|present| present.id == self.id);
+                match present.and_then(|present| present.asks(Instant::now())) {
+                    Some(asked) => asked.over(),
+                    None => return,
+                }
+            };
+            tokio::select! {
+                changed = state.changed() => if changed.is_err() { return },
+                () = tokio::time::sleep_until(over) => {}
+            }
         }
     }
 
@@ -266,6 +471,9 @@ impl Agent {
                 let state = state.borrow_and_update();
                 if self.is_stopped(&state) {
                     return Err(STOPPED.to_string());
+                }
+                if let Some(why) = state.held_by_question(&self.id, acts, !alone) {
+                    return Err(why.to_string());
                 }
                 state.paused
             };
@@ -327,7 +535,7 @@ impl Call {
     fn enter(agent: &Agent) -> Call {
         let now = Instant::now();
         agent.desk.state.send_modify(|state| {
-            state.present.retain(|present| present.at_work(now));
+            state.present.retain(|present| present.is_kept(now));
             match state.present.iter_mut().find(|p| p.id == agent.id) {
                 Some(present) => present.calls += 1,
                 None => {
@@ -339,6 +547,7 @@ impl Call {
                         calls: 1,
                         waiting: 0,
                         seen: now,
+                        question: None,
                     });
                 }
             }
@@ -467,12 +676,26 @@ fn status(state: &State, now: Instant) -> (Json, Option<Instant>) {
     let mut names: Vec<&str> = present.iter().map(|p| p.name.as_str()).collect();
     names.sort_unstable();
     names.dedup();
-    let again = present
+    let asking = present
+        .iter()
+        .filter_map(|p| Some((p.name.as_str(), p.asks(now)?)))
+        .min_by_key(|(_, asked)| asked.over());
+    let lapse = present
         .iter()
         .filter(|p| p.calls == 0)
-        .map(|p| p.seen + LINGER)
-        .min();
-    (json!({"state": word, "names": names}), again)
+        .map(|p| p.seen + LINGER);
+    let over = present
+        .iter()
+        .filter_map(|p| p.asks(now))
+        .map(Question::over);
+    let again = lapse.chain(over).filter(|at| *at > now).min();
+    let mut payload = json!({"state": word, "names": names});
+    if let Some((name, asked)) = asking {
+        payload["question"] = json!({
+            "id": asked.id, "name": name, "kind": asked.kind.word(), "text": asked.text,
+        });
+    }
+    (payload, again)
 }
 
 /// What a page that joins is told, none where no agent is at work and nothing holds one back.
@@ -655,6 +878,102 @@ mod tests {
         desk.control(Control::Stop);
         assert_eq!(watching.stopped().await, STOPPED);
         assert!(outside(desk).begin_beside().await.is_err());
+    }
+
+    /// Asks, in a call of its own as a tool does.
+    async fn ask(agent: &Agent, kind: Kind, text: &str) -> Result<(), String> {
+        let _turn = agent.begin_beside().await?;
+        Ok(agent.ask(Question::new(kind, text.into()))?)
+    }
+
+    fn told(desk: &Desk) -> Json {
+        status(&desk.state.borrow(), Instant::now()).0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_holds_its_agent_back_until_a_page_answers_it_once() {
+        let desk = desk();
+        let (agent, other) = (
+            outside(desk),
+            Agent::outside_at(desk, "b".into(), "B".into()),
+        );
+        ask(&agent, Kind::Confirm, "Delete it?").await.unwrap();
+        ask(&other, Kind::Help, "Sign in").await.unwrap();
+        // Long after its call, the one that waited longest is the one that shows.
+        tokio::time::sleep(LINGER * 3).await;
+        let question = told(desk)["question"].clone();
+        assert_eq!(question["text"], "Delete it?");
+        assert_eq!(
+            (&question["name"], &question["kind"]),
+            (&json!("Helper"), &json!("confirm"))
+        );
+        assert_eq!(agent.begin(true).await.err().unwrap(), UNANSWERED);
+        assert!(agent.begin(false).await.is_ok(), "it may look");
+        assert_eq!(other.begin(false).await.err().unwrap(), HELPING);
+        assert!(other.begin_beside().await.is_ok(), "a wait sees nothing");
+        let same = ask(&agent, Kind::Confirm, "Delete it?").await;
+        assert_eq!(same, Ok(()), "a client that lost the answer asks again");
+        assert_eq!(
+            ask(&agent, Kind::Confirm, "And this?").await.unwrap_err(),
+            ONE_AT_A_TIME
+        );
+
+        let id = question["id"].as_str().unwrap();
+        assert!(desk.answer("0", true).is_none());
+        assert_eq!(desk.answer(id, false), Some(("a1".into(), Kind::Confirm)));
+        assert!(desk.answer(id, true).is_none(), "the first answer counts");
+        assert_eq!(told(desk)["question"]["name"], "B");
+        assert!(agent.begin(true).await.is_ok());
+        assert_eq!(agent.question().unwrap().answered(), Some(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_goes_with_a_stop_a_revocation_and_its_time() {
+        let desk = desk();
+        let agent = outside(desk);
+        let waits = || told(desk).get("question").is_some();
+        for end in 0..3 {
+            ask(&agent, Kind::Confirm, "Go on?").await.unwrap();
+            assert!(waits());
+            let heard = tokio::spawn({
+                let agent = agent.clone();
+                async move { agent.heard().await }
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!heard.is_finished());
+            match end {
+                0 => desk.control(Control::Stop),
+                1 => assert!(desk.withdraw("a1")),
+                _ => tokio::time::sleep(Duration::from_secs(20 * 60)).await,
+            }
+            heard.await.unwrap();
+            assert!(!waits(), "{end}");
+            desk.control(Control::Resume);
+            assert!(agent.begin(true).await.is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn questions_are_few_at_once_and_far_between() {
+        let desk = desk();
+        let agent = |n: usize| Agent::outside_at(desk, n.to_string(), "A".into());
+        for n in 0..MOST_QUESTIONS {
+            ask(&agent(n), Kind::Confirm, "?").await.unwrap();
+        }
+        assert_eq!(
+            ask(&agent(9), Kind::Confirm, "?").await.unwrap_err(),
+            TOO_MANY
+        );
+        let one = agent(0);
+        let mut asked = 1;
+        loop {
+            assert!(one.withdraw());
+            match ask(&one, Kind::Confirm, "?").await {
+                Ok(()) => asked += 1,
+                Err(why) => break assert_eq!(why, TOO_OFTEN),
+            }
+        }
+        assert_eq!(asked, 5);
     }
 
     #[tokio::test(start_paused = true)]

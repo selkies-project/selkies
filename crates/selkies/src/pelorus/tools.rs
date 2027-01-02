@@ -24,6 +24,13 @@
 //! numbers its last look gave, and a retired number is refused with a sentence saying to look
 //! again, which is what a caller holding a stale list needs to hear.
 //!
+//! `batch` carries out several steps in the one turn of its call, each by the same rules, and ends at
+//! the first that fails: a caller far from the session saves the round trips between them. A person
+//! who takes over, or a pause, comes in between two steps as between two parts of one. It takes no
+//! command, whose failure only its caller can judge, and begins no step after [`BATCH_TIME`].
+//!
+//! What an agent from outside asks the person is carried out by [`questions`].
+//!
 //! `apps` is the dashboard's apps panel for a model ([`super::apps`]).
 //!
 //! `shell` runs a command as the session's user in the session's environment, and exists only
@@ -38,7 +45,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ::pelorus::summary::{self, WindowLine};
-use ::pelorus::tools::{Capabilities, Effect, definitions};
+use ::pelorus::tools::{BATCHED, Capabilities, Definition, Effect, STEPS_MOST, definitions};
 use ::pelorus::{Rect as PxRect, outline};
 use axum::body::Bytes;
 use axum::http::StatusCode;
@@ -49,6 +56,7 @@ use serde_json::{Value as Json, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::presence::{Agent, Turn};
+use super::questions;
 use super::session;
 use super::surfaces::{self, Surface};
 use super::{OUTLINE_LINES, px_rect, read_window, scale_at};
@@ -82,6 +90,14 @@ const SHELL_TIMEOUT_MAX: u64 = 300;
 /// The most characters typed at once, about a second's worth: between two parts a person can take
 /// over, pause the rest, or stop it.
 const TYPED_AT_ONCE: usize = 50;
+
+/// How long after its first step a batch begins another, so that it is answered within the minute a
+/// client commonly gives a call.
+const BATCH_TIME: Duration = Duration::from_secs(30);
+
+/// The longest a `wait` waits, in seconds, and one that is a step of a batch, which holds the turn.
+const WAIT_MOST: f64 = 30.0;
+const WAIT_MOST_STEP: f64 = 10.0;
 
 /// What a tool answers: text for the model, a PNG where it asked for a picture, and whether
 /// the call failed.
@@ -171,6 +187,7 @@ pub async fn capabilities(vision: bool) -> Capabilities {
         windows,
         apps,
         looking: false,
+        outside: false,
     }
 }
 
@@ -904,13 +921,13 @@ async fn screenshot(turn: &Turn, args: &Json) -> Output {
     }
 }
 
-async fn wait_for_change(args: &Json) -> Output {
+async fn wait_for_change(args: &Json, longest: f64) -> Output {
     let seconds = args
         .get("seconds")
         .and_then(Json::as_f64)
         .filter(|s| s.is_finite())
         .unwrap_or(1.0)
-        .clamp(0.0, 30.0);
+        .clamp(0.0, longest);
     let since = args.get("since").and_then(Json::as_u64);
     let before = desktop().await.map(|(w, _)| w);
     let timeout = Duration::from_secs_f64(seconds);
@@ -989,6 +1006,109 @@ fn disturbs(effect: Effect, name: &str, args: &Json) -> bool {
     effect != Effect::Reads && !only_reads
 }
 
+/// One step of a batch: the tool and its arguments.
+struct Step<'a> {
+    tool: &'a Definition,
+    args: Json,
+}
+
+/// The steps a batch names, or why it cannot be carried out, which is found before any is.
+fn steps<'a>(args: &Json, offered: &'a [Definition]) -> Result<Vec<Step<'a>>, String> {
+    let given = args.get("steps").and_then(Json::as_array);
+    let given = given.filter(|steps| (1..=STEPS_MOST).contains(&steps.len()));
+    let given = given.ok_or_else(|| format!("`steps` is a list of 1 to {STEPS_MOST} steps."))?;
+    let step = |(at, step): (usize, &Json)| {
+        let name = step.get("tool").and_then(Json::as_str).unwrap_or("");
+        let tool = offered
+            .iter()
+            .find(|tool| tool.name == name && BATCHED.contains(&name))
+            .ok_or_else(|| {
+                let number = at + 1;
+                format!("Nothing was done: the tool of step {number} is none a batch takes.")
+            })?;
+        let args = step.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        Ok(Step { tool, args })
+    };
+    given.iter().enumerate().map(step).collect()
+}
+
+/// The names of the tools a batch calls, for a record of the call.
+pub(super) fn step_names(args: &Json) -> Vec<&'static str> {
+    let steps = args.get("steps").and_then(Json::as_array);
+    let names = steps.into_iter().flatten().filter_map(|step| {
+        let name = step.get("tool")?.as_str()?;
+        BATCHED.iter().copied().find(|known| *known == name)
+    });
+    names.take(STEPS_MOST).collect()
+}
+
+/// Carries out `steps` in the one `turn`, until one fails or may not begin.
+async fn batch(turn: &Turn, steps: &[Step<'_>], acts: bool, capabilities: Capabilities) -> Output {
+    let began = tokio::time::Instant::now();
+    let count = steps.len();
+    let mut all = Output::default();
+    for (at, step) in steps.iter().enumerate() {
+        let (number, name) = (at + 1, step.tool.name);
+        if at > 0 {
+            // A person takes over only from who acts.
+            let goes_on = if acts {
+                turn.go_on().await
+            } else {
+                turn.held().await
+            };
+            let late = began.elapsed() > BATCH_TIME;
+            let why = goes_on
+                .err()
+                .or(late.then_some("the batch has taken too long."));
+            if let Some(why) = why {
+                let text = format!("{}Stopped before step {number} of {count}: {why}", all.text);
+                return Output::fail(text);
+            }
+        }
+        let done = carry_out(turn, name, &step.args, capabilities, WAIT_MOST_STEP).await;
+        all.text
+            .push_str(&format!("Step {number}, {name}: {}\n", done.text));
+        all.image = done.image.or(all.image);
+        if done.failed {
+            all.failed = true;
+            all.text
+                .push_str(&format!("Step {number} of {count} failed"));
+            all.text.push_str(if number < count {
+                ", so those after it were not done."
+            } else {
+                "."
+            });
+            return all;
+        }
+    }
+    all
+}
+
+/// Carries out the tool `name` in `turn`, for no longer than `longest` seconds where it waits.
+async fn carry_out(
+    turn: &Turn,
+    name: &str,
+    args: &Json,
+    capabilities: Capabilities,
+    longest: f64,
+) -> Output {
+    match name {
+        "look" => look(turn, args, capabilities.looking).await,
+        "click" => click(turn, args).await,
+        "type" => type_text(turn, args).await,
+        "key" => key(turn, args).await,
+        "scroll" => scroll(turn, args).await,
+        "drag" => drag(turn, args).await,
+        "window" => window(args).await,
+        "launch" => super::launch::launch(args).await,
+        "apps" => super::apps::call(args, capabilities.windows).await,
+        "shell" => shell(args).await,
+        "screenshot" => screenshot(turn, args).await,
+        "wait" => wait_for_change(args, longest).await,
+        _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
+    }
+}
+
 /// Carry out one tool call for `agent`, in its turn. An unknown tool, or one this session does not
 /// offer, fails with a sentence the model can act on, as does a call that a person stops or does
 /// not let through.
@@ -997,30 +1117,35 @@ pub async fn call(name: &str, args: &Json, capabilities: Capabilities, agent: &A
     let Some(tool) = offered.iter().find(|tool| tool.name == name) else {
         return Output::fail(format!("There is no tool named `{name}` in this session."));
     };
-    let begun = if name == "wait" {
+    let steps = match name {
+        "batch" => match steps(args, &offered) {
+            Ok(steps) => steps,
+            Err(why) => return Output::fail(why),
+        },
+        _ => Vec::new(),
+    };
+    let acts = if name == "batch" {
+        let acts = |step: &Step| disturbs(step.tool.effect, step.tool.name, &step.args);
+        steps.iter().any(acts)
+    } else {
+        disturbs(tool.effect, name, args)
+    };
+    let begun = if name == "wait" || questions::is_one(name) {
         agent.begin_beside().await
     } else {
-        agent.begin(disturbs(tool.effect, name, args)).await
+        agent.begin(acts).await
     };
     let turn = match begun {
         Ok(turn) => turn,
         Err(why) => return Output::fail(why),
     };
     let done = async {
-        match name {
-            "look" => look(&turn, args, capabilities.looking).await,
-            "click" => click(&turn, args).await,
-            "type" => type_text(&turn, args).await,
-            "key" => key(&turn, args).await,
-            "scroll" => scroll(&turn, args).await,
-            "drag" => drag(&turn, args).await,
-            "window" => window(args).await,
-            "launch" => super::launch::launch(args).await,
-            "apps" => super::apps::call(args, capabilities.windows).await,
-            "shell" => shell(args).await,
-            "screenshot" => screenshot(&turn, args).await,
-            "wait" => wait_for_change(args).await,
-            _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
+        if name == "batch" {
+            batch(&turn, &steps, acts, capabilities).await
+        } else if questions::is_one(name) {
+            questions::call(name, args, agent).await
+        } else {
+            carry_out(&turn, name, args, capabilities, WAIT_MOST).await
         }
     };
     let output = tokio::select! {
@@ -1092,6 +1217,7 @@ mod tests {
             windows: true,
             apps: false,
             looking: false,
+            outside: true,
         };
         let agent = Agent::outside("log", "Logged");
         let ran = call(
@@ -1110,11 +1236,27 @@ mod tests {
             ("click", json!({"ref": secret})),
             ("click", json!({"at": [1, 1], "button": secret})),
             ("launch", json!({"app": secret})),
+            ("batch", json!({"steps": [{"tool": secret}]})),
+            (
+                "batch",
+                json!({"steps": [{"tool": "key", "arguments": {"keys": secret}}]}),
+            ),
+            ("confirm", json!({"question": "x".repeat(300) + secret})),
             (secret, json!({})),
         ] {
             call(name, &args, all, &agent).await;
         }
+        let asked = json!({"question": format!("Send {secret}?")});
+        let answer = async {
+            while agent.question().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            crate::pelorus::presence::answer(&agent.question().unwrap().id, true);
+        };
+        let (asked, ()) = tokio::join!(call("confirm", &asked, all, &agent), answer);
+        assert!(asked.text.contains("said yes"), "{}", asked.text);
         let lines = log.all();
+        assert!(lines.iter().any(|line| line.contains("answered yes")));
         assert!(
             lines
                 .iter()
@@ -1122,6 +1264,69 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|line| line.contains(secret)), "{lines:?}");
+    }
+
+    /// The two scenes of a batch that a person or a mistake ends, on the one desk there is.
+    #[tokio::test]
+    async fn a_batch_ends_at_the_first_step_that_fails_and_where_a_person_takes_over() {
+        if crate::http::testing::rerun_alone(
+            "pelorus::tools::tests::a_batch_ends_at_the_first_step_that_fails_and_where_a_person_takes_over",
+        ) {
+            return;
+        }
+        let offered = Capabilities {
+            shell: true,
+            outside: true,
+            ..Capabilities::default()
+        };
+        let agent = Agent::outside("batch", "Batch");
+        let run =
+            async |steps: Json| call("batch", &json!({"steps": steps}), offered, &agent).await;
+        let wait = |seconds: f64| json!({"tool": "wait", "arguments": {"seconds": seconds}});
+        let lost = json!({"tool": "click", "arguments": {"ref": "e99999999"}});
+
+        let done = run(json!([wait(0.0), wait(0.0)])).await;
+        assert!(
+            !done.failed && done.text.contains("Step 2, wait: "),
+            "{done:?}"
+        );
+        let failed = run(json!([wait(0.0), lost, wait(0.0)])).await;
+        assert!(failed.failed && failed.text.contains("Step 1, wait: "));
+        assert!(failed.text.contains("Step 2 of 3 failed, so"), "{failed:?}");
+        assert!(!failed.text.contains("Step 3, "));
+
+        for refused in [
+            json!([]),
+            json!(vec![wait(0.0); STEPS_MOST + 1]),
+            json!([wait(0.0), {"tool": "shell", "arguments": {"command": "true"}}]),
+            json!([{"tool": "batch", "arguments": {"steps": []}}]),
+            json!([{"tool": "look"}]),
+        ] {
+            let refused = run(refused).await;
+            assert!(
+                refused.failed && !refused.text.contains("Step 1, "),
+                "{refused:?}"
+            );
+        }
+
+        let takes_over = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            crate::pelorus::presence::person_acted();
+        };
+        let acting = run(json!([wait(1.0), lost]));
+        let (ended, ()) = tokio::join!(acting, takes_over);
+        assert!(
+            ended.text.contains("Stopped before step 2 of 2"),
+            "{ended:?}"
+        );
+        assert!(ended.failed && ended.text.contains("Step 1, wait: "));
+    }
+
+    #[test]
+    fn a_batch_is_recorded_by_the_names_of_its_tools_alone() {
+        let args = json!({"steps": [{"tool": "click"}, {"tool": "hunter2"}, {"no": 1}, {"tool": "key", "arguments": {"keys": "x"}}]});
+        assert_eq!(step_names(&args), ["click", "key"]);
+        assert!(step_names(&json!({"steps": 3})).is_empty());
     }
 
     #[tokio::test]

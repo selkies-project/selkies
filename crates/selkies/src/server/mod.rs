@@ -552,6 +552,10 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         if settings().pelorus_mcp().on {
             extra.push(crate::pelorus::agent_routes().with_state(state.clone()));
         }
+        let there = files_state.clone();
+        crate::pelorus::presence::install_pages(move || {
+            there.hooks().sessions.map_or(0, |s| s.controller_pages())
+        });
         let pages = files_state.clone();
         tokio::spawn(crate::pelorus::presence::tell(move |kind, payload| {
             if let Some(sessions) = pages.hooks().sessions {

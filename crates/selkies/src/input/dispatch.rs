@@ -630,9 +630,15 @@ impl Dispatcher {
                 crate::media::press(action);
             }
             "agent" => {
-                use crate::pelorus::presence::{Control, control};
-                let asked = toks.get(1).and_then(|word| Control::parse(word));
-                control(asked.ok_or("no such control of the agents")?);
+                use crate::pelorus::presence::{Control, answer, control};
+                match toks[1..] {
+                    ["yes", id] => answer(id, true),
+                    ["no", id] => answer(id, false),
+                    _ => {
+                        let asked = toks.get(1).and_then(|word| Control::parse(word));
+                        control(asked.ok_or("no such control of the agents")?);
+                    }
+                }
             }
             "vm" => {
                 let button = toks

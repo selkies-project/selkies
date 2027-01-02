@@ -19,7 +19,8 @@ import { useBarPrefs } from "@/layouts/actions";
 import { useDisplayChoices } from "@/panels/tools";
 import { VirtualKeyboardButton } from "@/panels/gamepads";
 import { PageNotices } from "@/panels/notices";
-import { usePageNotices } from "./page-notices";
+import { useAgentQuestion } from "@/state/agent-question";
+import { usePageNotices, withQuestion } from "./page-notices";
 import { mountRustUi, type MountedRustUi } from "./mount";
 
 /**
@@ -39,7 +40,7 @@ export default function RustInterface({ onFail }: { onFail: () => void }) {
     player: useMediaPlayer(),
     players: usePlayerChoices(),
     displays: useDisplayChoices(),
-    notices: usePageNotices(mounted !== null),
+    notices: withQuestion(usePageNotices(mounted !== null), useAgentQuestion()),
     dark: resolvedTheme === "dark",
     setTheme,
     setTranslucency,

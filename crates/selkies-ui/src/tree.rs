@@ -113,6 +113,8 @@ pub enum Prose {
     Body,
     /// A paragraph that says something is wrong.
     Alarm,
+    /// What somebody else wrote, whom the interface does not speak for, with a line beside it.
+    Quote,
     /// A line of what a program said.
     Console,
 }
@@ -122,7 +124,7 @@ impl Prose {
     /// is asked about, which is shown whole even in large letters on a phone.
     pub const fn lines(self) -> usize {
         match self {
-            Self::Heading => 32,
+            Self::Heading | Self::Quote => 32,
             Self::Body | Self::Alarm => 8,
             Self::Console => 1,
         }

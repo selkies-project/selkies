@@ -267,6 +267,10 @@ export interface WasmPageNotice {
   id: string;
   level: 'info' | 'success' | 'warn' | 'error';
   message: string;
+  /** What somebody else wrote, shown apart from it, or empty. */
+  quote: string;
+  /** What is said under that, or empty. */
+  note: string;
   /** What its button is called, or empty where it has none. */
   action: string;
   /** What its other button is called, or empty where it has none. */

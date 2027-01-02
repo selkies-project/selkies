@@ -6,8 +6,12 @@
 
 //! The agents at work on the session's desktop, as the server tells its controllers of them, and what
 //! the user asks of them: to pause, to go on, or to stop. The server's answer is what it tells next.
+//!
+//! What one of them asks the user is a notice of its own, with the agent's words apart from the
+//! client's, and its buttons answer it. They count as the other notices' do, once they have been in
+//! their place for a moment ([`super::offers`]), and no key presses one.
 
-use selkies_ui::state::{AGENTS_NOTICE, PageNotice};
+use selkies_ui::state::{AGENT_QUESTION, AGENTS_NOTICE, PageNotice};
 use serde_json::Value;
 
 use super::FrontController;
@@ -18,8 +22,74 @@ const NAMED: usize = 3;
 const LONGEST: usize = 60;
 
 impl FrontController {
-    /// Says who is at work, for as long as anyone is or is held back from it.
+    /// Says who is at work, and what one of them asks.
     pub(super) fn hear_agents(&mut self, message: &Value) -> bool {
+        let asks = self.hear_question(message.get("question"));
+        self.hear_who_works(message) || asks
+    }
+
+    /// Shows the question there is, or takes the one before away.
+    fn hear_question(&mut self, question: Option<&Value>) -> bool {
+        let word = |key: &str| question?.get(key)?.as_str();
+        let asked = word("id").zip(word("name")).zip(word("text"));
+        let Some(((id, name), text)) = asked else {
+            self.agent_asks.clear();
+            return self.take_notice(AGENT_QUESTION);
+        };
+        if id == self.agent_asks {
+            return false;
+        }
+        let (title, yes) = match word("kind") {
+            Some("help") => ("pelorus.agentAsksHelp", "pelorus.agentDone"),
+            _ => ("pelorus.agentAsks", "pelorus.agentYes"),
+        };
+        id.clone_into(&mut self.agent_asks);
+        let t = self.ui.state.translator();
+        let notice = PageNotice {
+            id: AGENT_QUESTION.to_owned(),
+            message: t.t_fmt(title, &[("name", cut(name, LONGEST))]),
+            quote: text.to_owned(),
+            note: t.t("pelorus.agentWrote").to_owned(),
+            action: t.t(yes).to_owned(),
+            other: t.t("pelorus.agentNo").to_owned(),
+            ..PageNotice::default()
+        };
+        self.put_notice(notice);
+        true
+    }
+
+    /// Puts a notice up, in the place of the one before it.
+    fn put_notice(&mut self, notice: PageNotice) {
+        let notices = &mut self.ui.state.page_notices;
+        match notices.iter_mut().find(|held| held.id == notice.id) {
+            Some(standing) => *standing = notice,
+            None => notices.push(notice),
+        }
+        self.ui.mark_dirty();
+    }
+
+    /// Takes a notice away, and returns whether it was there.
+    fn take_notice(&mut self, id: &str) -> bool {
+        let notices = &mut self.ui.state.page_notices;
+        let before = notices.len();
+        notices.retain(|notice| notice.id != id);
+        let changed = notices.len() != before;
+        if changed {
+            self.ui.mark_dirty();
+        }
+        changed
+    }
+
+    /// Answers the question there is, which stays until the server says that it is answered.
+    pub(super) fn answer_agent(&self, yes: bool) {
+        if !self.agent_asks.is_empty() {
+            let answer = if yes { "yes" } else { "no" };
+            self.send_control(format!("agent,{answer},{}", self.agent_asks));
+        }
+    }
+
+    /// Says who is at work, for as long as anyone is or is held back from it.
+    fn hear_who_works(&mut self, message: &Value) -> bool {
         let word = message.get("state").and_then(Value::as_str);
         let names = message.get("names").and_then(Value::as_array);
         let names = names.into_iter().flatten().filter_map(Value::as_str);
@@ -36,7 +106,7 @@ impl FrontController {
             Some("waiting") => (named("pelorus.agentWaiting"), false),
             Some("paused") => (t.t("pelorus.agentsPaused").to_owned(), true),
             Some("stopped") => (t.t("pelorus.agentsStopped").to_owned(), true),
-            _ => return self.end_agents(),
+            _ => return self.take_notice(AGENTS_NOTICE),
         };
         let does = if held {
             "pelorus.agentsGoOn"
@@ -54,12 +124,7 @@ impl FrontController {
             ..PageNotice::default()
         };
         self.agents_held = held;
-        let notices = &mut self.ui.state.page_notices;
-        match notices.iter_mut().find(|held| held.id == AGENTS_NOTICE) {
-            Some(standing) => *standing = notice,
-            None => notices.push(notice),
-        }
-        self.ui.mark_dirty();
+        self.put_notice(notice);
         true
     }
 
@@ -73,21 +138,17 @@ impl FrontController {
         self.send_control(format!("agent,{asked}"));
     }
 
-    /// Takes the notice away, as nobody is at work or the session is over.
-    pub(super) fn end_agents(&mut self) -> bool {
-        let notices = &mut self.ui.state.page_notices;
-        let before = notices.len();
-        notices.retain(|notice| notice.id != AGENTS_NOTICE);
-        let changed = notices.len() != before;
-        if changed {
-            self.ui.mark_dirty();
-        }
-        changed
+    /// Takes the notices of them away, as the session is over.
+    pub(super) fn end_agents(&mut self) {
+        self.agent_asks.clear();
+        self.take_notice(AGENTS_NOTICE);
+        self.take_notice(AGENT_QUESTION);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use selkies_ui::input::{KeyCode, Modifiers, UiInput};
     use serde_json::json;
 
     use crate::front::SessionCommand;
@@ -136,5 +197,62 @@ mod tests {
         assert!(words.ends_with(": a, b, c, …"), "{words}");
         assert!(hear(&mut desk, "none", &[]));
         assert_eq!(notice(&desk), None);
+    }
+
+    #[test]
+    fn a_question_of_an_agent_is_answered_by_its_buttons_alone() {
+        let mut desk = Desk::new("agent-question");
+        let hear = |desk: &mut Desk, question: serde_json::Value| {
+            let told = json!({"type": "agents", "state": "working", "names": ["Helper"], "question": question});
+            desk.front.handle_control_text(&told.to_string());
+        };
+        let question = |desk: &Desk| {
+            let notices = &desk.front.ui.state.page_notices;
+            notices
+                .iter()
+                .find(|one| one.id == "agent-question")
+                .cloned()
+        };
+        let sent = |desk: &mut Desk| {
+            let told = std::iter::from_fn(|| desk.told.try_recv().ok());
+            let sent = told.filter_map(|command| match command {
+                SessionCommand::SendControl(verb) if verb.starts_with("agent,") => Some(verb),
+                _ => None,
+            });
+            sent.collect::<Vec<_>>()
+        };
+        let yes = || UiCommand::UsePageNotice("agent-question".to_owned());
+        let no = || UiCommand::OtherPageNotice("agent-question".to_owned());
+        let asked = json!({"id": "7f", "name": "Helper", "kind": "confirm", "text": "Delete it?"});
+        hear(&mut desk, asked.clone());
+        let shown = question(&desk).expect("a notice");
+        assert_eq!(shown.quote, "Delete it?");
+        assert!(shown.message.contains("Helper") && !shown.message.contains("Delete"));
+        assert!(!shown.closable);
+        for key in [KeyCode::Enter, KeyCode::Space] {
+            let mods = Modifiers::default();
+            desk.front.handle_ui_input(&UiInput::KeyPress { key, mods });
+        }
+        assert!(sent(&mut desk).is_empty(), "no key answers it");
+        desk.front.execute_ui_command(yes());
+        assert_eq!(sent(&mut desk), ["agent,yes,7f"]);
+        hear(&mut desk, asked);
+        assert!(question(&desk).is_some(), "until the server says so");
+        hear(
+            &mut desk,
+            json!({"id": "80", "name": "Helper", "kind": "help", "text": "Sign in"}),
+        );
+        assert_eq!(question(&desk).expect("the next").action, "Done");
+        desk.front.execute_ui_command(no());
+        assert_eq!(sent(&mut desk), ["agent,no,80"]);
+        hear(&mut desk, json!(null));
+        assert_eq!(question(&desk), None);
+        desk.front.execute_ui_command(yes());
+        assert!(sent(&mut desk).is_empty(), "there is nothing to answer");
+        assert_eq!(
+            desk.front.ui.state.page_notices.len(),
+            1,
+            "who is at work stays"
+        );
     }
 }

@@ -16,6 +16,9 @@
  */
 import * as React from 'react';
 import { toast, useSonner, type ToastT } from 'sonner';
+import { t } from '@/i18n';
+import { answerAgent, questionWords } from '@/state/agent-question';
+import type { AgentQuestion } from '../../../selkies-web-core/lib/agents.ts';
 import type { WasmPageNotice } from './wasm-bridge';
 
 /** Whether the page is seen. */
@@ -84,6 +87,8 @@ function read(one: ToastT): WasmPageNotice & { run: () => boolean; runOther: () 
     id: String(one.id),
     level: LEVELS[one.type ?? ''] ?? 'info',
     message: [words, textOf(shown(one.description))].filter(Boolean).join(': '),
+    quote: '',
+    note: '',
     action: link?.name ?? (action ? textOf(action.label) : ''),
     other: other ? textOf(other.label) : '',
     closable: one.dismissible !== false && one.type !== 'loading',
@@ -140,7 +145,7 @@ export function usePageNotices(drawn: boolean): PageNotices {
 
   const words = React.useMemo(() => toasts.map(read).reverse(), [toasts]);
   return {
-    list: words.map(({ id, level, message, action, other, closable }) => ({ id, level, message, action, other, closable })),
+    list: words.map(({ id, level, message, quote, note, action, other, closable }) => ({ id, level, message, quote, note, action, other, closable })),
     use: (id) => {
       if (!words.find((one) => one.id === id)?.run()) dismiss(toasts, id);
     },
@@ -148,6 +153,30 @@ export function usePageNotices(drawn: boolean): PageNotices {
       if (!words.find((one) => one.id === id)?.runOther()) dismiss(toasts, id);
     },
     close: (id) => { dismiss(toasts, id); },
+  };
+}
+
+/** What an agent's question is known by (`AGENT_QUESTION` in `crates/selkies-ui/src/state.rs`). */
+const AGENT_QUESTION = 'agent-question';
+
+/**
+ * Puts an agent's question among the notices.
+ * @param notices The page's notices.
+ * @param question The question, or null where there is none.
+ * @returns The notices with it.
+ */
+export function withQuestion(notices: PageNotices, question: AgentQuestion | null): PageNotices {
+  if (!question) return notices;
+  const words = questionWords(question);
+  const notice: WasmPageNotice = {
+    id: AGENT_QUESTION, level: 'info', message: t(words.title, { name: question.name }), quote: question.text,
+    note: t('pelorus.agentWrote'), action: t(words.yes), other: t(words.no), closable: false,
+  };
+  return {
+    list: [...notices.list, notice],
+    use: (id) => { if (id === AGENT_QUESTION) answerAgent(true); else notices.use(id); },
+    other: (id) => { if (id === AGENT_QUESTION) answerAgent(false); else notices.other(id); },
+    close: notices.close,
   };
 }
 

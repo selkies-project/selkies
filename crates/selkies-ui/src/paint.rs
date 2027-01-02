@@ -924,9 +924,17 @@ impl Painter<'_> {
             What::Text(prose) => {
                 let (face, size) = Flow::new(look).prose(*prose);
                 let ink = match prose {
-                    Prose::Heading => p.text_primary,
+                    Prose::Heading | Prose::Quote => p.text_primary,
                     Prose::Body | Prose::Console => p.text_secondary,
                     Prose::Alarm => look.on_panel(p.danger),
+                };
+                let rect = if *prose == Prose::Quote {
+                    let bar = self.cut(rect, 0.0, look.px(3.0));
+                    self.canvas.rounded_rect(bar, 1.5, p.text_secondary);
+                    let inset = look.px(crate::layout::QUOTE_BAR);
+                    self.cut(rect, inset, rect[2] - inset)
+                } else {
+                    rect
                 };
                 // Beside a cover there may be room for fewer.
                 let room = (rect[3] / (size * 1.4)).round().max(1.0) as usize;

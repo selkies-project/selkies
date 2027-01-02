@@ -21,14 +21,13 @@
 //! credential's to say as well; its address can go without them (`?screenshots=0`), and cannot ask
 //! for them where the credential has none.
 
-use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ::pelorus::tools::{Capabilities, Definition, Effect, definitions, system_prompt};
 use axum::body::{Body, to_bytes};
-use axum::extract::{Extension, Request};
+use axum::extract::{Extension, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -44,8 +43,10 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde_json::{Map, Value as Json, json};
 
 use super::credentials::{self, Granted};
+use super::pace::Pace;
 use super::presence::Agent;
 use super::tools;
+use crate::http::AppState;
 use crate::http::routes::json_error;
 
 /// The route, under [`super::API_PREFIX`].
@@ -96,31 +97,13 @@ impl Drop for Place {
 
 /// How many requests a second an agent has, and how many seconds' worth at once after it was still;
 /// more are answered 429. A model makes a few a second, and each is an event of the audit trail.
-const EACH_SECOND: u32 = 20;
-const SAVED_UP: Duration = Duration::from_secs(2);
-
-/// Until when each agent's requests are spent at that pace; one that is past is as good as none.
-static SPENT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-
-/// Whether `agent` may make a request at `now`, which is then counted.
-fn in_pace(spent: &Mutex<BTreeMap<String, Instant>>, agent: &str, now: Instant) -> bool {
-    let mut spent = spent.lock().unwrap_or_else(PoisonError::into_inner);
-    spent.retain(|_, until| *until > now);
-    let until = spent.get(agent).copied().unwrap_or(now);
-    let fits = until < now + SAVED_UP;
-    if fits {
-        spent.insert(
-            agent.to_string(),
-            until + Duration::from_secs(1) / EACH_SECOND,
-        );
-    }
-    fits
-}
+static REQUESTS: Pace = Pace::new(Duration::from_millis(1000 / 20), Duration::from_secs(2));
 
 /// One request's view of the session: who asks, and what the session offers them.
 struct Session {
     granted: Granted,
     capabilities: Capabilities,
+    state: AppState,
 }
 
 /// A tool as the protocol describes one.
@@ -197,8 +180,15 @@ impl ServerHandler for Session {
         let mut fields = Map::new();
         fields.insert("agent".into(), json!(self.granted.id));
         fields.insert("tool".into(), json!(name));
+        if name == "batch" {
+            fields.insert("steps".into(), json!(tools::step_names(&args)));
+        }
         crate::http::audit::emit("agent.call", fields);
-        let agent = Agent::outside(&self.granted.id, &self.granted.name);
+        let (state, granted) = (self.state.clone(), self.granted.clone());
+        let agent = Agent::outside(&granted.id, &granted.name).until(move || {
+            let (state, granted) = (state.clone(), granted.clone());
+            async move { credentials::over(&state, &granted).await }
+        });
         let output = tokio::select! {
             output = tools::call(name, &args, self.capabilities, &agent) => output,
             () = credentials::revoked(&self.granted) => {
@@ -217,8 +207,12 @@ fn declines_screenshots(query: Option<&str>) -> bool {
 }
 
 /// `POST /api/pelorus/mcp`: one message of the protocol; any other method is answered 405.
-pub async fn handle(Extension(granted): Extension<Granted>, request: Request) -> Response {
-    if !in_pace(&SPENT, &granted.id, Instant::now()) {
+pub async fn handle(
+    Extension(granted): Extension<Granted>,
+    State(state): State<AppState>,
+    request: Request,
+) -> Response {
+    if !REQUESTS.take(&granted.id, Instant::now()) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "too many requests a second");
     }
     let Some(_place) = Place::take(&AT_ONCE, &granted.id) else {
@@ -247,12 +241,14 @@ pub async fn handle(Extension(granted): Extension<Granted>, request: Request) ->
     let sees = granted.sees && !declines_screenshots(request.uri().query());
     let capabilities = Capabilities {
         looking: !granted.acts,
+        outside: true,
         ..tools::capabilities(sees).await
     };
     let session = move || {
         Ok(Session {
             granted: granted.clone(),
             capabilities,
+            state: state.clone(),
         })
     };
     // The gate has held the `Origin` to the server's own rule, and a name rebound to this host
@@ -278,6 +274,7 @@ mod tests {
             windows: true,
             apps: true,
             looking: false,
+            outside: true,
         }
     }
 
@@ -316,25 +313,6 @@ mod tests {
         assert_eq!(result["content"][1]["mimeType"], "image/png");
         let failed = answered(tools::Output::fail("no"));
         assert_eq!(serde_json::to_value(failed).unwrap()["isError"], true);
-    }
-
-    #[test]
-    fn an_agent_calls_no_faster_than_a_model_would() {
-        let spent = Mutex::new(BTreeMap::new());
-        let start = Instant::now();
-        let made = |agent: &str, after: Duration| {
-            let at = start + after;
-            (0..1000).filter(|_| in_pace(&spent, agent, at)).count()
-        };
-        assert_eq!(made("a", Duration::ZERO), 40);
-        assert_eq!(made("b", Duration::ZERO), 40, "each has its own");
-        assert_eq!(made("a", Duration::from_secs(1)), 20);
-        assert_eq!(
-            made("a", Duration::from_secs(60)),
-            40,
-            "and no more saved up"
-        );
-        assert_eq!(spent.lock().unwrap().len(), 1, "who is still is forgotten");
     }
 
     #[test]

@@ -970,6 +970,54 @@ fn the_agents_can_be_held_back_at_any_time() {
 }
 
 #[test]
+fn an_agents_question_shows_whole_and_takes_no_key() {
+    for look in LOOKS {
+        for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {
+            // As long as the server lets one be, in letters that are as wide as they come.
+            for text in [
+                "질문".repeat(120),
+                "W".repeat(240),
+                "Delete <b>it</b>?".to_owned(),
+            ] {
+                let mut ui = open(look, preset.metrics());
+                ui.state.dashboard_open = false;
+                let notice = |id: &str, quote: &str| PageNotice {
+                    id: id.to_owned(),
+                    message: "An agent asks: Helper".to_owned(),
+                    quote: quote.to_owned(),
+                    note: "The agent wrote this, not Selkies.".to_owned(),
+                    action: "Yes".to_owned(),
+                    other: "No".to_owned(),
+                    ..PageNotice::default()
+                };
+                ui.state.page_notices = vec![notice("agent-question", &text), notice("agents", "")];
+                for at in 0..8 {
+                    ui.state
+                        .push_toast(ToastLevel::Info, format!("notice {at}"), 5_000);
+                }
+                ui.rebuild();
+                let _ = ui.tick(2_000, false);
+                let lints = ui.inspect().lints();
+                assert!(lints.is_empty(), "{look}: {lints:?}");
+                let top = |id: &str| ui.scene().find(id).expect(id).rect[1];
+                assert!(top("notice:agents:use") < top("notice:agent-question"));
+                let quote = ui.scene().find("notice:agent-question:quote").unwrap();
+                assert_eq!(quote.node.name, text, "as it was written");
+                assert!(top("notice:agent-question:note") >= quote.rect[1] + quote.rect[3]);
+                for key in [KeyCode::Enter, KeyCode::Space] {
+                    let mods = Modifiers::default();
+                    let done = ui.handle_input(&UiInput::KeyPress { key, mods });
+                    assert!(done.is_empty(), "{look}: {done:?}");
+                }
+                let answer = press(&mut ui, "notice:agent-question:other");
+                let no = UiCommand::OtherPageNotice("agent-question".to_owned());
+                assert_eq!(answer, [no], "{look}");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_chords_that_are_listed_are_those_the_device_has() {
     let listed = |browser: bool, capabilities: ClientCapabilities| {
         let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());

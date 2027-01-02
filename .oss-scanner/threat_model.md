@@ -245,11 +245,15 @@
   desktop as text, and as pictures where it was made with them, whatever its address asks for; one that may act holds what a run of the agent
   above does, the `shell` tool under `--command-enabled` alone. An agent that acts can therefore reach what the
   session user can, the file of credentials among it, which the server reads once as it starts. Requests are bounded
-  (1 MiB that arrives within a minute, 8 at once and 20 a second of one agent, 32 at once of all), no state is kept between them, and a call
-  ends as its credential is revoked, a command with all it runs. A person's
-  pointer and keyboard come first, and a controller's page pauses or stops every agent (`agent,` in
-  `input/authority.rs`); both are for a person who shares the desktop with an agent that means well, not a boundary
-  against one that acts through a shell it was given.
+  (1 MiB that arrives within a minute, 8 at once and 20 a second of one agent, 32 at once of all; one question waiting
+  of one agent and 4 of all, five asked at once and then one a minute), no state but a question is kept between them,
+  and a call ends as its credential is revoked, a command with all it runs. A person's pointer and keyboard come
+  first, and a controller's page pauses or stops every agent (`agent,` in `input/authority.rs`). An agent that may act
+  puts questions to the controllers' pages (`questions.rs`): its text is untrusted, held to one line of 240 characters
+  without control and direction characters, shown as plain text apart from Selkies' own, and answered by two buttons
+  of the page alone (`agent,yes,<id>`, `agent,no,<id>`), never by text, so no secret passes through it; a viewer is
+  neither told of a question nor may answer one. Giving way, the pause, the stop, and the questions are for a person who
+  shares the desktop with an agent that means well, not a boundary against one that acts through a shell it was given.
 - Local input: other accounts on the same host, through sockets and directories under `/tmp` and
   `$XDG_RUNTIME_DIR` (interposers, CUPS, X11, Wayland, PulseAudio, D-Bus), and through a file-manager directory they
   can write (planted names, FIFOs, set-ID files). `selkies session` keeps the session bus and the system bus it

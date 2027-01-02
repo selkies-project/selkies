@@ -3750,6 +3750,73 @@ async fn an_agent_takes_its_own_credential_for_as_long_as_it_holds() {
     app.stop().await;
 }
 
+/// An agent's question outlives the call that put it, whose client may have given up, and goes as
+/// its credential does: revoked, or with what the credential was made under.
+#[tokio::test]
+async fn a_question_goes_with_the_credential_of_who_asked() {
+    if super::testing::rerun_alone(
+        "http::route_tests::a_question_goes_with_the_credential_of_who_asked",
+    ) {
+        return;
+    }
+    use std::time::Duration;
+    crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
+    let state = AppState::new(secure_config(), FixedSupervisor::new(None, &[]));
+    let provision = |table: serde_json::Value| state.tokens.provision(table.as_object().unwrap());
+    let controller = bearer(CTRL);
+    let by = [("authorization", controller.as_str())];
+    let routes = crate::pelorus::agent_routes().with_state(state.clone());
+    let app = TestServer::start(build(state.clone(), vec![routes])).await;
+    let waiting = || {
+        let told = crate::pelorus::presence::pending_announcement();
+        told.and_then(|(_, told)| told.get("question").cloned())
+    };
+    let until = async |wanted: bool| {
+        let there = async {
+            while waiting().is_some() != wanted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let there = tokio::time::timeout(Duration::from_secs(12), there).await;
+        assert!(there.is_ok(), "a question waits: {}", !wanted);
+    };
+    for revoked in [true, false] {
+        provision(json!({CTRL: {"role": "controller"}}));
+        let made = app
+            .call_body(
+                "POST",
+                "/api/pelorus/agents",
+                &by,
+                br#"{"name": "Asks", "acts": true}"#,
+            )
+            .await;
+        let made = parsed(&made);
+        let asking = bearer(made["token"].as_str().unwrap());
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "confirm", "arguments": {"question": "Go on?"},
+        }})
+        .to_string();
+        let headers = [
+            ("authorization", asking.as_str()),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ];
+        let called = app.call_body("POST", "/api/pelorus/mcp", &headers, call.as_bytes());
+        let left = tokio::time::timeout(Duration::from_millis(700), called).await;
+        assert!(left.is_err(), "the call waits for the person");
+        until(true).await;
+        assert_eq!(waiting().unwrap()["text"], "Go on?");
+        if revoked {
+            let path = format!("/api/pelorus/agents/{}", made["id"].as_str().unwrap());
+            assert_eq!(app.call("DELETE", &path, &by).await.status, 200);
+        } else {
+            provision(json!({VIEW: {"role": "viewer"}}));
+        }
+        until(false).await;
+    }
+    app.stop().await;
+}
+
 /// A request whose body does not come keeps no other agent out, and ends as its credential does.
 #[tokio::test]
 async fn a_body_that_does_not_come_holds_nothing_past_its_credential() {

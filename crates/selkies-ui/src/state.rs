@@ -1059,6 +1059,10 @@ pub struct TransportUse {
 /// desktop can hold them back at any time, so it is on top of the others and never makes room.
 pub const AGENTS_NOTICE: &str = "agents";
 
+/// What the notice of an agent's question to the user is known by. It waits for an answer, so it
+/// never makes room either.
+pub const AGENT_QUESTION: &str = "agent-question";
+
 impl TransportUse {
     /// Whether the one that was picked is another than the server offers.
     #[must_use]
@@ -1077,6 +1081,10 @@ pub struct PageNotice {
     pub level: ToastLevel,
     /// What it says.
     pub message: String,
+    /// What somebody else wrote, shown whole and apart from the page's own words, or empty.
+    pub quote: String,
+    /// What is said under that, or empty.
+    pub note: String,
     /// What its button is called, or empty where it has none.
     pub action: String,
     /// What its other button is called, or empty where it has none.

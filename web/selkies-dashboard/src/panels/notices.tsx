@@ -35,6 +35,7 @@ import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { STATS_EVENT } from "../../../selkies-web-core/lib/stream-stats.ts";
 import { downloadSessionFiles } from "@/lib/session-files";
 import { english, t } from "@/i18n";
+import { AgentQuestion } from "@/panels/agent-question";
 import { agentsOf, type Agents } from "../../../selkies-web-core/lib/agents.ts";
 import { copiedFiles } from "../../../selkies-web-core/lib/copied-files.ts";
 import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -93,7 +94,7 @@ export function Toaster() {
 /** How long the toaster takes to be done with a toast its cancel button closed; one raised under its name before is lost with it. */
 const TOAST_GONE_MS = 400;
 /** The agents as the server last told them. */
-let agentsTold: Agents = { state: "none", names: [] };
+let agentsTold: Agents = { state: "none", names: [], question: null };
 
 /** Asks something of the agents; the server's answer is the notice that follows. */
 function askAgents(action: "pause" | "resume" | "stop"): void {
@@ -249,11 +250,12 @@ export function ConnectionIndicator() {
   );
 }
 
-/** The mark and the toaster together, where the page draws them itself. */
+/** The mark, the toaster, and an agent's question together, where the page draws them itself. */
 export function PageNotices() {
   return (
     <>
       <ConnectionIndicator />
+      <AgentQuestion />
       <Toaster />
     </>
   );

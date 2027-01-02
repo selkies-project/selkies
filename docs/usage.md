@@ -128,7 +128,8 @@ Selkies runs the queue itself, as the session user, from the CUPS scheduler a re
 | `recording.start` | `filename` | a recording starts through the operator API |
 | `recording.stop` | `filename`, `size_bytes`, `duration_s`, `frames`, `files` | it is stopped and its files are whole: `filename` is the first file and the figures the sums over `files`, one entry per file with its `filename`, `display`, `size_bytes`, `duration_s`, `frames`, `width`, and `height` |
 | `agent.create`, `agent.revoke` | `agent`, `name`, `acts`, `sees` | an agent is let in over MCP, or its key is revoked: `agent` is the id it is listed under, `acts` whether it may do more than look, `sees` whether it is given screenshots |
-| `agent.call` | `agent`, `tool` | such an agent calls a tool, whose arguments are not recorded |
+| `agent.call` | `agent`, `tool`, `steps` | such an agent calls a tool, whose arguments are not recorded; `steps` are the tools a `batch` names |
+| `agent.answer` | `agent`, `question`, `answer` | a page answers such an agent's question: `question` is `confirm` or `help`, `answer` is `yes` or `no`; what was asked is not recorded |
 | `screenshot` | `display`, `size_bytes`, `role` | a screenshot went out through `/api/screenshot`, `display` as the request named it (`primary` when it named none) and `role` the credential's, `viewer` or `controller`; a refused one is not recorded |
 | `capture.demand` | `subject`, `action`, `reader` | under a `demand` webcam or microphone policy, a page is asked for (`ask`) or released from (`release`) its `webcam` or `microphone`, with what the sink named as reading the device |
 | `audit.dropped` | `count` | events were lost because the collector was slow or down; it is sent once the queue is empty again |
@@ -261,9 +262,22 @@ The answer holds the agent's key as `token`, once: the server keeps only its has
 - The key opens this address and nothing else on the server, and no other credential opens it. It is checked at every request, of which an agent has 20 a second and 8 at once.
 - `GET /api/pelorus/agents` lists the agents, as the page does, with when each was last at work. `DELETE /api/pelorus/agents/<id>` revokes one, as the page's bin does, which ends the call it is in.
 - A key also goes with what let it in: with the session token of the controller who made it, with the master token once that changes, and with a server that is given a login or a master token it did not have. A key made under the login is not among these: **changing the login's password lets no agent out**. Look through the list then, and revoke those you do not want.
+- `batch` takes up to ten steps in one call, such as filling in three fields, pressing a button, and looking at the result. It stops at the first step that fails, or when somebody takes over, and says which steps were done. Commands are not among its steps.
 - Each tool says whether it only reads (`readOnlyHint`) and whether it may change what cannot be had back (`destructiveHint`), for a client that asks its user before such a call.
 
-While an agent is at work, Pelorus's own chat included, the pages of the session's controllers and the [native client](client.md) say so, with buttons that pause it, stop it, and let it go on. Pausing holds each call, the one under way too: a text goes no further, and what a command answers is kept back, though the command itself runs on. Stopping ends the calls under way, a command among them, and refuses those that follow. No key or button stays pressed after either. An agent acts only while nobody uses the session's pointer or keyboard: it waits until they have been still for three seconds, and then looks again before it does anything. Calls run one at a time, whoever makes them, but for one that only waits for the screen to change.
+While an agent is at work, Pelorus's own chat included, the pages of the session's controllers and the [native client](client.md) say so, with buttons that pause it, stop it, and let it go on. Pausing holds each call, the one under way too: a text goes no further, and what a command answers is kept back, though the command itself runs on. Stopping ends the calls under way, a command among them, and refuses those that follow. No key or button stays pressed after either. An agent acts only while nobody uses the session's pointer or keyboard: it waits until they have been still for three seconds, and then looks again before it does anything. Calls run one at a time, whoever makes them, but for those that only wait, for the screen to change or for your answer.
+
+### Questions from an agent
+
+An agent that may act can ask the person at the desktop: for a yes before something hard to undo (`confirm`), or to do something that is not for it, such as signing in (`request_help`). The question shows over the picture in the pages of the session's controllers and in the native client, with the agent's name. The agent's own words stand apart as a quotation, and are shown as plain text. Viewers neither see it nor can answer.
+
+- **Enter your password in the desktop, never in an answer.** A question has two buttons and nothing to type into. While an agent waits for your help it neither looks at the desktop nor acts on it, until you press *Done* or *No*.
+- No key you type into the session answers a question, and a press counts only once it has been there for a second.
+- A call waits 25 seconds for the answer and then says that there is none yet; `check_answer` waits on, collects the answer, or takes the question back. Until there is an answer, the agent cannot act.
+- A question that nobody answers in 15 minutes is over, which the agent is told to take as a no. One that nobody is there for shows to who opens the desktop in that time, and one that shows is there again after a reload. Stopping the agents or revoking the agent's key takes it away.
+- An agent has one question at a time, of up to 240 characters, and may ask five at once and then one a minute. Four questions wait at most, of all agents.
+
+The answer tells the agent what you said. It does not hold an agent to a no that it does not want to keep: what it may do is what its key allows.
 
 ## Microphone and Webcam
 
