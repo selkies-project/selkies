@@ -38,7 +38,7 @@ use windows::core::PCWSTR;
 use selkies_winsec::pipe::{self, Connection, Listener, MESSAGE};
 use selkies_winsec::{acl, files};
 
-use crate::{OutputRec, Snapshot, find_virtual_display, same_device_name};
+use crate::{OutputRec, Screens, Snapshot, find_virtual_display, same_device_name};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -458,32 +458,33 @@ pub fn make_primary(name: &str, state_path: Option<&Path>) -> Result<bool, Strin
     Ok(true)
 }
 
-/// Put the saved layout back: saved primary first, then every dynamic output's
-/// saved position and mode, in Windows' database too, so that the sign-in screen and
-/// the next session have it. Physical outputs are never mode-set; the promotion
-/// already renormalized their positions. A dynamic output the driver re-enumerated
-/// under a new name is skipped, and the snapshot is removed after the restore.
-pub fn restore(state_path: &Path) -> Result<String, String> {
-    let snapshot = saved(state_path)?;
-    let primary = snapshot
-        .primary_name()
-        .ok_or_else(|| "snapshot has no primary output".to_string())?
-        .to_string();
-    promote(&primary, Keep::Saved)?;
-    let available = enumerate();
-    for rec in &snapshot.outputs {
-        if !rec.primary
-            && rec.is_virtual_display_driver()
-            && available
-                .iter()
-                .any(|output| same_device_name(&output.name, &rec.name))
-        {
-            set_positions(&[(rec.name.clone(), rec.x, rec.y)], Keep::Saved)?;
-            set_mode_transient(&rec.name, rec.width, rec.height, rec.refresh_hz)?;
-        }
+/// Windows' own screens. What is put back goes into its database too, so that the sign-in screen and
+/// the next session have it.
+struct Desktop;
+
+impl Screens for Desktop {
+    fn outputs(&self) -> Vec<OutputRec> {
+        enumerate()
     }
+
+    fn promote(&mut self, name: &str) -> Result<(), String> {
+        promote(name, Keep::Saved)
+    }
+
+    fn place(&mut self, output: &OutputRec) -> Result<(), String> {
+        set_positions(&[(output.name.clone(), output.x, output.y)], Keep::Saved)?;
+        set_mode_transient(&output.name, output.width, output.height, output.refresh_hz)
+    }
+}
+
+/// Put the saved layout back, as far as the monitors of now allow ([`Snapshot::put_back`]), and remove
+/// the snapshot: kept, it would take the place of every later one, and be put back at the end of each
+/// session over what the user has arranged since. Physical outputs are never mode-set; the promotion
+/// already renormalized their positions.
+pub fn restore(state_path: &Path) -> Result<String, String> {
+    let done = saved(state_path)?.put_back(&mut Desktop)?;
     let _ = std::fs::remove_file(state_path);
-    Ok(format!("restored primary {primary}"))
+    Ok(done)
 }
 
 fn result_line(result: Result<String, String>) -> String {

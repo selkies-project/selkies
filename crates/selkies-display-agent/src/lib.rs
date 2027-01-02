@@ -155,6 +155,75 @@ impl Snapshot {
     }
 }
 
+/// The screens a layout is put back on: those of Windows, or a test's.
+pub trait Screens {
+    /// The outputs as they are now.
+    fn outputs(&self) -> Vec<OutputRec>;
+    /// Make the output `name` the primary display, the others where they are beside it.
+    fn promote(&mut self, name: &str) -> Result<(), String>;
+    /// Give an output its position and mode.
+    fn place(&mut self, output: &OutputRec) -> Result<(), String>;
+}
+
+impl Snapshot {
+    /// Put the layout back as far as the monitors of now allow, and say how far that was. Where the
+    /// saved primary is gone, as with a dock that was unplugged, or cannot be the primary any more,
+    /// another monitor of the host's is, rather than the virtual one that nobody at the computer
+    /// sees. An output that refuses what was saved for it keeps what it has.
+    ///
+    /// # Errors
+    ///
+    /// Where no monitor can be made the primary, as while Windows asks for a password: the layout
+    /// is still to be put back then.
+    pub fn put_back(&self, screens: &mut impl Screens) -> Result<String, String> {
+        let saved = self.outputs.iter().find(|output| output.primary);
+        let saved = saved.ok_or("snapshot has no primary output")?;
+        let there = screens.outputs();
+        let is_there = |output: &&OutputRec| {
+            let same = |now: &OutputRec| same_device_name(&now.name, &output.name);
+            there.iter().any(same)
+        };
+        let own = |output: &&OutputRec| !output.is_virtual_display_driver();
+        let others = self.outputs.iter().filter(is_there).chain(&there);
+        let mut why = None;
+        let mut primary = None;
+        for output in std::iter::once(saved).chain(others.filter(own)) {
+            match screens.promote(&output.name) {
+                Ok(()) => {
+                    primary = Some(output);
+                    break;
+                }
+                Err(e) => why = why.or(Some(e)),
+            }
+        }
+        let Some(primary) = primary else {
+            if there.iter().any(|output| own(&output)) {
+                return Err(why.unwrap_or_default());
+            }
+            return Ok("the host has no monitor of its own any more".to_string());
+        };
+        let mut done = match why {
+            None => format!("restored primary {}", primary.name),
+            Some(why) => format!("{} is the primary now: {why}", primary.name),
+        };
+        // Saved positions count from the primary's.
+        let known = self.outputs.iter().any(|output| output == primary);
+        let dynamic = |output: &&OutputRec| !output.primary && output.is_virtual_display_driver();
+        let dynamic = self.outputs.iter().filter(dynamic).filter(is_there);
+        for output in dynamic.filter(|_| known) {
+            let placed = OutputRec {
+                x: output.x - primary.x,
+                y: output.y - primary.y,
+                ..output.clone()
+            };
+            if let Err(e) = screens.place(&placed) {
+                done.push_str(&format!("; {} stays as it is: {e}", output.name));
+            }
+        }
+        Ok(done)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +305,113 @@ mod tests {
             Some("\\\\.\\DISPLAY12")
         );
         assert!(find_virtual_display(&outputs[..1]).is_none());
+    }
+
+    /// Monitors, of which some refuse to be the primary or the mode they are given.
+    struct Host {
+        outputs: Vec<OutputRec>,
+        stubborn: Vec<&'static str>,
+        placed: Vec<OutputRec>,
+    }
+
+    impl Host {
+        fn of(names: &[(&str, &str)]) -> Self {
+            let outputs = names.iter().map(|(name, id)| rec(name, id, false));
+            Self {
+                outputs: outputs.collect(),
+                stubborn: Vec::new(),
+                placed: Vec::new(),
+            }
+        }
+
+        fn primary(&self) -> Option<&str> {
+            let primary = self.outputs.iter().find(|output| output.primary);
+            primary.map(|output| output.name.as_str())
+        }
+    }
+
+    impl Screens for Host {
+        fn outputs(&self) -> Vec<OutputRec> {
+            self.outputs.clone()
+        }
+
+        fn promote(&mut self, name: &str) -> Result<(), String> {
+            if self.stubborn.contains(&name) || !self.outputs.iter().any(|o| o.name == name) {
+                return Err(format!("{name} does not enumerate"));
+            }
+            for output in &mut self.outputs {
+                output.primary = output.name == name;
+            }
+            Ok(())
+        }
+
+        fn place(&mut self, output: &OutputRec) -> Result<(), String> {
+            if self.stubborn.contains(&output.name.as_str()) {
+                return Err("no such mode".to_string());
+            }
+            self.placed.push(output.clone());
+            Ok(())
+        }
+    }
+
+    const VDD: &str = "Root\\MttVDD";
+
+    fn saved() -> Snapshot {
+        let mut beside = rec("LAPTOP", "PCI", false);
+        beside.x = 1920;
+        let mut dynamic = rec("V2", VDD, false);
+        dynamic.x = 3840;
+        let outputs = vec![
+            rec("DOCK", "PCI", true),
+            beside,
+            rec("V1", VDD, false),
+            dynamic,
+        ];
+        Snapshot { outputs }
+    }
+
+    #[test]
+    fn a_layout_comes_back_whole_where_its_monitors_are_there() {
+        let mut host = Host::of(&[("V1", VDD), ("DOCK", "PCI"), ("LAPTOP", "PCI"), ("V2", VDD)]);
+        assert_eq!(
+            saved().put_back(&mut host).unwrap(),
+            "restored primary DOCK"
+        );
+        assert_eq!(host.primary(), Some("DOCK"));
+        assert_eq!(host.placed, saved().outputs[2..]);
+    }
+
+    #[test]
+    fn a_monitor_of_the_hosts_is_the_primary_where_the_saved_one_is_gone() {
+        let mut host = Host::of(&[("V1", VDD), ("NEW", "PCI"), ("LAPTOP", "PCI"), ("V2", VDD)]);
+        let done = saved().put_back(&mut host).unwrap();
+        assert!(done.contains("DOCK does not enumerate"), "{done}");
+        assert_eq!(host.primary(), Some("LAPTOP"), "one of the layout first");
+        assert_eq!(host.placed[1].x, 1920, "beside it as before");
+
+        let mut host = Host::of(&[("V1", VDD), ("NEW", "PCI"), ("V2", VDD)]);
+        saved().put_back(&mut host).unwrap();
+        assert_eq!((host.primary(), host.placed.len()), (Some("NEW"), 0));
+
+        let mut host = Host::of(&[("V1", VDD)]);
+        saved()
+            .put_back(&mut host)
+            .expect("there is nothing to wait for");
+    }
+
+    #[test]
+    fn one_output_that_refuses_its_mode_keeps_no_other_from_its_own() {
+        let mut host = Host::of(&[("DOCK", "PCI"), ("LAPTOP", "PCI"), ("V1", VDD), ("V2", VDD)]);
+        host.stubborn = vec!["V1"];
+        let done = saved().put_back(&mut host).unwrap();
+        assert!(done.contains("V1 stays as it is: no such mode"), "{done}");
+        assert_eq!(host.placed, saved().outputs[3..]);
+    }
+
+    #[test]
+    fn a_layout_that_windows_refuses_altogether_is_still_to_be_put_back() {
+        let mut host = Host::of(&[("DOCK", "PCI"), ("LAPTOP", "PCI"), ("V1", VDD)]);
+        host.stubborn = vec!["DOCK", "LAPTOP"];
+        saved().put_back(&mut host).unwrap_err();
     }
 }
