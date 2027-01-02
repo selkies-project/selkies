@@ -284,6 +284,10 @@ impl FakeCaptures {
             .find(|(d, _)| d == display_id)
             .map(|(_, c)| c.clone())
     }
+
+    pub fn any_runs(&self) -> bool {
+        self.made.lock().iter().any(|(_, c)| c.is_capturing_now())
+    }
 }
 
 impl CaptureFactory for FakeCaptures {
@@ -583,13 +587,17 @@ impl Stats for FakeStats {
 #[derive(Default)]
 pub struct FakeSupervisor {
     pub pending: Mutex<Vec<(String, serde_json::Value)>>,
+    /// Whether a page is connected, as it was told each time.
+    pub present: Mutex<Vec<bool>>,
 }
 
 impl Supervisor for FakeSupervisor {
     fn current_mode(&self) -> Option<String> {
         Some("websockets".into())
     }
-    fn set_clients_present(&self, _present: bool) {}
+    fn set_clients_present(&self, present: bool) {
+        self.present.lock().push(present);
+    }
     fn pending_announcements(&self) -> Vec<(String, serde_json::Value)> {
         self.pending.lock().clone()
     }

@@ -6881,3 +6881,93 @@ async fn the_table_says_who_types_under_a_limit() {
     assert_eq!(two.client().close_code(), Some(4002), "its role changed");
     assert_eq!(one.client().close_code(), None);
 }
+
+/// A page that comes while the service goes down for a switch of the mode, when its transport is
+/// still named as the one in force, is told to go and to come back; the service takes pages again
+/// once it is begun anew.
+#[tokio::test]
+async fn a_page_that_comes_during_the_shutdown_is_told_to_go() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    settle().await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *rig.audio.hold_stop.lock() = Some(hold.clone());
+    let service = rig.service.clone();
+    let stopping = tokio::spawn(async move { service.shutdown().await });
+    let asked = async {
+        while rig.audio.hold_stop.lock().is_some() {
+            settle().await;
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(5), asked).await;
+    assert!(asked.is_ok(), "the shutdown stops the audio");
+    assert_eq!(owner.client().close_code(), Some(4000));
+
+    rig.service.st.lock().last_connections.clear();
+    let page = Page::new(rig.service.next_client_id(), "controller");
+    let client = page.client.clone();
+    let seated = rig.seat(page, "", "", None).await.is_some();
+    hold.notify_one();
+    stopping.await.unwrap();
+    assert_eq!((seated, client.close_code()), (false, Some(4000)));
+    assert!(rig.service.reg.lock().clients.is_empty());
+
+    rig.service.begin();
+    let back = rig.owner("a").await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(back.id(), PRIMARY_DISPLAY));
+    assert!(rig.captures.any_runs());
+}
+
+/// A page whose close comes late ends after the switch: it stops what the service still ran for
+/// it, and leaves the displays, the keys held and the word of who is connected to the other mode.
+#[tokio::test]
+async fn a_page_that_goes_after_the_shutdown_leaves_the_other_mode_alone() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    rig.service.shutdown().await;
+    rig.service.deps.audio.start().await;
+    rig.display.calls.lock().clear();
+    rig.supervisor.present.lock().clear();
+    *rig.input.released.lock() = 0;
+    owner.conn.teardown().await;
+    rig.service.report_presence();
+    settle().await;
+    assert_eq!(*rig.display.calls.lock(), Vec::<String>::new());
+    assert_eq!(*rig.input.released.lock(), 0, "the other mode's keys");
+    assert_eq!(*rig.supervisor.present.lock(), Vec::<bool>::new());
+    assert!(!*rig.audio.capturing.lock(), "the sound started for it");
+    assert_eq!(
+        *rig.input.gamepads.lock(),
+        [owner.id()],
+        "its own are let go"
+    );
+}
+
+/// A page seated as the service went down leaves no display behind for the next run, and its
+/// grace, which ends in the other mode, leaves the desktop alone.
+#[tokio::test]
+async fn a_page_seated_during_the_shutdown_leaves_nothing_behind() {
+    let rig = Rig::new();
+    let mut owner = rig.controller().await;
+    rig.service.shutdown().await;
+    owner
+        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(owner.id(), PRIMARY_DISPLAY));
+    rig.display.calls.lock().clear();
+    owner.conn.teardown().await;
+    let left = async {
+        while rig.service.reg.lock().owns(owner.id(), PRIMARY_DISPLAY) {
+            settle().await;
+        }
+    };
+    let left = tokio::time::timeout(Duration::from_secs(5), left).await;
+    assert!(left.is_ok(), "its grace ends");
+    settle().await;
+    assert!(rig.service.st.lock().displays.is_empty());
+    assert!(!rig.captures.any_runs());
+    assert_eq!(*rig.display.calls.lock(), Vec::<String>::new());
+}

@@ -246,6 +246,11 @@ impl WsService {
         self.deps.places.resume();
     }
 
+    /// Whether the service went down, or is about to, and was not begun again.
+    pub(crate) fn stopping(&self) -> bool {
+        self.shutdown_called.load(Ordering::Relaxed)
+    }
+
     /// Attach the input stack, which is built over this service (`InputHost`).
     pub fn attach_input(&self, input: Arc<dyn Input>) {
         *self.input.write() = Some(input);
@@ -458,7 +463,12 @@ impl WsService {
             .any(|c| reg.hears_audio(c))
     }
 
+    /// Tell the supervisor whether a page is connected. The shutdown says itself that none is, and
+    /// the pages that go after it say nothing of the other mode's.
     pub(crate) fn report_presence(&self) {
+        if self.stopping() {
+            return;
+        }
         let present = !self.reg.lock().clients.is_empty();
         self.deps.supervisor.set_clients_present(present);
     }
@@ -5087,7 +5097,7 @@ impl WsService {
             return;
         }
         let _turn = self.host_turn.lock().await;
-        if self.shutdown_called.load(Ordering::Relaxed) {
+        if self.stopping() {
             return;
         }
         let shown = !self.st.lock().displays.is_empty();
@@ -5474,10 +5484,7 @@ impl WsService {
             self.deps.display.ensure_window_manager(count).await;
         }
         if count == 0 {
-            let running: Vec<String> = self.st.lock().instances.keys().cloned().collect();
-            for display_id in running {
-                self.stop_capture_for_display(&display_id).await;
-            }
+            self.stop_captures().await;
             self.st.lock().primary_left = None;
             warn!(target: "ws", "No display clients connected. Video pipelines remain stopped.");
             if !wayland {
@@ -6156,9 +6163,37 @@ impl WsService {
         }
     }
 
+    /// What ends once no page is left: the collectors, and every pipeline with the displays behind
+    /// them. From a shutdown on the displays are left alone, which may be the other mode's by then,
+    /// and only what a page seated meanwhile still started is stopped.
+    pub(crate) async fn stop_for_nobody(&self) {
+        self.stop_stats_collectors().await;
+        {
+            let mut st = self.st.lock();
+            st.capture_cursor = false;
+            st.last_keyframe_request.clear();
+        }
+        if self.stopping() {
+            self.st.lock().primary_left = None;
+            self.deps.audio.stop().await;
+            self.stop_captures().await;
+        } else {
+            self.shutdown_pipelines().await;
+        }
+    }
+
+    /// Stop the capture of every display that has one.
+    async fn stop_captures(&self) {
+        let running: Vec<String> = self.st.lock().instances.keys().cloned().collect();
+        for display_id in running {
+            self.stop_capture_for_display(&display_id).await;
+        }
+    }
+
     /// Shut the plane down; idempotent. Closes every socket with 4000 and no `KILL`: `KILL` is
     /// the client's terminal verdict, while a shutdown is usually a mode switch every page must
-    /// recover from, which a bare close leaves its reconnect loop armed for.
+    /// recover from, which a bare close leaves its reconnect loop armed for. A page that comes from
+    /// then on is told the same (`Connection::handshake`), until [`Self::begin`].
     pub async fn shutdown(&self) {
         if self.shutdown_called.swap(true, Ordering::Relaxed) {
             return;
@@ -6188,12 +6223,9 @@ impl WsService {
             reg.owners.clear();
             reg.links.clear();
         }
-        self.report_presence();
+        self.deps.supervisor.set_clients_present(false);
         self.st.lock().displays.clear();
-        let running: Vec<String> = self.st.lock().instances.keys().cloned().collect();
-        for display_id in running {
-            self.stop_capture_for_display(&display_id).await;
-        }
+        self.stop_captures().await;
         let persistent: Vec<Arc<dyn CaptureHandle>> =
             self.st.lock().persistent.drain().map(|(_, c)| c).collect();
         for capture in persistent {

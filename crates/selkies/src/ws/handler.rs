@@ -664,11 +664,20 @@ impl Connection {
             return false;
         }
 
-        service
-            .reg
-            .lock()
-            .clients
-            .insert(self.client.id, self.client.clone());
+        // Under the lock the shutdown reads its pages with: either it closes this one, or it began
+        // before and is seen here.
+        let stopping = {
+            let mut reg = service.reg.lock();
+            let stopping = service.stopping();
+            if !stopping {
+                reg.clients.insert(self.client.id, self.client.clone());
+            }
+            stopping
+        };
+        if stopping {
+            self.client.close(4000, "server shutting down").await;
+            return false;
+        }
         // A change of the table since the lookup above reconciled the sockets listed by then,
         // which this one was not.
         if secure && !service.holds_role(token, perms.granted) {
@@ -1915,9 +1924,9 @@ impl Connection {
         let perms = self.client.perms();
         debug!(target: "ws", "Cleaning up Data WS handler for {} (Display ID: {:?})...", self.client.remote, self.display_id);
         service.cancel_deferred_rejoin(id);
-        let (relays, had_own_audio, owned_display) = {
+        let (relays, had_own_audio, owned_display, late) = {
             let mut reg = service.reg.lock();
-            reg.clients.remove(&id);
+            let listed = reg.clients.remove(&id).is_some();
             reg.viewers.remove(&id);
             reg.repair_times.remove(&(id, "keyframe"));
             reg.repair_times.remove(&(id, "lost"));
@@ -1937,7 +1946,9 @@ impl Connection {
                 .iter()
                 .find(|(_, o)| **o == id)
                 .map(|(d, _)| d.clone());
-            (relays, had_own_audio, owned)
+            // The shutdown is over, and what is held by now is held in the other mode.
+            let late = !listed && service.stopping();
+            (relays, had_own_audio, owned, late)
         };
         session_end(self.client.mode(), &perms);
         {
@@ -1963,7 +1974,7 @@ impl Connection {
         let is_primary_owner = service.reg.lock().owns(id, PRIMARY_DISPLAY);
         let others_hold = service.clients().iter().any(|c| service.holds_input(c));
         let departing_authority =
-            service.holds_input(&self.client) && (is_primary_owner || !others_hold);
+            service.holds_input(&self.client) && (is_primary_owner || !others_hold) && !late;
         // Not before: who may type with a shared token follows from who is there.
         service.deps.places.leave(&self.page);
         // A cut (no close frame: an ingress retiring, the network) leaves the page to reconnect
@@ -2043,10 +2054,7 @@ impl Connection {
         };
         if nobody {
             info!(target: "ws", "Last client ({}) gone; stopping the capture pipelines.", self.client.remote);
-            service.stop_stats_collectors().await;
-            service.st.lock().capture_cursor = false;
-            service.st.lock().last_keyframe_request.clear();
-            service.shutdown_pipelines().await;
+            service.stop_for_nobody().await;
         }
         debug!(target: "ws", "Data WS handler for {} finished all cleanup.", self.client.remote);
     }
@@ -2110,6 +2118,10 @@ pub(crate) async fn teardown_if_unclaimed(
         reg.owners.remove(&display_id);
         reg.links.remove(&display_id);
     }
+    if service.stopping() {
+        // Seated as the service went down: the next run finds nothing of it.
+        return service.stop_for_nobody().await;
+    }
     service.drop_left_displays();
     service.deps.webcam.demand_sync(service.clone()).await;
     info!(target: "ws", "Client for '{display_id}' did not return within the grace period. Removing and triggering full display reconfiguration.");
@@ -2122,10 +2134,7 @@ pub(crate) async fn teardown_if_unclaimed(
         .await;
     if service.reg.lock().clients.is_empty() {
         info!(target: "ws", "Last client gone after the grace period. Tearing down singleton collectors and pipelines.");
-        service.stop_stats_collectors().await;
-        service.st.lock().capture_cursor = false;
-        service.st.lock().last_keyframe_request.clear();
-        service.shutdown_pipelines().await;
+        service.stop_for_nobody().await;
     }
 }
 
