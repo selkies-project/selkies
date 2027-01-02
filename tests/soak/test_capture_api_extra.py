@@ -19,6 +19,7 @@ Phase E:  pcmflux extras (silence gate, CBR, frame durations, half-rate,
           max_buffer_bytes + RED write_red round trip).
 """
 import base64
+import itertools
 import json
 import os
 import struct
@@ -427,7 +428,12 @@ def main() -> Results:
         cs = make_settings(w=1024, h=640)
         cs.keyframe_interval_s = 0.5
         cap.start_capture(fc, cs)
-        time.sleep(2.6)
+        # A scheduled key frame waits for the picture to change.
+        deadline = time.time() + 2.6
+        colors = itertools.cycle(("#aa3355", "#2244aa"))
+        while time.time() < deadline and fc.snap()["idr_nals"] < 2:
+            subprocess.run(["xsetroot", "-solid", next(colors)], check=True, capture_output=True)
+            time.sleep(0.1)
         active = cap.active_codec()
         cap.stop_capture()
         res.check("fields: keyframe_interval_s schedules periodic IDRs",
@@ -744,8 +750,12 @@ def main() -> Results:
 
 
 def selfpt(fd_ms: float) -> float:
-    """Poll deadline in seconds, scaled to the opus frame duration."""
-    return max(1.5, fd_ms / 1000.0 * 12)
+    """Poll deadline in seconds, scaled to the opus frame duration.
+
+    A PulseAudio null sink renders two seconds at a time while nothing asks it
+    for less, so the first capture after a pause gets its first frame that late.
+    """
+    return max(4.0, fd_ms / 1000.0 * 12)
 
 
 if __name__ == "__main__":
