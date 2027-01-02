@@ -315,21 +315,30 @@ fn found_on(path: &std::ffi::OsStr, name: &str) -> Option<std::path::PathBuf> {
 /// As for [`Library::new`].
 unsafe fn open_ffmpeg(name: &str) -> std::result::Result<Library, String> {
     #[cfg(windows)]
-    {
-        use libloading::os::windows::{
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
-        };
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let file = found_on(&path, name).ok_or("no folder on the PATH has it")?;
-        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        // SAFETY: the caller's.
-        unsafe { Library::load_with_flags(file, flags) }
-            .map(Into::into)
-            .map_err(|err| err.to_string())
+    // SAFETY: the caller's.
+    unsafe {
+        open_on(&std::env::var_os("PATH").unwrap_or_default(), name)
     }
     #[cfg(not(windows))]
     // SAFETY: the caller's.
     unsafe { Library::new(name) }.map_err(|err| err.to_string())
+}
+
+/// [`open_ffmpeg`] for a `PATH` of `path`.
+///
+/// # Safety
+/// As for [`Library::new`].
+#[cfg(windows)]
+unsafe fn open_on(path: &std::ffi::OsStr, name: &str) -> std::result::Result<Library, String> {
+    use libloading::os::windows::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
+    };
+    let file = found_on(path, name).ok_or("no folder on the PATH has it")?;
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    // SAFETY: the caller's.
+    unsafe { Library::load_with_flags(file, flags) }
+        .map(Into::into)
+        .map_err(|err| err.to_string())
 }
 
 unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
@@ -982,12 +991,16 @@ mod tests {
         let name = "selkies_client_planted.dll";
         let planted = std::env::current_exe().unwrap().with_file_name(name);
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        std::fs::copy(system.join("System32").join("version.dll"), &planted).unwrap();
+        let system = system.join("System32");
+        std::fs::copy(system.join("version.dll"), &planted).unwrap();
+        // Cargo puts the program's own folder on the PATH of a test, which a user's has not.
+        let path = system.as_os_str();
         // SAFETY: a library of the system's, which does nothing as it is loaded.
         unsafe {
-            assert!(open_system(name).is_err() && open_ffmpeg(name).is_err());
+            assert!(open_system(name).is_err() && open_on(path, name).is_err());
             drop(Library::new(name).expect("the ordinary search"));
             drop(open_system("version.dll").expect("the system's"));
+            drop(open_on(path, "version.dll").expect("one of a folder on the PATH"));
         }
         std::fs::remove_file(planted).unwrap();
     }
