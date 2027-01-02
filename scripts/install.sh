@@ -133,7 +133,9 @@ password() {
     file="${HOME}/.config/selkies/password"
     [ ! -s "${file}" ] || return 0
     mkdir -p "${HOME}/.config/selkies"
-    (umask 077 && od -An -N9 -tx1 /dev/urandom | tr -d ' \n' > "${file}")
+    # One that is there and empty keeps its rights, which may let others read it
+    (umask 077 && : >> "${file}") && chmod 600 "${file}"
+    od -An -N9 -tx1 /dev/urandom | tr -d ' \n' > "${file}"
 }
 
 # The paths with a tilde are shown to be typed, not used here.

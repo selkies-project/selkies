@@ -151,6 +151,18 @@ fn the_installer_takes_the_release_it_is_told() {
         !ok && calls.is_empty() && text.contains("release 1253b04 has no selkies-*-x86_64.rpm"),
         &text,
     );
+    let password = root.join("home/.config/selkies/password");
+    std::fs::write(&password, "").expect("an empty password");
+    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let (text, ok, _) = install(&root, None, "deb");
+    let (written, mode) = std::fs::metadata(&password)
+        .map(|file| (file.len(), file.permissions().mode() & 0o777))
+        .expect("the password");
+    checks.check(
+        "a password written over an empty file is for its user alone",
+        ok && written > 0 && mode == 0o600,
+        format!("{written} bytes, {mode:o} {text}"),
+    );
     std::fs::write(root.join("site/2.3.1/selkies-2.3.1-amd64.deb"), "another").expect("tamper");
     let (text, ok, calls) = install(&root, None, "deb");
     checks.check(
