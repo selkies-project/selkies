@@ -396,7 +396,7 @@ impl PrintQueue {
         std::fs::rename(&staged_ppd, &target_ppd)?;
         let root = self.root.display();
         let files_conf = format!(
-            "ServerRoot {root}\nServerBin {root}/bin\nDataDir {}\nStateDir {root}/state\nCacheDir {root}/cache\nRequestRoot {root}/spool\nTempDir {root}/tmp\nLogFileGroup {}\nAccessLog {root}/access.log\nPageLog {root}/page.log\nErrorLog {root}/error.log\n",
+            "ServerRoot {root}\nServerBin {root}/bin\nDataDir {}\nStateDir {root}/state\nCacheDir {root}/cache\nRequestRoot {root}/spool\nTempDir {root}/tmp\nLogFileGroup {}\nAccessLog {root}/access.log\nPageLog {root}/page.log\nErrorLog {root}/error.log\nPrintcap {root}/printcap\n",
             data_dir.display(),
             nix::unistd::getgid().as_raw()
         );
@@ -738,6 +738,11 @@ mod tests {
         assert!(root.join("ppd/Selkies.ppd").is_file());
         let conf = std::fs::read_to_string(root.join("printers.conf")).unwrap();
         assert!(conf.contains("<DefaultPrinter Selkies>\nInfo Selkies printer\n"));
+        let conf = std::fs::read_to_string(root.join("cups-files.conf")).unwrap();
+        assert!(
+            conf.contains(&format!("\nPrintcap {}/printcap\n", root.display())),
+            "the host's own /etc/printcap is not this queue's to write"
+        );
 
         let mut custom_q = PrintQueue::with_root(spool.clone(), root.clone()).with_name("Local #1");
         custom_q.prepare(&server_bin, &data_dir).unwrap();
