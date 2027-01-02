@@ -13,6 +13,7 @@ pub mod player;
 pub mod resample;
 mod ring;
 pub mod speakers;
+pub mod speaking;
 
 pub use ear::Ear;
 pub use opus::{
@@ -23,3 +24,4 @@ pub use opus::{
 pub use player::{Player, PlayerStats, SoundPath};
 pub use resample::Resampler;
 pub use speakers::{Order, Speakers};
+pub use speaking::Speaking;
