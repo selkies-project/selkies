@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use image_webp::vp8::Vp8Decoder;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::decode::color::{Colors, PlaneLayout, Planes};
 use crate::decode::{AutoVideoDecoder, Tier, VideoDecoder as _, hardware, read_key_frame};
@@ -41,7 +41,7 @@ const WAIT: usize = 8;
 const MOST: usize = 64;
 /// The largest picture in pixels. Rooms have 240x180, and what a stranger sends may be any size.
 const LARGEST: u32 = 640 * 480;
-/// How long a decoder stays after its camera's last picture.
+/// How long a decoder stays after the last picture of a camera that is still looked at.
 const IDLE: Duration = Duration::from_secs(20);
 
 /// Somebody's picture, as straight RGBA.
@@ -145,6 +145,9 @@ impl Faces {
         if waits.seen != who {
             waits.cameras.retain(|person, _| who.contains(person));
             waits.seen = who;
+            drop(waits);
+            // For the decoders of those that are gone.
+            self.0.more.notify_one();
         }
     }
 
@@ -164,6 +167,11 @@ impl Drop for Faces {
 
 /// Decodes until the room is left.
 fn work(shared: &Shared, tells: &dyn Fn()) {
+    work_with(shared, tells, &|_| {});
+}
+
+/// The same, which says how many decoders there are whenever it waits for a picture.
+fn work_with(shared: &Shared, tells: &dyn Fn(), holds: &dyn Fn(usize)) {
     let mut eyes: BTreeMap<u64, Eye> = BTreeMap::new();
     let mut last = 0;
     loop {
@@ -172,12 +180,22 @@ fn work(shared: &Shared, tells: &dyn Fn()) {
             if waits.is_over {
                 return;
             }
+            // A camera that comes back begins with a key frame, which needs no decoder from before. One
+            // takes its time to end, which the connection does not wait for.
+            let gone: Vec<u64> = eyes.keys().copied().collect();
+            let gone = gone.iter().filter(|who| !waits.cameras.contains_key(who));
+            let gone: Vec<Eye> = gone.filter_map(|who| eyes.remove(who)).collect();
+            if !gone.is_empty() {
+                MutexGuard::unlocked(&mut waits, || drop(gone));
+                continue;
+            }
             // Each in its turn.
             let busy = waits.cameras.iter_mut();
             let busy = busy.filter(|(_, camera)| !camera.pictures.is_empty());
             if let Some((who, camera)) = busy.min_by_key(|(who, _)| (**who <= last, **who)) {
                 break (*who, std::mem::take(&mut camera.pictures));
             }
+            holds(eyes.len());
             if eyes.is_empty() {
                 shared.more.wait(&mut waits);
             } else if shared.more.wait_for(&mut waits, IDLE).timed_out() {
@@ -236,6 +254,9 @@ impl Eye {
 
     fn see(&mut self, key: bool, picture: Bytes) -> Result<Option<Face>> {
         self.used = Instant::now();
+        // What the picture says of itself counts, as it does for a decoder, and not what its sender does:
+        // it is a key frame where its first bit is not set.
+        let key = key || picture.first().is_some_and(|first| first & 1 == 0);
         if key {
             let head = read_key_frame(VideoCodec::Vp8, &picture);
             let head = head.ok_or_else(|| ClientCoreError::Codec("no key frame".to_owned()))?;
@@ -310,6 +331,7 @@ fn still(picture: &[u8]) -> Result<Face> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use super::*;
@@ -322,10 +344,7 @@ mod tests {
         let mut eye = Eye::new();
         eye.decoder = AutoVideoDecoder::on(Vec::new());
         let key = Bytes::from_static(KEY);
-        let alone = eye
-            .see(true, key.clone())
-            .expect("shown")
-            .expect("a picture");
+        let alone = eye.see(true, key).expect("shown").expect("a picture");
         assert!(eye.is_still);
         assert_eq!(alone.pixels.len() as u32, alone.width * alone.height * 4);
         assert!(
@@ -336,7 +355,9 @@ mod tests {
                 .iter()
                 .all(|pixel| pixel[3] == 255)
         );
-        assert_eq!(eye.see(false, key).expect("left out"), None);
+        let mut later = KEY.to_vec();
+        later[0] |= 1;
+        assert_eq!(eye.see(false, later.into()).expect("left out"), None);
         // Whatever decodes the format here shows the same.
         if let Ok(Some(face)) = Eye::new().see(true, Bytes::from_static(KEY)) {
             let far = face.pixels.iter().zip(&alone.pixels);
@@ -357,6 +378,57 @@ mod tests {
             let shown = eye.see(true, Bytes::copy_from_slice(bytes));
             assert!(shown.is_err() || bytes.len() == 40, "{} bytes", bytes.len());
         }
+    }
+
+    #[test]
+    fn a_large_picture_is_refused_whatever_its_sender_calls_it() {
+        let mut large = KEY.to_vec();
+        large[6..10].copy_from_slice(&[0x00, 0x10, 0x00, 0x10]);
+        let mut eye = Eye::new();
+        let _ = eye.see(true, Bytes::from_static(KEY)).expect("a small one");
+        let refused = eye.see(false, Bytes::from(large));
+        let why = refused.expect_err("4096x4096").to_string();
+        assert!(why.contains("too large"), "{why}");
+    }
+
+    #[test]
+    fn the_decoder_of_a_camera_that_is_gone_goes_while_others_stay() {
+        let shared = Arc::<Shared>::default();
+        let (at_work, counted) = (Arc::clone(&shared), Arc::new(AtomicUsize::new(0)));
+        let count = Arc::clone(&counted);
+        let thread = std::thread::spawn(move || {
+            work_with(&at_work, &|| {}, &|eyes| {
+                count.store(eyes, Ordering::SeqCst)
+            });
+        });
+        let faces = Faces(shared);
+        let lens = faces.lens();
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !is() {
+                assert!(begun.elapsed() < Duration::from_secs(20), "never: {what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for guest in 2..12 {
+            faces.watch(BTreeSet::from([1, guest]));
+            lens.put(1, true, KEY);
+            lens.put(guest, true, KEY);
+            let mut seen = BTreeSet::new();
+            let begun = Instant::now();
+            while seen.len() < 2 {
+                seen.extend(faces.take().into_keys());
+                assert!(begun.elapsed() < Duration::from_secs(20), "{seen:?}");
+            }
+        }
+        faces.watch(BTreeSet::from([1]));
+        until("one decoder is left", &|| {
+            counted.load(Ordering::SeqCst) == 1
+        });
+        faces.watch(BTreeSet::new());
+        until("and then none", &|| counted.load(Ordering::SeqCst) == 0);
+        drop(faces);
+        thread.join().expect("it ends with the room");
     }
 
     #[test]

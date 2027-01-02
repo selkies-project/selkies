@@ -39,6 +39,13 @@ const PAUSE: Duration = Duration::from_millis(200);
 const PLAIN_RATE: u32 = 16_000;
 /// The voices that are heard at once at most.
 const MOST: usize = 64;
+/// How much faster than they speak somebody's sound may come, and how much of it at once after a path
+/// that stood still. What is beyond that nobody hears, and each packet takes its time to decode, which
+/// a few bytes of Opus can ask much of.
+const FASTER: i64 = 2;
+const AT_ONCE: i64 = OPUS_SAMPLE_RATE as i64;
+/// The samples a packet counts for at least: 5 ms.
+const LEAST: usize = OPUS_FRAME_SAMPLES_20MS / 4;
 
 /// What a packet of somebody's holds, in one channel.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +91,9 @@ struct Person {
     /// Up to when [`Speaking`] has heard them, or their silence.
     until: Instant,
     came: Option<Instant>,
+    /// The samples of theirs that may still come, as of the last packet: below zero by as much of that
+    /// one as was too many.
+    may_come: i64,
     pipe: Arc<Pipe>,
 }
 
@@ -97,6 +107,7 @@ impl Person {
             speaking: Speaking::default(),
             until: now,
             came: None,
+            may_come: AT_ONCE,
             pipe: Arc::new(pipe),
         })
     }
@@ -150,12 +161,22 @@ impl Voices {
         let Some(person) = people.there.get_mut(&who) else {
             return false;
         };
+        let since = person.came.map_or(Duration::ZERO, |came| now - came);
+        person.came = Some(now);
+        // More than a few seconds make no difference.
+        let since_then = since.min(Duration::from_secs(10)).as_micros() as i64;
+        let spoken = since_then * i64::from(OPUS_SAMPLE_RATE) / 1_000_000;
+        person.may_come = (person.may_come + spoken * FASTER).min(AT_ONCE);
+        if person.may_come <= 0 {
+            return false;
+        }
         let pcm = &mut people.pcm;
-        let Some(count) = person.decode(said, pcm).filter(|count| *count > 0) else {
+        let count = person.decode(said, pcm);
+        person.may_come -= count.unwrap_or(0).max(LEAST) as i64;
+        let Some(count) = count.filter(|count| *count > 0) else {
             return false;
         };
-        let pause = person.came.is_some_and(|came| now - came >= PAUSE);
-        person.came = Some(now);
+        let pause = since >= PAUSE;
         if pause {
             person.pipe.tell(Word::Empty(SoundPath::Starved, true), &[]);
         }
@@ -405,5 +426,36 @@ mod tests {
         });
         let stats = voices.0.pipes.lock()[0].play(|player| player.expect("one").stats());
         assert_eq!(stats.reserve, 10, "{stats:?}");
+    }
+
+    #[test]
+    fn sound_that_comes_faster_than_anybody_speaks_is_let_go() {
+        // Two bytes that stand for 120 ms.
+        let flood = [0x0b, 0x06];
+        let voices = Voices::default();
+        voices.keep(BTreeSet::from([1, 2]));
+        let start = Instant::now();
+        let left = |who: u64| voices.0.people.lock().there[&who].may_come;
+        let mut decoded = 0;
+        for n in 0..5_000u32 {
+            let now = start + Duration::from_micros(200) * n;
+            let before = voices.0.people.lock().there.get(&1).map(|one| one.may_come);
+            voices.hear(1, Said::Opus(&flood), now);
+            decoded += usize::from(before.is_none_or(|before| left(1) < before));
+        }
+        // In this one second: the one at once, and two of sound.
+        assert!(
+            (20..=27).contains(&decoded),
+            "{decoded} of 5000 were decoded"
+        );
+        let mut coder = OpusMicEncoder::new_48k_mono(32_000).expect("an encoder");
+        let packet = coder.encode_f32_to_bytes(&tone(500.0, 0, 960, 48_000));
+        let packet = packet.expect("a packet");
+        // Two seconds as they are spoken, a pause of the path, and what it held, all at once.
+        let held = (0..40).map(|_| 140);
+        for turn in (0..100).chain(held) {
+            voices.hear(2, Said::Opus(&packet), start + PACKET * turn);
+            assert!(left(2) > 0, "{turn}: nothing of a voice is lost");
+        }
     }
 }
