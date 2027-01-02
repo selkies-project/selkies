@@ -5,13 +5,13 @@ description: The problem Selkies solves, where it came from, and the decisions b
 
 **If you simply want to get this project running and do not like reading long text, head to [Getting Started](start.md).**
 
-Have you ever wondered why Windows has Parsec, and Linux does not? Have you ever wanted to obtain full frame on interactive 3D OpenGL/Vulkan/Wine-Direct3D applications or Linux/Wine video games, without relying on proprietary installers or seated server licenses, from the convenience of your web browser that you enjoyed from noVNC or Apache Guacamole? Do you have a web server, reverse proxy, or load balancer in your infrastructure that a web application deployment must pass through?
+Have you ever wanted to obtain full frame on interactive 3D OpenGL/Vulkan/Wine-Direct3D applications or Linux/Wine video games from the convenience of your web browser, without relying on proprietary installers or seated server licenses? Do you have a web server, reverse proxy, or load balancer in your infrastructure that a web application deployment must pass through?
 
-Have you ever wondered if Parsec, Moonlight + Sunshine, or Steam Remote Play could be exposed over an HTML5 web browser interface without the need to open as many ports? Or ever wondered how GeForce Now or Xbox Cloud Gaming delivered fluid streams in Google Chrome with WebRTC?
+Have you ever wondered if a whole desktop could stream as fluidly as a cloud game, through a single open port, with nothing to install on the machine you sit at?
 
 None of these capabilities have to be behind proprietary walls, the community can build one!
 
-**Moonlight, Google Stadia, or GeForce NOW in noVNC form factor for Linux X11 and Wayland, in any HTML5 web interface you wish to embed inside, with at least 60 frames per second on Full HD resolution.**
+**The smoothness of cloud gaming in a web page: your Linux X11 or Wayland desktop in any HTML5 web interface you wish to embed it in, with at least 60 frames per second on Full HD resolution.**
 
 Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebTransport (experimental) and WebRTC as opt-in transports.
 
@@ -27,7 +27,7 @@ The first step of a user working in a clustered computing environment always ten
 
 However, because RFB, the protocol for VNC, is based on a 30-year-old protocol, several pitfalls exist, like the Tight encoding format, combining "rectangle, palette and gradient filling with zlib and JPEG" being adequate for partial screen refresh, but not fullscreen refresh and 3D graphics. Several alternative solutions exist for Linux that support video codecs including H.264, and even software encoding on video delivers better performance and efficiency with recent hardware.
 
-Although, such solutions are currently primarily proprietary, requiring license servers and license seats integrated into the infrastructure, and having major issues integrating into reproducible environments such as virtual machine snapshots or containers. Due to using closed-source installer packages for these proprietary solutions, the flexibility to deploy on various niche environments, such as for embedded devices or exotic CPU architectures, also suffers. Other open-source solutions available such as RustDesk are meant for TeamViewer-like remote user support, not for large-scale client-server deployments in the cloud or in clusters.
+Although, such solutions are currently primarily proprietary, requiring license servers and license seats integrated into the infrastructure, and having major issues integrating into reproducible environments such as virtual machine snapshots or containers. Due to using closed-source installer packages for these proprietary solutions, the flexibility to deploy on various niche environments, such as for embedded devices or exotic CPU architectures, also suffers. Open-source solutions made for helping a remote user at their own computer do not fit large-scale client-server deployments in the cloud or in clusters either.
 
 ## Design
 
@@ -45,9 +45,9 @@ Its client is a web page, so any operating system with a recent web browser work
 
 Either the built-in HTTP basic authentication feature of Selkies or any HTTP web server/reverse proxy may provide protection to the web interface.
 
-Compared to many remote desktop or game streaming applications requiring multiple ports open to stream your desktop across the internet, Selkies only requires one HTTP web server or reverse proxy which supports WebSocket, or a single TCP port from the server. This allows many existing infrastructure previously utilizing noVNC to switch to Selkies without changing other components of the infrastructure.
+To stream your desktop across the internet, Selkies only requires one HTTP web server or reverse proxy which supports WebSocket, or a single TCP port from the server. An existing infrastructure that already serves VNC to browsers in this way can switch to Selkies without changing its other components.
 
-The Moonlight/GameStream protocol that Sunshine and Wolf implement is far more involved than it needs to be: six TCP and UDP ports, a bespoke PIN and certificate pairing handshake, RTSP setup, and separately encrypted control, video and audio channels, inherited from NVIDIA's proprietary GameStream ([Wolf's protocol notes](https://games-on-whales.github.io/wolf/stable/protocols/index.html)). By default, Selkies carries the same media, input and control through a single HTTPS port. The experimental WebTransport (QUIC) mode also has what makes Moonlight fast, video over UDP with forward error correction, and still needs one port number alone, such as 443 for both TCP and UDP. It sends again what the correction does not cover, and keeps the bitrate to what the connection carries. Chrome, Edge, Firefox, and the experimental [native client](client.md) can use it; where UDP does not get through, and in Safari, the session runs over the WebSocket.
+By default, Selkies carries video, audio, input, and control through a single HTTPS port, so that one certificate, one login, and one firewall rule cover all of them. The experimental WebTransport (QUIC) mode sends video over UDP with forward error correction, which makes up for lost packets without waiting for them to be sent again, and still needs one port number alone, such as 443 for both TCP and UDP. It sends again what the correction does not cover, and keeps the bitrate to what the connection carries. Chrome, Edge, Firefox, and the experimental [native client](client.md) can use it; where UDP does not get through, and in Safari, the session runs over the WebSocket.
 
 The default WebSocket transport needs only a single TCP port. If you opt into the WebRTC transport, a dedicated STUN/TURN server for NAT traversal and traffic relaying can be flexibly configured within any location at or between the server and the client.
 
@@ -77,6 +77,6 @@ Therefore, Selkies is meant from the start to be a community-built project, wher
 
 The server is [`axum`](https://github.com/tokio-rs/axum) on [`hyper`](https://hyper.rs) and `tokio`: authentication, file routes, and the sockets of every transport compose as one Tower service, hyper's own connections keep custom TLS, Unix-socket listeners, and WebSocket upgrades, and encoded frames go out as shared `Bytes` without a copy. WebTransport runs on [`quinn`](https://github.com/quinn-rs/quinn), with the HTTP/3 session from `web-transport-proto`, and hands its messages to the same code as the WebSocket.
 
-For WebRTC, `selkies-rtc` is built on the sans-IO [webrtc-rs](https://github.com/webrtc-rs/rtc) crates rather than on Google's libwebrtc, because Selkies controls what libwebrtc keeps to itself: its own FEC and pacing, per-peer reference-frame invalidation, and sending encoded Opus (with RED), camera and microphone streams without transcoding. Bindings such as [LiveKit's](https://github.com/livekit/rust-sdks) accept pre-encoded video, but the rest would need a maintained C++ fork and a C++ toolchain on every release target.
+For WebRTC, `selkies-rtc` is built on the sans-IO [webrtc-rs](https://github.com/webrtc-rs/rtc) crates rather than on Google's libwebrtc, because Selkies controls what libwebrtc keeps to itself: its own FEC and pacing, per-peer reference-frame invalidation, and sending encoded Opus (with RED), camera and microphone streams without transcoding. There are Rust bindings of it that accept pre-encoded video, but the rest would need a maintained C++ fork and a C++ toolchain on every release target.
 
 **Head to [Getting Started](start.md) to deploy your own instance.**
