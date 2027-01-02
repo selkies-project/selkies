@@ -519,8 +519,11 @@ pub struct Manager {
     agent_replayed: Option<Replayed>,
     /// Last published `on_agent_screen` state per managed X11 window.
     client_agent_flags: HashMap<Window, bool>,
-    /// Last applied `XISetClientPointer` master device per X11 connection (`resource_id_base`).
-    client_ptr_by_conn: HashMap<u32, u16>,
+    /// Last applied `XISetClientPointer` master device per X11 connection (`resource_id_base`), and
+    /// whether the connection had a window on the agent screen then. Computer Use gives a program
+    /// it clicks the agent's pointer too, so each is applied anew as the latter changes and after
+    /// every click of the agent ([`Manager::recheck_client_pointer`]).
+    client_ptr_by_conn: HashMap<u32, (u16, bool)>,
 }
 
 /// Start the manager on `display`, with the session environment programs are started in and
@@ -1032,6 +1035,7 @@ impl Manager {
         self.adopt_existing();
         self.refresh_agent_pinned_window();
         self.sync_agent_state();
+        self.end_left_agent_seat();
         let fd = self.conn.stream().as_raw_fd();
         let mut next_shell = Instant::now();
         while self.running.load(Ordering::Relaxed) {
@@ -1456,7 +1460,7 @@ impl Manager {
         }
         if prev_ptr != self.agent_master_ptr {
             if let Some(old_ptr) = prev_ptr {
-                self.client_ptr_by_conn.retain(|_, &mut p| p != old_ptr);
+                self.client_ptr_by_conn.retain(|_, &mut (p, _)| p != old_ptr);
             }
             if self.agent_master_ptr.is_some() {
                 self.sync_agent_state();
@@ -1510,17 +1514,38 @@ impl Manager {
             let prev = self.client_ptr_by_conn.get(&key).copied();
             if any_seat0 {
                 // A connection without a window is forgotten, yet keeps the agent's pointer.
-                if prev.map_or(self.agent_master_ptr.is_some(), |p| p != self.core_master_ptr) {
+                let now = (self.core_master_ptr, any_agent);
+                if prev.map_or(self.agent_master_ptr.is_some(), |p| p != now) {
                     self.set_client_pointer(sample_win, self.core_master_ptr);
                 }
-                self.client_ptr_by_conn.insert(key, self.core_master_ptr);
+                self.client_ptr_by_conn.insert(key, now);
             } else if any_agent
                 && let Some(agent_ptr) = self.agent_master_ptr
-                && prev != Some(agent_ptr)
+                && prev != Some((agent_ptr, true))
             {
                 self.set_client_pointer(sample_win, agent_ptr);
-                self.client_ptr_by_conn.insert(key, agent_ptr);
+                self.client_ptr_by_conn.insert(key, (agent_ptr, true));
             }
+        }
+    }
+
+    /// Have the next sync apply the pointer of `window`'s connection again: the agent clicked
+    /// there, and a program that has a window with the user too keeps the user's pointer.
+    fn recheck_client_pointer(&mut self, window: Window) {
+        let key = self.client_conn_key(window);
+        self.client_ptr_by_conn.remove(&key);
+    }
+
+    /// Give every program the user's pointer where an `"Agent"` seat is left of a former server
+    /// and this one has no agent screen.
+    fn end_left_agent_seat(&mut self) {
+        if self.agent_screen_px.is_some() {
+            return;
+        }
+        self.sync_agent_mpx_devices(false);
+        if self.agent_master_ptr.is_some() {
+            self.sync_client_pointers();
+            self.client_ptr_by_conn.clear();
         }
     }
 
@@ -1568,7 +1593,7 @@ impl Manager {
                 && self
                     .client_ptr_by_conn
                     .values()
-                    .any(|&p| p != self.core_master_ptr)
+                    .any(|&(p, _)| p != self.core_master_ptr)
             {
                 self.sync_client_pointers();
             }
@@ -3190,6 +3215,9 @@ impl Manager {
                 if seat == crate::core::PointerSeat::Agent
                     && let Some(id) = agent_win
                 {
+                    if let Some(&window) = self.by_id.get(&id) {
+                        self.recheck_client_pointer(window);
+                    }
                     let mut cmds = Vec::new();
                     self.engine.focus_agent_from_x11(id, true, &mut cmds);
                     self.apply_and_sync(cmds);

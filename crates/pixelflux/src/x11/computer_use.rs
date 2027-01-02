@@ -39,15 +39,15 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 
-pub use super::mpx_seat::set_agent_screen_rect;
 use super::mpx_seat::{
-    CORE_MASTER_POINTER_ID, DEFAULT_MPX_SEAT_NAME, MpxSeatDevices, SeatTarget, ServerGrabGuard,
-    clamp_i16, client_window_under_pointer, host_agent_screen, is_same_or_descendant,
-    is_valid_agent_focus_window, negotiate_mpx_seat, point_in_rect, probe_existing_mpx_seat,
-    read_agent_screen_rect, read_validated_agent_seat_state, reconcile_in_process_seat_state,
-    resolve_mpx_seat_switch, select_mpx_seat_name, warp_mpx_pointer, with_in_process_seat_state,
-    write_agent_seat_state,
+    CORE_MASTER_POINTER_ID, DEFAULT_MPX_SEAT_NAME, MPX_SEAT_ENV, MpxSeatDevices, SeatTarget,
+    ServerGrabGuard, clamp_i16, client_window_under_pointer, host_agent_screen,
+    is_same_or_descendant, is_valid_agent_focus_window, negotiate_mpx_seat, point_in_rect,
+    probe_existing_mpx_seat, read_agent_screen_rect, read_validated_agent_seat_state,
+    reconcile_in_process_seat_state, resolve_mpx_seat_switch, select_mpx_seat_name,
+    warp_mpx_pointer, with_in_process_seat_state, write_agent_seat_state,
 };
+pub use super::mpx_seat::{agent_seat_off, set_agent_screen_rect};
 use crate::computer_use::{CuBackend, CuButton, encode_png_rgba};
 
 /// One wheel "click" of scroll per unit of CU `scroll_amount`, capped so a hostile amount
@@ -217,7 +217,7 @@ impl CuX11Backend {
     /// injection). XFixes is optional and only gates cursor compositing in screenshots.
     pub fn connect() -> Result<Self, String> {
         ensure_x11_change_watcher();
-        let env_seat = std::env::var("PIXELFLUX_MPX_SEAT").ok();
+        let env_seat = std::env::var(MPX_SEAT_ENV).ok();
         Self::connect_with_env(None, env_seat.as_deref())
     }
 

@@ -118,9 +118,19 @@ pub fn shown_apart(on: bool) -> bool {
     }
 }
 
+/// The agent screen the window manager keeps a seat of its own for: none where the seat is turned
+/// off, as the agent's keys are the user's then and have to follow the one focus.
+fn agent_screen_with_seat(
+    rect: Option<pixelflux::wm::Rect>,
+    seat_off: bool,
+) -> Option<pixelflux::wm::Rect> {
+    rect.filter(|_| !seat_off)
+}
+
 /// Push the active X11 agent-screen pixel rectangle in-process to the window manager without
 /// blocking on an X server grab.
 pub fn notify_agent_screen(rect: Option<pixelflux::wm::Rect>) -> bool {
+    let rect = agent_screen_with_seat(rect, pixelflux::x11::computer_use::agent_seat_off());
     match backend() {
         Some((false, Some(remote))) => remote.notify_agent_screen(rect),
         _ => false,
@@ -417,7 +427,9 @@ pub fn start(is_wayland: bool) {
         };
         match selkies_wm::x11::spawn(&display, env.clone(), control.clone()) {
             Ok(handle) => {
-                let _ = handle.remote().set_agent_screen(initial_agent_rect);
+                let seat_off = pixelflux::x11::computer_use::agent_seat_off();
+                let rect = agent_screen_with_seat(initial_agent_rect, seat_off);
+                let _ = handle.remote().set_agent_screen(rect);
                 info!(target: "wm", "window manager on {display}{}", mode_words(&control));
                 let known = env.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 publish_session_env(&known);
@@ -545,6 +557,13 @@ mod tests {
     use selkies_wm::session::SessionEnv;
 
     use crate::session_screens::testing::{Owned, Scratch, isolated, run_isolated};
+
+    #[test]
+    fn a_seat_turned_off_leaves_the_manager_without_an_agent_screen() {
+        let rect = Some(pixelflux::wm::Rect::new(7688, 0, 1280, 800));
+        assert_eq!(super::agent_screen_with_seat(rect, false), rect);
+        assert_eq!(super::agent_screen_with_seat(rect, true), None);
+    }
 
     /// Waits up to five seconds for `check` to hold, the appearance looking at its configuration
     /// once a second.

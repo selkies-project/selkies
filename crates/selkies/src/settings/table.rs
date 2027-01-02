@@ -2263,7 +2263,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "agent_screen",
         kind: Kind::Str,
         default: "",
-        help: "Size WxH (e.g. \"1920x1080\", rounded down to even) of a screen beside the user's own that no page is sent, for programs a script puts there. It stays as it is when the browser is resized. X11 alone, on an X server that can add an output, as the images' can. Computer Use works on it with a pointer and a keyboard of its own, which stay on the X server once made: from then on Chromium and Electron before 160 take no keys from the user. It takes the place of one display of max_displays. Empty (default) makes none.",
+        help: "Size WxH (e.g. \"1920x1080\", rounded down to even) of a screen beside the user's own that no page is sent, for programs a script puts there. It stays as it is when the browser is resized. X11 alone, on an X server that can add an output, as the images' can. Computer Use works on it with a pointer and a keyboard of its own, which stay on the X server once made: from then on Chromium and Electron before 160 take no keys from the user. An open menu of Chrome or of a Qt program there holds the user's pointer too, until it is closed. Under --wm, the title bar's menu sends a window there, and the window list brings it back. It takes the place of one display of max_displays. Empty (default) makes none.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

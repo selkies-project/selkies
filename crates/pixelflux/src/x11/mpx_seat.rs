@@ -121,6 +121,15 @@ pub(crate) enum MpxSeatSwitch {
     Off,
 }
 
+/// The environment variable that chooses whether Computer Use has a seat of its own.
+pub(crate) const MPX_SEAT_ENV: &str = "PIXELFLUX_MPX_SEAT";
+
+/// Whether `PIXELFLUX_MPX_SEAT` turns the agent's seat off, so that Computer Use acts with the
+/// user's pointer and keyboard on the agent screen too.
+pub fn agent_seat_off() -> bool {
+    resolve_mpx_seat_switch(std::env::var(MPX_SEAT_ENV).ok().as_deref()) == MpxSeatSwitch::Off
+}
+
 /// Parse `PIXELFLUX_MPX_SEAT` (`auto` | `on` | `off`, also accepting `1`/`true` -> `on`
 /// and `0`/`false`/`none` -> `off`; default `auto`).
 pub(crate) fn resolve_mpx_seat_switch(env_seat: Option<&str>) -> MpxSeatSwitch {

@@ -1154,10 +1154,9 @@ fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
     manager.stop();
 }
 
-fn spawn_mpx_test_session() -> Option<(Xvfb, String, TestClient, selkies_wm::x11::ManagerHandle, u16, u16)> {
-    let (server, display) = start_xvfb()?;
-    let client = TestClient::connect(&display);
-    let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(&display))));
+/// The manager on `display`, running.
+fn spawn_manager(display: &str, client: &TestClient) -> selkies_wm::x11::ManagerHandle {
+    let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(display))));
     let control = SessionControl::new(SessionPolicy {
         desktop: false,
         locked: true,
@@ -1168,7 +1167,7 @@ fn spawn_mpx_test_session() -> Option<(Xvfb, String, TestClient, selkies_wm::x11
         shell: String::new(),
         wm: Policy::default(),
     });
-    let manager = selkies_wm::x11::spawn(&display, env, control).expect("spawn wm");
+    let manager = selkies_wm::x11::spawn(display, env, control).expect("spawn wm");
     assert!(
         client.until(Duration::from_secs(5), |c| {
             c.conn
@@ -1186,16 +1185,11 @@ fn spawn_mpx_test_session() -> Option<(Xvfb, String, TestClient, selkies_wm::x11
         }),
         "manager started"
     );
-    client
-        .conn
-        .change_property32(
-            PropMode::REPLACE,
-            client.root,
-            client.atoms._SELKIES_AGENT_SCREEN,
-            AtomEnum::CARDINAL,
-            &[1928u32, 1088, 1920, 1080],
-        )
-        .expect("set _SELKIES_AGENT_SCREEN");
+    manager
+}
+
+/// Make the `Agent` masters.
+fn add_agent_seat(client: &TestClient) {
     let add_master = xinput::HierarchyChange {
         len: 4,
         data: xinput::HierarchyChangeData::AddMaster(xinput::HierarchyChangeDataAddMaster {
@@ -1214,6 +1208,23 @@ fn spawn_mpx_test_session() -> Option<(Xvfb, String, TestClient, selkies_wm::x11
         let d = c.mpx_devices();
         d.agent_ptr.is_some() && d.agent_kbd.is_some()
     }));
+}
+
+fn spawn_mpx_test_session() -> Option<(Xvfb, String, TestClient, selkies_wm::x11::ManagerHandle, u16, u16)> {
+    let (server, display) = start_xvfb()?;
+    let client = TestClient::connect(&display);
+    let manager = spawn_manager(&display, &client);
+    client
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            client.root,
+            client.atoms._SELKIES_AGENT_SCREEN,
+            AtomEnum::CARDINAL,
+            &[1928u32, 1088, 1920, 1080],
+        )
+        .expect("set _SELKIES_AGENT_SCREEN");
+    add_agent_seat(&client);
     let mpx = client.mpx_devices();
     Some((
         server,
@@ -1853,5 +1864,63 @@ fn a_drag_an_agents_program_asks_for_leaves_the_users_pointer() {
         (ax, ay),
         "the user's pointer drags the agent's window"
     );
+    manager.stop();
+}
+
+/// Computer Use gives the program it clicks the agent's pointer; one with a window on each screen
+/// is the user's too.
+#[test]
+fn a_program_with_a_window_on_each_screen_keeps_the_users_pointer() {
+    let Some((_server, display, client, manager, agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (_user_win, program, agent_win) = two_windows(&client, &display, agent_kbd);
+    let users = program.create_window("Users", Some((500, 300)), 300, 200, Some(3003), None);
+    program.map_window(users);
+    let has_pointer = |device: u16| {
+        client.until(Duration::from_secs(3), |c| {
+            let _ = program.pump();
+            c.client_list().contains(&users) && c.client_pointer(users) == Some((true, device))
+        })
+    };
+    assert!(has_pointer(2), "a window with the user");
+
+    let give_agents = || {
+        let cookie = client.conn.xinput_xi_set_client_pointer(agent_win, agent_ptr);
+        cookie.unwrap().check().unwrap();
+        assert!(has_pointer(agent_ptr));
+    };
+    let agent = AgentInput::new(&display, &client, agent_ptr);
+    let (x, y, _, _) = client.root_origin(agent_win);
+    agent.motion(x + 100, y + 100);
+    give_agents();
+    agent.button(1, true);
+    agent.button(1, false);
+    assert!(has_pointer(2), "after a click of the agent");
+
+    give_agents();
+    program.conn.destroy_window(agent_win).unwrap();
+    program.conn.flush().unwrap();
+    assert!(has_pointer(2), "after the agent's window closed");
+    manager.stop();
+}
+
+/// The seat stays on the X server when its session ends, and so does the pointer of its programs.
+#[test]
+fn a_seat_left_behind_gives_its_programs_back_where_there_is_no_agent_screen() {
+    let Some((_server, display)) = start_xvfb() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let client = TestClient::connect(&display);
+    add_agent_seat(&client);
+    let agent_ptr = client.mpx_devices().agent_ptr.unwrap();
+    let left = client.create_window("Left", Some((300, 200)), 400, 300, Some(1001), None);
+    client.conn.map_window(left).unwrap().check().unwrap();
+    let cookie = client.conn.xinput_xi_set_client_pointer(left, agent_ptr);
+    cookie.unwrap().check().unwrap();
+    let manager = spawn_manager(&display, &client);
+    assert!(client.until(Duration::from_secs(3), |c| {
+        c.client_list().contains(&left) && c.client_pointer(left) == Some((true, 2))
+    }));
     manager.stop();
 }

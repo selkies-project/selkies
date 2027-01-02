@@ -311,6 +311,9 @@ struct Win {
     by_show_desktop: bool,
     /// Parked on the headless agent screen (`Seat 1`), isolated from Seat 0 focus and taskbar.
     on_agent_screen: bool,
+    /// The size a window too large for the agent screen was given there, and its own, which it
+    /// gets back with the user unless it was resized meanwhile.
+    fitted_to_agent: Option<(Size, Size)>,
 }
 
 impl Win {
@@ -1578,6 +1581,7 @@ impl Engine {
             layer_rule: rule.as_ref().and_then(|r| r.layer),
             by_show_desktop: false,
             on_agent_screen: on_agent,
+            fitted_to_agent: None,
             info,
         };
         let wants_minimized =
@@ -3739,7 +3743,12 @@ impl Engine {
             let extents = self.extents_of(id);
             let old_frame = self.windows[&id].rect.grown(extents);
             let target_frame = Self::relative_clamp_frame(old_frame, old_area, agent_area, extents);
-            self.set_rect(id, grab::client_of(target_frame, extents));
+            let (own, fitted) = (self.windows[&id].rect, grab::client_of(target_frame, extents));
+            self.set_rect(id, fitted);
+            if let Some(win) = self.windows.get_mut(&id) {
+                let size = |r: Rect| Size { w: r.w, h: r.h };
+                win.fitted_to_agent = (size(own) != size(fitted)).then(|| (size(fitted), size(own)));
+            }
             if was_maximized {
                 self.set_maximized(id, true);
                 self.cancel_window_effect(id);
@@ -3815,6 +3824,13 @@ impl Engine {
         }
 
         if let Some(win) = self.windows.get_mut(&id) {
+            if let Some((fitted, own)) = win.fitted_to_agent.take()
+                && !keep_rect
+                && !was_fullscreen
+                && (fitted.w, fitted.h) == (win.rect.w, win.rect.h)
+            {
+                (win.rect.w, win.rect.h) = (own.w, own.h);
+            }
             win.on_agent_screen = false;
             win.output = target_output;
             win.desktop = Some(self.current_desktop);
@@ -5842,7 +5858,10 @@ impl Engine {
         let mut entries = Vec::new();
         for id in listed {
             let win = &self.windows[id];
-            if !win.on_agent_screen || !win.listed_type() || !win.mapped {
+            if !win.on_agent_screen
+                || !win.mapped
+                || matches!(win.info.window_type, WindowType::Desktop | WindowType::Dock)
+            {
                 continue;
             }
             let label = if win.info.title.is_empty() {
@@ -10399,6 +10418,10 @@ mod tests {
                 if actions == &vec![Action::PullFromAgentScreen]
         )));
 
+        // One that keeps out of the taskbar is listed too: nothing else brings it back.
+        engine.windows.get_mut(&2).unwrap().skip_taskbar = true;
+        assert_eq!(engine.agent_client_list().len(), 1);
+
         // Triggering PullFromAgentScreen brings window 2 back to Seat 0 and clears the submenu.
         engine.run_action(&Action::PullFromAgentScreen, Some(2), (0.0, 0.0));
         assert!(!engine.is_agent_window(2));
@@ -10407,6 +10430,29 @@ mod tests {
             e,
             Entry::Submenu { label, .. } if label == "Agent Screen"
         )));
+    }
+
+    #[test]
+    fn a_window_too_large_for_the_agent_screen_gets_its_size_back() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        let mut out = Vec::new();
+        engine.set_agent_screen(Some(Rect::new(1288, 0, 640, 480)), &mut out);
+        open(&mut engine, 1, 900, 600);
+        let size = |engine: &Engine| (engine.windows[&1].rect.w, engine.windows[&1].rect.h);
+        assert_eq!(size(&engine), (900, 600));
+        assert!(engine.send_to_agent_screen(1));
+        let fitted = size(&engine);
+        assert!(fitted.0 <= 640 && fitted.1 <= 480, "{fitted:?}");
+        assert!(engine.pull_from_agent_screen(1));
+        assert_eq!(size(&engine), (900, 600));
+
+        // A size it was given there is the one it keeps.
+        assert!(engine.send_to_agent_screen(1));
+        let rect = engine.windows[&1].rect;
+        engine.set_rect(1, Rect::new(rect.x, rect.y, 300, 200));
+        assert!(engine.pull_from_agent_screen(1));
+        assert_eq!(size(&engine), (300, 200));
     }
 
     #[test]

@@ -634,7 +634,7 @@ On X11 with an agent screen, Computer Use acts there with a pointer and a keyboa
 
 - The seat is made by the first action and stays until the X server ends, also after the program does: Qt 6 crashes when one is removed (`QTBUG-152681`, fixed in 6.12).
 - While it exists, Chromium and Electron before 160 take no keys from the user (`crbug.com/573208179`).
-- An open menu of a Qt program holds both pointers, so a click of either seat closes it.
+- An open menu of a Qt program or of Chrome holds both pointers, so a click of either seat closes it.
 - A program with one keyboard focus for all its windows, such as Firefox or a Qt program, types what both seats send into the window used last. Give the agent a program, or a browser profile, of its own.
 
 The Computer Use server listens for `POST` requests on `/computer-use` and responds with JSON. Unless otherwise noted, successful actions return:
