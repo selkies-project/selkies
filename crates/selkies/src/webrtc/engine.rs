@@ -10,8 +10,8 @@
 //! A display's media graph is shared by every peer of the display and lives while any of them
 //! consumes it: a video bridge and relay, and on the primary the audio's. Its controller creates
 //! it; on the primary a lone viewer does too, since the desktop exists whether or not anyone
-//! controls it (WebSockets parity), while a secondary exists only through its controller's layout,
-//! so a viewer cannot bring one up, and its controller leaving ends it with the sessions of its
+//! controls it (WebSockets parity), while a secondary exists only through its controllers' layout,
+//! so a viewer cannot bring one up, and its last controller leaving ends it with the sessions of its
 //! viewers, whose pages start new ones and are shown the primary.
 //!
 //! Peers are registered only after the offer was sent: a failure before registration tears the
@@ -428,24 +428,15 @@ pub enum StartError {
     Signaling(String),
 }
 
-/// A peer's place among the engine's starting peers, given up when its start ends, a cancelled
-/// one included: a start whose task is aborted mid-gather (a service stop) would otherwise keep
-/// its display consumed for good.
-struct Starting<'a> {
-    starting: &'a Mutex<HashMap<String, String>>,
-    peer: String,
-}
+/// The display each starting peer streams, and as what.
+type StartingPeers = Mutex<HashMap<String, (String, ClientType)>>;
 
-impl<'a> Starting<'a> {
-    fn enter(starting: &'a Mutex<HashMap<String, String>>, peer: &str, display: &str) -> Self {
-        starting
-            .lock()
-            .insert(peer.to_string(), display.to_string());
-        Starting {
-            starting,
-            peer: peer.to_string(),
-        }
-    }
+/// A peer's place among the engine's starting peers ([`RtcEngine::take_place`]), given up when its
+/// start ends, a cancelled one included: a start whose task is aborted mid-gather (a service stop)
+/// would otherwise keep its display consumed for good.
+pub(crate) struct Starting<'a> {
+    starting: &'a StartingPeers,
+    peer: String,
 }
 
 impl Drop for Starting<'_> {
@@ -466,7 +457,11 @@ pub struct RtcEngine {
     pub(crate) peers: Mutex<PeerTable>,
     /// Peers between their start and their entry in `peers`, by the display each streams: their
     /// senders already ride the display's graph, so the display stays consumed.
-    starting: Mutex<HashMap<String, String>>,
+    starting: StartingPeers,
+    /// Held while a secondary display is released, from the look at who consumes it to the end of its
+    /// graph, and by a peer of one that takes its place among the starting: it comes either in time
+    /// to keep the display, or once the display is gone and can be made anew.
+    releasing: tokio::sync::Mutex<()>,
     /// Held while a display's media starts: a controller's answer starts it and its connection asks
     /// for it again, which has to find it running and not half open (`start_media`).
     media_start: tokio::sync::Mutex<()>,
@@ -495,6 +490,7 @@ impl RtcEngine {
             certificate,
             peers: Mutex::new(PeerTable::default()),
             starting: Mutex::new(HashMap::new()),
+            releasing: tokio::sync::Mutex::new(()),
             media_start: tokio::sync::Mutex::new(()),
             displays: Mutex::new(HashMap::new()),
             last_cursor: Mutex::new(None),
@@ -808,6 +804,45 @@ impl RtcEngine {
         !self.peers.lock().is_empty() || !self.starting.lock().is_empty()
     }
 
+    /// Whether anyone consumes a display, or is about to: any peer the primary, which is there
+    /// whoever controls it, and a controller alone a secondary (module docblock).
+    fn consumed(&self, display_id: &str) -> bool {
+        let consumes = |display: &str, client_type| {
+            display == display_id
+                && (display_id == "primary" || client_type == ClientType::Controller)
+        };
+        self.peers
+            .lock()
+            .iter()
+            .any(|(_, p)| consumes(&p.display_id, p.client_type))
+            || self
+                .starting
+                .lock()
+                .values()
+                .any(|(display, client_type)| consumes(display, *client_type))
+    }
+
+    /// Count `peer` as a consumer of its display from here on, until what this returns is dropped. A
+    /// secondary that is being released is waited for.
+    pub(crate) async fn take_place(
+        &self,
+        peer: &str,
+        client_type: ClientType,
+        display_id: &str,
+    ) -> Starting<'_> {
+        let _turn = match display_id {
+            "primary" => None,
+            _ => Some(self.releasing.lock().await),
+        };
+        self.starting
+            .lock()
+            .insert(peer.to_string(), (display_id.to_string(), client_type));
+        Starting {
+            starting: &self.starting,
+            peer: peer.to_string(),
+        }
+    }
+
     /// Start a peer connection and send its offer; a failure releases what the start claimed.
     pub async fn start_rtc_connection(self: &Arc<Self>, request: PeerRequest) {
         let (peer_id, client_type, display_id) = (
@@ -816,7 +851,7 @@ impl RtcEngine {
             request.display_id.clone(),
         );
         let started = {
-            let _starting = Starting::enter(&self.starting, &peer_id, &display_id);
+            let _place = self.take_place(&peer_id, client_type, &display_id).await;
             self.start_pipeline(request).await
         };
         match started {
@@ -1129,19 +1164,17 @@ impl RtcEngine {
     }
 
     /// Stop a display's media and drop its graph once the display is done (module docblock).
-    fn release_display_if_unconsumed<'a>(
+    pub(crate) fn release_display_if_unconsumed<'a>(
         self: &'a Arc<Self>,
         display_id: &'a str,
         controller_left: bool,
     ) -> futures::future::BoxFuture<'a, ()> {
         Box::pin(async move {
-            let remaining = self
-                .peers
-                .lock()
-                .iter()
-                .any(|(_, p)| p.display_id == display_id)
-                || self.starting.lock().values().any(|d| d == display_id);
-            if remaining && !(controller_left && display_id != "primary") {
+            let _turn = match display_id {
+                "primary" => None,
+                _ => Some(self.releasing.lock().await),
+            };
+            if self.consumed(display_id) {
                 return;
             }
             if !self.displays.lock().contains_key(display_id) && !controller_left {
@@ -1343,13 +1376,8 @@ impl RtcEngine {
         };
         let host = self.host();
         host.start_display_media(&display).await;
-        let consumed = self
-            .peers
-            .lock()
-            .iter()
-            .any(|(_, p)| p.display_id == display)
-            || self.starting.lock().values().any(|d| *d == display);
-        if !consumed {
+        // A secondary's media starts with the layout, and ends with its release.
+        if display == "primary" && !self.consumed(&display) {
             host.stop_display_media(&display).await;
         }
     }

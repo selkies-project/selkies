@@ -77,6 +77,8 @@ struct FakePipeline {
     fps: Mutex<f64>,
     /// The Wayland screen as it stands, where the capture has yet to take its size.
     standing: Mutex<Option<(i32, i32)>>,
+    /// Holds the next stop, once it is asked for, until told.
+    hold_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakePipeline {
@@ -102,6 +104,7 @@ impl FakePipeline {
             fail_start: AtomicBool::new(false),
             fps: Mutex::new(60.0),
             standing: Mutex::new(None),
+            hold_stop: Mutex::default(),
         })
     }
 
@@ -132,6 +135,10 @@ impl MediaPipeline for FakePipeline {
 
     async fn stop(&self) {
         self.note("stop".into());
+        let hold = self.hold_stop.lock().take();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         self.running.store(false, Ordering::Relaxed);
         self.video.store(false, Ordering::Relaxed);
         self.audio.store(false, Ordering::Relaxed);
@@ -1497,6 +1504,21 @@ async fn lifecycle_a_lone_viewer_and_a_joining_controller_share_the_graph() {
     engine.stop_rtc_connection("v1", "viewer").await;
     assert_eq!(*host.stopped.lock(), ["primary"], "from the explicit stop");
     assert!(engine.displays.lock().is_empty());
+}
+
+#[tokio::test]
+async fn lifecycle_a_secondary_stays_while_one_of_its_controllers_does() {
+    let (engine, host) = engine_rig();
+    start(&engine, "a", ClientType::Controller, "display2").await;
+    start(&engine, "b", ClientType::Controller, "display2").await;
+    start(&engine, "v", ClientType::Viewer, "display2").await;
+    engine.stop_rtc_connection("a", "controller").await;
+    assert!(has_peer(&engine, "b") && has_peer(&engine, "v"));
+    assert!(has_graph(&engine, "display2"));
+    assert!(host.stopped.lock().is_empty());
+    engine.stop_rtc_connection("b", "controller").await;
+    assert_eq!(*host.stopped.lock(), ["display2"], "the last one ends it");
+    assert!(!has_graph(&engine, "display2"));
 }
 
 #[tokio::test]
@@ -4479,4 +4501,72 @@ async fn a_page_s_waiting_signaling_is_bounded() {
     }));
     assert!(matches!(events.recv().await, Some(ClientEvent::Sdp { .. })));
     assert!(queue.send(candidate()), "room again");
+}
+
+/// A page of a second display comes back in the place of its own old session while the display that
+/// session held is being released: the display is there for the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_displays_page_that_comes_back_keeps_its_display() {
+    async fn until(what: &str, reached: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if reached() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let registry = rig.service.peer_registry().expect("running");
+    let peers = || rig.service.engine.peers.lock().ids();
+    let (old, mut old_out) = signaling_client(&registry, "display2").await;
+    loop {
+        let heard = tokio::time::timeout(Duration::from_secs(5), old_out.recv()).await;
+        match heard.expect("the page is answered") {
+            Some(Outbound::Text(text)) if text.starts_with("SESSION_OK") => break,
+            // The server's own side of signaling is not there yet: the page asks again.
+            Some(Outbound::Text(text)) if text.starts_with("ERROR") => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                old.send(Inbound::Text("SESSION server".into()))
+                    .await
+                    .unwrap();
+            }
+            other => assert!(other.is_some(), "the page's socket closed"),
+        }
+    }
+    until("the first session starts", || peers().len() == 1).await;
+    let first = peers();
+    // What the page asks for once its data channel is open.
+    rig.service.on_resize_handler("1280x720", "display2").await;
+    let pipeline = rig.factory.made.lock().get("display2").cloned();
+    let pipeline = pipeline.expect("the display has its pipeline");
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *pipeline.hold_stop.lock() = Some(hold.clone());
+
+    let (_new, _new_out) = signaling_client(&registry, "display2").await;
+    let came = || peers().iter().any(|id| !first.contains(id));
+    until("the old display ends or the page is back", || {
+        pipeline.hold_stop.lock().is_none() || came()
+    })
+    .await;
+    // Time for the page to come back while the capture of its old display ends.
+    for _ in 0..20 {
+        if came() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    hold.notify_one();
+    until("the page is back", came).await;
+    for _ in 0..30 {
+        let registered = rig.service.st.lock().displays.contains_key("display2");
+        let graph = has_graph(&rig.service.engine, "display2");
+        assert!(
+            registered && graph,
+            "registered {registered}, graph {graph}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rig.service.shutdown().await;
 }

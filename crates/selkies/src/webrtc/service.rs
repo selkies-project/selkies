@@ -969,7 +969,12 @@ impl WebRtcService {
                 self.forget_path(display_id);
             }
         }
+        let mut place = None;
         if display_id != "primary" && client_type == ClientType::Controller {
+            // Ahead of its registration, which the release of the display by a page that leaves it,
+            // this one's own session before among them, would take away again.
+            let taken = self.engine.take_place(peer_id, client_type, display_id);
+            place = Some(taken.await);
             self.refresh_second_screen_capacity().await;
             let (available, reason) = self.second_screen_availability();
             // The monitors of a Windows host are counted only against a limit the operator set.
@@ -995,6 +1000,11 @@ impl WebRtcService {
                     }
                 }
                 self.close_peer_signaling(peer_id, 4000, &reason);
+                // A page that left meanwhile left the display to this one.
+                drop(place);
+                self.engine
+                    .release_display_if_unconsumed(display_id, false)
+                    .await;
                 return;
             }
         }
@@ -1022,6 +1032,7 @@ impl WebRtcService {
                 entry,
             })
             .await;
+        drop(place);
         // Nor does one while it starts, which takes as long as gathering its candidates does.
         if !self.token_stands(client_token.as_deref(), granted) {
             info!(target: "webrtc", "Disconnecting WebRTC peer {peer_id}: its token was revoked as it connected");
