@@ -1778,7 +1778,6 @@ impl DesktopApp {
                 }
             }
             WindowEvent::Focused(true) => {
-                self.follow_opened();
                 if std::mem::take(&mut self.front.ui.state.covered) {
                     self.front.ui.mark_dirty();
                 }
@@ -2606,7 +2605,6 @@ impl ApplicationHandler for DesktopApp {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.follow_opened();
         (self.away, self.looked) = (false, None);
         self.rest(false);
         self.front.film_while_seen(true);
@@ -2792,6 +2790,8 @@ impl ApplicationHandler for DesktopApp {
         {
             self.place = self.place_now(&p.window);
         }
+        // Every time: what hands a link over may be gone before the window loses the focus to it.
+        self.follow_opened();
         self.take_picked();
         #[cfg(target_os = "linux")]
         self.take_dropped();

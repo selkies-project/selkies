@@ -10,8 +10,8 @@
 //! runs as well. Android hands them to an activity of the package's own
 //! (`infra/client/android/org/selkies/client/Opened.java`), which keeps the last until it is fetched
 //! here; iOS to the application's delegate, which `winit` leaves free. Either way the program comes to
-//! the screen after, and fetches it then. Whether it is followed the user is asked
-//! ([`crate::front::FrontController::open_link`]).
+//! the screen after, which turns its loop, and the loop looks each time. Whether it is followed the
+//! user is asked ([`crate::front::FrontController::open_link`]).
 
 use crate::front::{Linked, SealSkinLaunchConfig};
 use crate::handlers::{self, HandlerResult, HandoffIntent};
@@ -55,18 +55,31 @@ pub fn listen() {
 
 #[cfg(target_os = "android")]
 mod system {
-    use jni::objects::JString;
+    use std::sync::OnceLock;
+
+    use jni::objects::{JClass, JString};
+    use jni::refs::Global;
     use jni::{jni_sig, jni_str};
 
     use crate::surface;
 
+    /// The class that keeps them, looked up once as the loop asks it at every turn.
+    static KEEPS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
+
     pub fn take() -> Option<String> {
         let app = surface::activity()?;
         let taken = surface::with_env(&app, |env| {
-            let class = surface::class(env, &app, jni_str!("org.selkies.client.Opened"))?;
+            let class = match KEEPS.get() {
+                Some(class) => class,
+                None => {
+                    let class = surface::class(env, &app, jni_str!("org.selkies.client.Opened"))?;
+                    let class = env.new_global_ref(class)?;
+                    KEEPS.get_or_init(|| class)
+                }
+            };
             let came = env
                 .call_static_method(
-                    &class,
+                    class,
                     jni_str!("take"),
                     jni_sig!(() -> java.lang.String),
                     &[],
