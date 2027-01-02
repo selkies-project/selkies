@@ -11,6 +11,9 @@
 //! in the release's `SHA256SUMS`, never spelled from the tag. The script runs under `sh` with
 //! `curl` and the package manager replaced by stand-ins on `PATH`: the first answers from a
 //! folder, the second writes down how it was called.
+//!
+//! What it prints at the end starts what it installed: a program in `~/.local/bin` is found before
+//! a package's where the user's profile puts that folder first, as Debian's and Ubuntu's do.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -51,7 +54,8 @@ fn release(site: &Path, tag: &str, version: &str) {
     std::fs::write(dir.join("SHA256SUMS"), sums.stdout).expect("SHA256SUMS");
 }
 
-/// What a run printed, whether it succeeded, and the package manager's calls.
+/// What a run printed, whether it succeeded, and the package manager's calls. An empty `format`
+/// leaves the choice to the script; `~/.local/bin` comes first on the `PATH`.
 fn install(root: &Path, version: Option<&str>, format: &str) -> (String, bool, String) {
     let calls = root.join("calls");
     std::fs::write(&calls, "").expect("the calls");
@@ -59,7 +63,7 @@ fn install(root: &Path, version: Option<&str>, format: &str) -> (String, bool, S
     run.arg(repo().join("scripts/install.sh"))
         .env(
             "PATH",
-            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            format!("{0}/home/.local/bin:{0}/bin:/usr/bin:/bin", root.display()),
         )
         .env("HOME", root.join("home"))
         .env("SITE", root.join("site"))
@@ -153,6 +157,44 @@ fn the_installer_takes_the_release_it_is_told() {
         "a file the release does not list is not installed",
         !ok && calls.is_empty() && text.contains("is not the file the release lists"),
         &text,
+    );
+    checks.finish("");
+}
+
+#[test]
+fn the_command_it_prints_starts_what_it_installed() {
+    let root: PathBuf = workdir().join("install-script-again");
+    let _ = std::fs::remove_dir_all(&root);
+    stand_ins(&root);
+    release(&root.join("site"), "2.3.1", "2.3.1");
+    let mine = root.join("home/.local/bin/selkies");
+    std::fs::create_dir_all(mine.parent().expect("a folder")).expect("~/.local/bin");
+    let mut checks = Checks::new("install-script-again");
+
+    std::fs::write(&mine, b"\x7fELF\x02\x01\x01\0AI\x02 an older one").expect("an AppImage");
+    std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (text, ok, calls) = install(&root, None, "");
+    let now = std::fs::read_to_string(&mine).unwrap_or_default();
+    checks.check(
+        "an AppImage that is there is replaced, and no package put behind it",
+        ok && calls.is_empty() && now == "2.3.1 selkies-2.3.1-x86_64.AppImage",
+        format!("{calls}{now} {text}"),
+    );
+    checks.check(
+        "it is started by its name",
+        text.contains(" selkies\n") && !text.contains("another one"),
+        &text,
+    );
+
+    // As `pip install --user` leaves it
+    program(&mine, "echo an older one");
+    let (text, ok, calls) = install(&root, None, "deb");
+    checks.check(
+        "a package behind another program is started by its path, and that program is named",
+        ok && calls.contains("selkies-2.3.1-amd64.deb")
+            && text.contains(" /usr/bin/selkies\n")
+            && text.contains(&format!("another one, {}", mine.display())),
+        format!("{calls}{text}"),
     );
     checks.finish("");
 }

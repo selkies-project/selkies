@@ -9,7 +9,9 @@
 # Takes the newest release's package for the system's package manager, checks it
 # against the release's SHA256SUMS, installs it, and writes a password for the
 # first start where there is none. A system without one of the package managers,
-# or whose /usr is read-only, gets the AppImage in ~/.local/bin.
+# or whose /usr is read-only, gets the AppImage in ~/.local/bin, and so does a
+# user who has one there, which a package would leave as it is, and often first
+# on the PATH.
 #
 # Settings, by environment:
 #   SELKIES_VERSION   the release to install in place of the newest, by its tag
@@ -52,7 +54,16 @@ as_root() {
     fi
 }
 
+# Whether $1 is an AppImage, by the mark its format has in the ELF header.
+is_appimage() {
+    [ -f "$1" ] && [ "$(dd if="$1" bs=1 skip=8 count=2 2> /dev/null)" = AI ]
+}
+
 format() {
+    if is_appimage "${HOME}/.local/bin/selkies"; then
+        echo appimage
+        return
+    fi
     # A package manager cannot install to a read-only /usr, even as root.
     if has findmnt; then
         case ",$(findmnt -nro OPTIONS --target /usr 2> /dev/null || true)," in
@@ -170,12 +181,18 @@ main() {
     echo "${sum}  ${dir}/${file}" | sha256sum -c - > /dev/null || die "${file} is not the file the release lists"
     install_package "${format}" "${dir}/${file}"
 
-    selkies=selkies
+    program=/usr/bin/selkies
+    selkies="${program}"
     if [ "${format}" = appimage ]; then
-        case ":${PATH}:" in
-            *":${HOME}/.local/bin:"*) ;;
-            *) selkies="~/.local/bin/selkies" ;;
-        esac
+        program="${HOME}/.local/bin/selkies"
+        selkies="~/.local/bin/selkies"
+    fi
+    other="$(command -v selkies || true)"
+    if [ -n "${other}" ] && [ "$(readlink -f "${other}")" = "$(readlink -f "${program}")" ]; then
+        selkies=selkies
+        other=""
+    fi
+    if [ "${format}" = appimage ]; then
         # Without FUSE, as in most containers, an AppImage cannot be mounted
         if ! [ -e /dev/fuse ] || ! { has fusermount || has fusermount3; }; then
             selkies="APPIMAGE_EXTRACT_AND_RUN=1 ${selkies}"
@@ -192,6 +209,11 @@ main() {
         say ""
         say "Then open https://localhost:8080 and sign in as $(id -un); 'cat ~/.config/selkies/password'"
         say "shows the password. The browser warns once, as the certificate is the server's own."
+    fi
+    if [ -n "${other}" ]; then
+        say ""
+        say "'selkies' alone starts another one, ${other}, which was not changed."
+        say "Remove that one to start this one by its name."
     fi
     say ""
     say "It answers this machine alone until you add SELKIES_PUBLIC=true. The rest: ${GUIDE}"
