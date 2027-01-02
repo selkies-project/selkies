@@ -285,12 +285,15 @@ interface Uplinks {
     state: string;
 }
 
-/** What the page's last peer connection sends of the microphone and the webcam. */
+/**
+ * What the page's last peer connection sends of the microphone and the webcam, nothing for one
+ * replaced while it was asked: Firefox never answers `getStats` there.
+ */
 function uplinks(page: Page): Promise<Uplinks> {
     return within(page.evaluate<Uplinks>(`(async () => {
   const pc = window.__pcs.at(-1);
   const out = {audio: 0, video: 0, count: window.__pcs.length, state: pc.connectionState};
-  if (pc.connectionState !== 'closed') (await pc.getStats()).forEach((r) => { if (r.type === 'outbound-rtp') out[r.kind] += r.packetsSent || 0; });
+  if (pc.connectionState !== 'closed') (await Promise.race([pc.getStats(), new Promise((done) => setTimeout(done, 2000, []))])).forEach((r) => { if (r.type === 'outbound-rtp') out[r.kind] += r.packetsSent || 0; });
   return out;
 })()`));
 }
