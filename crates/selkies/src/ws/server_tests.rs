@@ -7013,3 +7013,21 @@ async fn a_viewer_that_stopped_reading_holds_no_capture_back() {
     let told = "PIPELINE_RESETTING display2";
     assert!(second.page.texts().iter().any(|text| text == told));
 }
+
+/// The audio's coding is what every page takes, so a page gone in its handshake is not counted.
+#[tokio::test]
+async fn the_audio_forgets_a_page_cut_in_its_handshake() {
+    settings_installed();
+    let engine = crate::audio::AudioEngine::new(crate::audio::Framing::Headered);
+    let audio = Arc::new(crate::ws::wiring::EngineAudio(engine.clone()));
+    let rig = Rig::with(
+        Timings::default(),
+        |deps| deps.audio = audio,
+        |_, fake| fake,
+    );
+    let page = Page::new(rig.service.next_client_id(), "controller");
+    let id = page.client.id;
+    page.client.abort();
+    assert!(rig.seat(page, "", "", None).await.is_none(), "it was gone");
+    assert_eq!(engine.client_capability(id), None);
+}

@@ -700,7 +700,7 @@ impl Connection {
         service.start_singletons();
 
         if !handshake_says(&self.client, "MODE websockets").await {
-            return self.handshake_failed();
+            return self.handshake_failed().await;
         }
         // Behind MODE, which stays the first a page is told, and ahead of all that waits: a page
         // sends its first SETTINGS as its socket opens, and the rate it kept waits for this
@@ -727,7 +727,7 @@ impl Connection {
         service.refresh_second_screen_capacity().await;
         let settings_message = json!({"type": "server_settings", "settings": service.settings_payload_for_display(PRIMARY_DISPLAY)});
         if !handshake_says(&self.client, settings_message.to_string()).await {
-            return self.handshake_failed();
+            return self.handshake_failed().await;
         }
         service.deps.webcam.demand_sync(service.clone()).await;
 
@@ -779,10 +779,12 @@ impl Connection {
         }
     }
 
-    fn handshake_failed(&mut self) -> bool {
+    /// Undo what the handshake registered of a page gone within it, which has no teardown.
+    async fn handshake_failed(&mut self) -> bool {
         let service = &self.service;
         service.reg.lock().clients.remove(&self.client.id);
         self.registered = false;
+        service.deps.audio.client_left(self.client.id, false).await;
         session_end(self.client.mode(), &self.client.perms());
         false
     }
