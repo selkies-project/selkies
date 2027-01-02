@@ -624,10 +624,13 @@ impl Stage<'_> {
         parts
     }
 
-    /// The keys a phone lacks, over the view the interface opens with. They would be in the way of the
-    /// others.
+    /// The keys a phone lacks, over the picture's view and the one the interface opens with, which is
+    /// another for a room and for who is given the keyboard of somebody else's session. They would be in
+    /// the way of the others.
     fn soft_keys(&self) -> Option<Node> {
-        let opens = View::current(self.state) == View::Video;
+        let now = View::current(self.state);
+        let first = View::available(self.state).first().map(|(_, view)| *view);
+        let opens = now == View::Video || first == Some(now);
         quick::soft_keys(self.state).filter(|_| opens)
     }
 

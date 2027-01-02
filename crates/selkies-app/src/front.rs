@@ -352,9 +352,7 @@ impl HubPicture {
             SealSkinError::HttpStatus { status, .. } => format!("HTTP {status}"),
             other => other.to_string(),
         })?;
-        let (width, height, rgba) = decode_image_to_rgba8(&bytes)?;
-        let small = downscale_rgba(width, height, &rgba, most);
-        let (width, height, rgba) = small.ok_or("a picture without a size")?;
+        let (width, height, rgba) = small_picture(&bytes, most)?;
         Ok(match self {
             Self::Logo { app_id, .. } => SealSkinUpdate::AppLogoDecoded {
                 app_id: app_id.clone(),
@@ -370,6 +368,13 @@ impl HubPicture {
             },
         })
     }
+}
+
+/// Reads a picture, no wider than `most`: its width, its height, and its pixels.
+fn small_picture(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let (width, height, rgba) = decode_image_to_rgba8(bytes)?;
+    let small = downscale_rgba(width, height, &rgba, most);
+    small.ok_or_else(|| "a picture without a size".to_owned())
 }
 
 /// What goes on once a certificate is trusted.
@@ -434,6 +439,8 @@ struct Launch {
     opens: Option<Opens>,
     /// Whether it takes its home folder though a running session has it.
     shares_home: bool,
+    /// Whether it opens in a collaboration room.
+    in_room: bool,
 }
 
 /// What waits for the answer to a [`HomeAsk`].
@@ -455,7 +462,20 @@ impl Launch {
             app_id,
             opens,
             shares_home: false,
+            in_room: false,
         }
+    }
+
+    /// What its request says besides the application, its home, and what it opens.
+    fn extra(&self) -> Map<String, Value> {
+        let mut extra = Map::new();
+        if let Some(timezone) = crate::timezone::here() {
+            extra.insert("timezone".to_owned(), timezone.into());
+        }
+        if self.in_room {
+            extra.insert("launch_in_room_mode".to_owned(), true.into());
+        }
+        extra
     }
 }
 
@@ -1006,6 +1026,7 @@ impl FrontController {
                 active_launch: None,
                 homes: None,
                 opening: None,
+                in_room: false,
             });
         }
         ui_state.snapshot = SessionSnapshot {
@@ -1416,6 +1437,7 @@ impl FrontController {
             active_launch: None,
             homes: None,
             opening: None,
+            in_room: false,
         });
         (self.home_question, self.in_hand) = (None, None);
         self.ui.state.hub.active_tab = HubTab::SealSkinApps;
@@ -1747,6 +1769,7 @@ impl FrontController {
 
     fn spawn_sealskin_launch(&mut self, client: Arc<SealSkinClient>, launch: Launch) {
         let Launch { app_id, opens, .. } = launch.clone();
+        let extra = launch.extra();
         let pick = self.home_pick();
         if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
             ws.active_launch = Some(UiLaunchProgress {
@@ -1792,7 +1815,7 @@ impl FrontController {
                         file,
                         open_file_on_launch: true,
                         homedir,
-                        extra: Map::new(),
+                        extra,
                     }),
                     Err(err) => {
                         let _ = tx.send(failed(app_id, &err)).await;
@@ -1803,13 +1826,13 @@ impl FrontController {
                     app_id: app_id.clone(),
                     url,
                     homedir,
-                    extra: Map::new(),
+                    extra,
                 }),
                 None => LaunchRequest::Simple(LaunchSimpleRequest {
                     app_id: app_id.clone(),
                     homedir,
                     resolution: None,
-                    extra: Map::new(),
+                    extra,
                 }),
             };
             match client
@@ -2316,6 +2339,9 @@ impl FrontController {
             metrics.scale,
         );
         self.topology.attach(self.window.clone());
+        if self.is_fitted_to_another() {
+            return;
+        }
         let new_dpi = self.topology.primary().scaling_dpi;
         if new_dpi != prev_dpi
             && self
@@ -2333,6 +2359,26 @@ impl FrontController {
             let (ew, eh) = self.topology.primary().aligned_stream_size();
             self.send_control(encoder::resize(ew, eh));
         }
+    }
+
+    /// Asks for the size and the scale this window gives the stream, or its user picked.
+    fn ask_own_size(&self) {
+        let state = &self.ui.state;
+        let (width, height) = if state.on("manual_resolution") {
+            let side = |key: &str| state.number(key) as u32;
+            (side("manual_width"), side("manual_height"))
+        } else {
+            self.window.aligned_stream_size()
+        };
+        if width > 0 && height > 0 {
+            self.send_control(encoder::resize(width, height));
+        }
+        let picked = state.settings.client_override("scaling_dpi");
+        let picked = picked
+            .and_then(Value::as_u64)
+            .and_then(|dpi| u32::try_from(dpi).ok());
+        let dpi = picked.unwrap_or(self.window.scaling_dpi);
+        self.send_control(encoder::scaling_dpi(dpi));
     }
 
     /// Executes a single [`UiCommand`] emitted by [`SelkiesUi`].
@@ -2648,7 +2694,14 @@ impl FrontController {
             UiCommand::HubLaunchApp { app_id } => {
                 if let Some(client) = self.sealskin_client.clone() {
                     let opens = self.leave_hand();
-                    self.spawn_sealskin_launch(client, Launch::of(app_id, opens));
+                    // Each room is asked for anew: others get into it.
+                    let workspace = self.ui.state.hub.sealskin.as_mut();
+                    let in_room = workspace.is_some_and(|ws| std::mem::take(&mut ws.in_room));
+                    let launch = Launch {
+                        in_room,
+                        ..Launch::of(app_id, opens)
+                    };
+                    self.spawn_sealskin_launch(client, launch);
                 } else {
                     self.notice(ToastLevel::Warn, "client.noWorkspace", "");
                 }
@@ -3964,8 +4017,16 @@ impl FrontController {
             SessionUpdate::Connected { endpoint } => {
                 self.assistant = None;
                 self.drop_failure();
-                self.mode = FrontMode::Streaming;
                 self.ui.state.snapshot.status = ConnectionStatus::Connected;
+                if self.is_in_room() {
+                    self.fit_room(true);
+                    if self.mode == FrontMode::Hub {
+                        // The stream was opened again behind it.
+                        self.ui.mark_dirty();
+                        return true;
+                    }
+                }
+                self.mode = FrontMode::Streaming;
                 self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
                 if self.ui.state.hub.transition.kind == HubTransitionKind::Idle
                     && !self.ui.state.hub.transition.origin_rect.is_empty()
@@ -7580,6 +7641,19 @@ mod tests {
         assert_eq!(asked(&mut front, Some((1024, 768))), ["r,1024x768"]);
         front.sync_primary_stream_size(1024, 768);
         assert_eq!(asked(&mut front, None), ["r,1400x900"]);
+    }
+
+    #[test]
+    fn a_launch_opens_in_a_room_where_that_is_asked_for() {
+        let launch = Launch::of("firefox".to_owned(), None);
+        assert!(!launch.extra().contains_key("launch_in_room_mode"));
+        let launch = Launch {
+            in_room: true,
+            ..launch
+        };
+        assert_eq!(launch.extra()["launch_in_room_mode"], json!(true));
+        let here = crate::timezone::here().map(Value::from);
+        assert_eq!(launch.extra().get("timezone"), here.as_ref());
     }
 
     #[test]

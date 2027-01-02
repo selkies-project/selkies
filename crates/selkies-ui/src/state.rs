@@ -719,6 +719,9 @@ pub struct SealSkinWorkspace {
     /// What the user has in hand to open, until a session or an application is picked for it.
     #[serde(default)]
     pub opening: Option<Opening>,
+    /// Whether the next application opens in a collaboration room.
+    #[serde(default)]
+    pub in_room: bool,
 }
 
 /// A link or a file to open in a workspace.

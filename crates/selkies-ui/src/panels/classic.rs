@@ -86,7 +86,7 @@ fn header_menu_items(make: &Make<'_>, touch: bool) -> Vec<Node> {
             .with_hint(make.t.t("topMenu.toggleFullscreen")),
         );
     }
-    if !viewer && r.gaming_mode {
+    if s.snapshot.has_input() && r.gaming_mode {
         items.push(
             Node::button(
                 "control:input.gaming_mode",
@@ -254,7 +254,7 @@ pub fn displays(state: &UiState) -> Option<Node> {
 /// Inline touch soft keys directly below the stream tiles when key tools or touch trackpad
 /// controls are present.
 pub fn soft_keys(state: &UiState) -> Vec<Node> {
-    if state.snapshot.role == SessionRole::Viewer {
+    if !state.snapshot.has_input() {
         return Vec::new();
     }
     let make = Make::new(state);

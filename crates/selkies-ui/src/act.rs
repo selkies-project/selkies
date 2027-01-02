@@ -538,6 +538,12 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             return off;
         }
         "hub:open_nothing" => return vec![UiCommand::HubOpenNothing],
+        "hub:in_room" => {
+            if let Some(held) = state.hub.sealskin.as_mut() {
+                held.in_room = !held.in_room;
+            }
+            return Vec::new();
+        }
         "hub:home_create" => {
             let name = state.text("home:name").trim().to_owned();
             if !is_home_name(&name) {

@@ -30,7 +30,9 @@ use tokio_websockets::{CloseCode, Message, ServerBuilder};
 use crate::camera::uplink::tests::Painted;
 use crate::front::capture::Capture;
 use crate::front::tests::TempDirGuard;
-use crate::front::{FrontController, FrontMode, Linked};
+use crate::front::{
+    ActiveSession, FrontController, FrontMode, Linked, SessionCommand, SessionUpdate, tells,
+};
 use crate::vault::ClientVault;
 
 const ROOM: &str = "0b1e6a52-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
@@ -633,6 +635,159 @@ fn the_users_own_camera_and_microphone_are_the_rooms_only_while_they_are_on_ther
     stage.front.disconnect();
     assert!(!stage.front.has_camera() && !stage.front.has_microphone());
     stage.until("it is closed with the room", |_| open(&cameras) == 0);
+}
+
+/// Has `front` speak to nobody from now on, and returns what it says.
+fn overheard(front: &mut FrontController) -> mpsc::Receiver<SessionCommand> {
+    let (cmd_tx, said) = mpsc::channel(64);
+    let (update_tx, update_rx) = tells::channel(16, &front.painter);
+    front.session = Some(ActiveSession {
+        config: ClientConfig::new("wss://host.example/websockets"),
+        cmd_tx,
+        mic_tx: mpsc::channel(4).0,
+        update_rx,
+        update_tx,
+        latest_video: Arc::default(),
+    });
+    said
+}
+
+/// What was said of the size, the scale, and the pointer.
+fn sizes(said: &mut mpsc::Receiver<SessionCommand>) -> Vec<String> {
+    let verbs = std::iter::from_fn(|| said.try_recv().ok()).filter_map(|command| match command {
+        SessionCommand::SendControl(verb) => Some(verb),
+        _ => None,
+    });
+    verbs
+        .filter(|verb| ["r,", "s,", "SET_"].iter().any(|of| verb.starts_with(of)))
+        .collect()
+}
+
+#[test]
+fn the_hosts_stream_has_the_size_of_whoever_plays() {
+    let mut stage = Stage::new("room-size");
+    let address = stage.stand.address("host");
+    stage.front.connect_direct(ClientConfig::new(address));
+    stage.until("the room is open", |front| {
+        let room = front.ui.state.room.as_ref();
+        room.is_some_and(|room| room.connected) && front.has_active_session()
+    });
+    let mut said = overheard(&mut stage.front);
+    stage.front.mode = FrontMode::Streaming;
+    stage.front.on_window_resized((1400, 900), 1.0);
+    assert!(sizes(&mut said).contains(&"r,1400x900".to_owned()));
+    let state_with = |input_at: usize| {
+        let mut state = state("host");
+        for (at, person) in state["viewers"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            person["has_mk"] = json!(at == input_at);
+        }
+        state
+    };
+    let window = json!({
+        "type": "resolution_update", "token": "own", "width": 1280, "height": 960, "scale": 2.0,
+    });
+    stage.stand.say(&state_with(0));
+    stage.stand.say(&window);
+    stage.stand.say(&state_with(1));
+    let holds = |front: &FrontController, name: &str| {
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.people.iter().any(|p| p.name == name && p.has_input)
+    };
+    stage.until("Ann has the mouse", |front| holds(front, "Ann"));
+    assert_eq!(sizes(&mut said), ["r,1280x960", "s,192"], "and not before");
+    stage.front.on_window_resized((1000, 800), 1.0);
+    assert!(sizes(&mut said).is_empty(), "the stream is Ann's");
+    let connected = || SessionUpdate::Connected {
+        endpoint: "wss://host.example/websockets".to_owned(),
+    };
+    stage.front.apply_session_update(connected());
+    assert_eq!(sizes(&mut said), ["r,1280x960", "s,192"], "a stream anew");
+
+    let pointer = json!({
+        "type": "control",
+        "payload": { "action": "force_cursor_render", "state": 1, "sender_token": "own" },
+    });
+    stage.stand.say(&pointer);
+    let mut verbs = Vec::new();
+    stage.until("the pointer is in the picture", |_| {
+        verbs.extend(sizes(&mut said));
+        !verbs.is_empty()
+    });
+    assert_eq!(verbs, ["SET_NATIVE_CURSOR_RENDERING,1"]);
+
+    // The stream has the size by now, and the host's window its own.
+    stage.front.sync_primary_stream_size(1280, 960);
+    while stage.stand.came.try_recv().is_ok() {}
+    stage.stand.say(&json!({ "type": "request_resolutions" }));
+    assert_eq!(stage.asked("client_resolution")["width"], 1000);
+    let keep = |stage: &mut Stage, on| {
+        stage
+            .front
+            .ui
+            .state
+            .room
+            .as_mut()
+            .expect("a room")
+            .size_kept = on;
+        stage.ask(RoomAsk::KeepSize(on));
+    };
+    keep(&mut stage, true);
+    assert_eq!(sizes(&mut said), ["r,1000x800", "s,96"], "the host's own");
+    keep(&mut stage, false);
+    assert_eq!(sizes(&mut said), ["r,1280x960", "s,192"]);
+    stage.stand.say(&state_with(0));
+    stage.until("the host has the mouse", |front| holds(front, "Controller"));
+    let back = ["SET_NATIVE_CURSOR_RENDERING,0", "r,1000x800", "s,96"];
+    assert_eq!(sizes(&mut said), back);
+
+    stage.front.return_to_hub();
+    stage.front.apply_session_update(connected());
+    assert_eq!(
+        stage.front.mode,
+        FrontMode::Hub,
+        "nobody is pulled out of it"
+    );
+}
+
+#[test]
+fn the_rooms_applications_have_their_logos() {
+    let mut stage = Stage::new("room-logos");
+    let address = stage.stand.address("host");
+    stage.front.connect_direct(ClientConfig::new(address));
+    stage.until("the room is open", |front| {
+        let room = front.ui.state.room.as_ref();
+        room.is_some_and(|room| room.connected)
+    });
+    let logo = {
+        use base64::Engine as _;
+        let mut file = Vec::new();
+        let mut png = png::Encoder::new(&mut file, 2, 1);
+        png.set_color(png::ColorType::Rgba);
+        let mut writer = png.write_header().expect("a head");
+        writer.write_image_data(&[9; 8]).expect("pixels");
+        writer.finish().expect("a picture");
+        base64::engine::general_purpose::STANDARD.encode(&file)
+    };
+    let app = |id: &str, logo: &str| json!({ "id": id, "name": id, "running": true, "active": false, "logo": logo });
+    stage.stand.say(&json!({ "type": "app_list", "apps": [
+        app("broken", "data:image/png;base64,AAAA"),
+        app("elsewhere", "https://elsewhere.example/logo.png"),
+        app("good", &format!("data:image/png;base64,{logo}")),
+    ] }));
+    stage.until("the picture is there", |front| {
+        front.ui.state.hub_app_logo("room:good").is_some()
+    });
+    for other in ["room:broken", "room:elsewhere", "good"] {
+        assert!(
+            stage.front.ui.state.hub_app_logo(other).is_none(),
+            "{other}"
+        );
+    }
 }
 
 #[test]

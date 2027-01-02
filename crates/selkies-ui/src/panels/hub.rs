@@ -357,6 +357,11 @@ fn apps(make: &Make<'_>) -> Vec<Node> {
             ..home_pick(make, homes)
         });
     }
+    if held.connected {
+        let what = What::Switch { on: held.in_room };
+        let name = make.words("room.inRoom");
+        out.push(Node::new("hub:in_room", name, what).acting(Act::named("hub:in_room")));
+    }
     let opening = held.opening.as_ref();
     let is_named = |app: &&SealSkinAppCard| {
         app.name.to_lowercase().contains(&words) || app.category.to_lowercase().contains(&words)

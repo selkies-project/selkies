@@ -2562,6 +2562,9 @@ fn a_phone_has_the_keys_it_lacks_where_the_interface_opens() {
         ui.state.snapshot.role = SessionRole::Viewer;
         ui.rebuild();
         assert_eq!(there(&ui), 0, "{look}: a viewer types nothing");
+        ui.state.snapshot.viewer_grants.input = true;
+        ui.rebuild();
+        assert_eq!(there(&ui), 1, "{look}: one who was given the keyboard does");
         for view in 0..View::ALL.len() {
             let mut ui = open_at(look, phone, view);
             ui.state.page_tools = vec![hold.clone()];
@@ -3623,6 +3626,20 @@ fn what_strangers_wrote_is_shown_as_plain_text() {
         !name.chars().any(|c| c.is_control() || c == '\u{202e}'),
         "{name:?}"
     );
+}
+
+#[test]
+fn an_application_is_asked_to_open_in_a_room_from_the_hub() {
+    for preset in [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait] {
+        let mut ui = hub_of(UiShellId::Aura, preset.metrics());
+        ui.state.hub.active_tab = HubTab::SealSkinApps;
+        ui.rebuild();
+        let asked = |ui: &SelkiesUi| ui.state.hub.sealskin.as_ref().expect("one").in_room;
+        assert!(!asked(&ui));
+        assert!(press(&mut ui, "hub:in_room").is_empty());
+        assert!(asked(&ui));
+        assert!(ui.inspect().lints().is_empty(), "{preset:?}");
+    }
 }
 
 #[test]

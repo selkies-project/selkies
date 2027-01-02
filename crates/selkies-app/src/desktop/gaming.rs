@@ -15,7 +15,6 @@
 //! (X11) it is kept in the window, out of sight, and its places are not told.
 
 use selkies_client_core::monitors::ViewportRect;
-use selkies_ui::contract::SessionRole;
 use selkies_ui::state::ToastLevel;
 
 use super::*;
@@ -143,7 +142,7 @@ impl DesktopApp {
     fn may_lock(&self) -> bool {
         self.front.mode == FrontMode::Streaming
             && !self.interface_open()
-            && self.front.ui.state.snapshot.role != SessionRole::Viewer
+            && self.front.ui.state.snapshot.has_input()
     }
 
     fn lock_pointer(&mut self, lock: bool) {

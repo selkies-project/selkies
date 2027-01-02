@@ -60,7 +60,7 @@ pub fn tools(state: &UiState) -> Vec<Node> {
             .sharing(108.0),
         );
     }
-    if !viewer && r.gaming_mode {
+    if state.snapshot.has_input() && r.gaming_mode {
         out.push(
             button(
                 "control:input.gaming_mode",
@@ -189,8 +189,8 @@ pub fn overview(state: &UiState) -> Vec<Node> {
             .push(Node::group("now:streams", running).sharing(300.0));
     }
     let mut out = vec![first];
+    out.extend(soft_keys(state));
     if state.snapshot.role != SessionRole::Viewer {
-        out.extend(soft_keys(state));
         out.extend(make.tools("displays", "sections.screen.displaySwitcherTitle"));
         out.extend(make.tools("midi", "topMenu.midi"));
         out.extend(stream::presets(&make));
@@ -211,7 +211,7 @@ pub fn overview(state: &UiState) -> Vec<Node> {
 
 /// The keys a phone lacks, which are what the interface is opened for most on one.
 pub fn soft_keys(state: &UiState) -> Option<Node> {
-    let types = state.device.touch && state.snapshot.role != SessionRole::Viewer;
+    let types = state.device.touch && state.snapshot.has_input();
     let keys = types.then(|| Make::new(state).tools("keys", "keyPalette.title"));
     keys.flatten()
 }

@@ -145,6 +145,14 @@ impl FrontController {
         self.send_control("SET_NATIVE_CURSOR_RENDERING,1".to_owned());
     }
 
+    /// Has the server draw the pointer for somebody else who sees this stream, or no more. It goes on
+    /// where it is drawn for this window.
+    pub(super) fn draw_pointer_for_others(&self, on: bool) {
+        if self.pointer.drawn != Drawn::ByServer {
+            self.send_control(format!("SET_NATIVE_CURSOR_RENDERING,{}", u8::from(on)));
+        }
+    }
+
     /// Takes the server's echo; whether the pointer is to be drawn anew.
     pub(super) fn hear_pointer(&mut self, echo: &str) -> bool {
         if self.pointer.drawn == Drawn::There {

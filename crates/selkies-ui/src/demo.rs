@@ -255,6 +255,7 @@ pub(crate) fn seed_demo_hub(state: &mut UiState) {
             picked: "auto".to_owned(),
         }),
         opening: None,
+        in_room: false,
         running: vec![
             RunningSessionCard {
                 session_id: "sess-ff-01".to_owned(),

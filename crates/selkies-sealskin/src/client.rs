@@ -1684,6 +1684,19 @@ mod tests {
         let config = client.prepare_session_config(&handoff).await;
         let config = config.expect("where it is");
         assert_eq!(config.endpoint, format!("https://seal.example:8443{link}"));
+
+        // A launch has the way in to the session with it, which the door does not ask for.
+        let launched = LaunchResult {
+            session_id: room.to_owned(),
+            url: Some(link.replace("?token", "?access_token=once&token")),
+            token: Some("once".to_owned()),
+            port: None,
+            status: "ready".to_owned(),
+        };
+        let handoff = client.launch_result_handoff(&launched, None);
+        let config = client.prepare_session_config(&handoff).await;
+        let config = config.expect("where it is");
+        assert_eq!(config.endpoint, format!("https://seal.example:8443{link}"));
     }
 
     #[test]

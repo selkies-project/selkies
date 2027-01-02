@@ -396,6 +396,14 @@ pub struct SessionSnapshot {
     pub telemetry: TelemetrySnapshot,
 }
 
+impl SessionSnapshot {
+    /// Whether the user's mouse and keyboard are the session's: a viewer's are while they are given.
+    #[must_use]
+    pub fn has_input(&self) -> bool {
+        self.role != SessionRole::Viewer || self.viewer_grants.input
+    }
+}
+
 impl Default for SessionSnapshot {
     fn default() -> Self {
         Self {

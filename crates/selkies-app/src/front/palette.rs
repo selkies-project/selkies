@@ -116,7 +116,7 @@ impl FrontController {
     /// The chords of the palette.
     fn chords(&self) -> Vec<PageTool> {
         let state = &self.ui.state;
-        let types = state.snapshot.role != SessionRole::Viewer;
+        let types = state.snapshot.has_input();
         if self.session.is_none() || !types || !state.renderable().soft_buttons {
             return Vec::new();
         }

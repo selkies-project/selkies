@@ -32,6 +32,8 @@ use selkies_client_core::audio::Gate;
 use selkies_client_core::audio::voices::Said;
 use selkies_client_core::camera::RawPicture;
 use selkies_client_core::faces::{Face, Faces, OwnFace};
+use selkies_client_core::input::encoder;
+use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID};
 use selkies_client_core::{AuthConfig, ClientConfig, TlsPolicy};
 use selkies_sealskin::room::{
     self, Ask, DoorError, Heard, Kind, Packet, Permission, Person, PersonSize, RoomHandle,
@@ -39,7 +41,7 @@ use selkies_sealskin::room::{
 };
 use selkies_ui::contract::{ConnectionStatus, RoomAsk};
 use selkies_ui::room::{
-    LINE, NAME, Room, RoomAppEntry, RoomCan, RoomLine, RoomPerson, RoomRole, show,
+    LINE, NAME, Room, RoomAppEntry, RoomCan, RoomLine, RoomPerson, RoomRole, logo_of, show,
 };
 use selkies_ui::state::ToastLevel;
 use selkies_ui::tree::clean_to;
@@ -48,7 +50,10 @@ use tokio::sync::{Notify, mpsc};
 use crate::camera;
 
 use super::tells::{self, Tells};
-use super::{CertificateQuestion, FrontController, FrontMode, Waiting};
+use super::{
+    CertificateQuestion, FrontController, FrontMode, MAX_LOGO_WIDTH, SealSkinUpdate, Waiting,
+    small_picture,
+};
 use crate::audio_io::TakesVoice;
 use crate::failure::shown;
 use crate::painter::Painter;
@@ -113,6 +118,10 @@ struct Inside {
     sizes: BTreeMap<String, PersonSize>,
     /// The size of the window the room was told, and when.
     sized: Option<((u32, u32, f32), Instant)>,
+    /// The size the stream has for somebody else, who holds the mouse and the keyboard.
+    fitted: Option<DisplayGeometry>,
+    /// Whether the pointer is in the picture for somebody else, who plays with theirs locked.
+    draws_pointer: bool,
     /// Whether the stream waits to be opened again.
     waits: bool,
 }
@@ -331,7 +340,13 @@ impl FrontController {
             }
         };
         let runtime = self.runtime.handle();
-        let handle = room::open(runtime, ticket.clone(), None, says, Arc::new(takes));
+        let handle = room::open(
+            runtime,
+            ticket.clone(),
+            crate::timezone::here(),
+            says,
+            Arc::new(takes),
+        );
         let voices = self.voices.clone();
         // It ends with the task of the socket.
         self.runtime.spawn(async move {
@@ -371,7 +386,7 @@ impl FrontController {
                 apps: rules.app_switcher,
                 pads: rules.gamepads,
                 input: rules.input_handoff,
-                ..RoomCan::default()
+                follow_size: rules.size_follows && ticket.permission == Permission::Controller,
             },
             invites: (
                 ticket.invites.participant.is_some(),
@@ -394,6 +409,8 @@ impl FrontController {
             sees: false,
             sizes: BTreeMap::new(),
             sized: None,
+            fitted: None,
+            draws_pointer: false,
             waits: false,
         });
         self.open_room_stream();
@@ -692,9 +709,9 @@ impl FrontController {
             .room
             .as_ref()
             .is_some_and(|room| room.connected);
-        let display = self.topology.primary();
-        let (width, height) = display.aligned_stream_size();
-        let size = (width, height, display.scale_factor);
+        // The window's own, which the stream may have another than.
+        let (width, height) = self.window.aligned_stream_size();
+        let size = (width, height, self.window.scale_factor);
         let Some(inside) = self.rooms.inside.as_mut().filter(|_| connected) else {
             return;
         };
@@ -728,8 +745,10 @@ impl FrontController {
                 {
                     inside.sizes.insert(size.token.clone(), size);
                 }
+                self.fit_room(false);
             }
             Heard::Apps(apps) => {
+                self.take_logos(&apps);
                 if let Some(room) = self.ui.state.room.as_deref_mut() {
                     let entry = |app: room::RoomApp| RoomAppEntry {
                         id: app.id,
@@ -761,7 +780,8 @@ impl FrontController {
                 let why = clean_to(&why, 300);
                 self.notice(ToastLevel::Error, "client.failed", &why);
             }
-            Heard::DrawPointer(_) | Heard::Full | Heard::Ended => {}
+            Heard::DrawPointer(on) => self.draw_pointer_in_room(on),
+            Heard::Full | Heard::Ended => {}
         }
     }
 
@@ -780,8 +800,95 @@ impl FrontController {
             room.muted.retain(is_there);
             room.hidden.retain(is_there);
         }
+        let own = inside.ticket.token();
+        let plays = |person: &Person| person.online && person.has_input && person.token != own;
+        let is_played = state.people.iter().any(plays);
         inside.state = state;
+        if !is_played {
+            self.draw_pointer_in_room(false);
+        }
         self.attend();
+        self.fit_room(false);
+    }
+
+    /// Puts the pointer into the picture for somebody who plays with theirs locked, and takes it out
+    /// again. The host's window alone can have that done.
+    fn draw_pointer_in_room(&mut self, on: bool) {
+        if let Some(inside) = &mut self.rooms.inside
+            && inside.ticket.permission == Permission::Controller
+            && std::mem::replace(&mut inside.draws_pointer, on) != on
+        {
+            self.draw_pointer_for_others(on);
+        }
+    }
+
+    /// The window the stream is to fit, of somebody else who holds the mouse and the keyboard.
+    fn window_of_holder(&self) -> Option<DisplayGeometry> {
+        let (inside, room) = (self.rooms.inside.as_ref()?, self.ui.state.room.as_deref()?);
+        if !room.can.follow_size || room.size_kept {
+            return None;
+        }
+        let holds = |person: &&Person| person.online && person.has_input;
+        let holder = inside.state.people.iter().find(holds)?;
+        let size = inside.sizes.get(&holder.token)?;
+        (holder.token != inside.ticket.token()).then(|| {
+            DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, size.width, size.height, size.scale)
+        })
+    }
+
+    /// Gives the stream the size of the window of whoever holds the mouse and the keyboard, where that
+    /// is another than it has, or the stream is `anew`.
+    pub(super) fn fit_room(&mut self, anew: bool) {
+        let wanted = self.window_of_holder();
+        let Some(inside) = &mut self.rooms.inside else {
+            return;
+        };
+        let before = std::mem::replace(&mut inside.fitted, wanted.clone());
+        if before == wanted && !anew {
+            return;
+        }
+        if let Some(window) = wanted {
+            let (width, height) = window.aligned_stream_size();
+            self.send_control(encoder::resize(width, height));
+            self.send_control(encoder::scaling_dpi(window.scaling_dpi));
+        } else if before.is_some() {
+            self.ask_own_size();
+        }
+    }
+
+    /// Whether the stream has the size of somebody else's window.
+    pub(super) fn is_fitted_to_another(&self) -> bool {
+        let inside = self.rooms.inside.as_ref();
+        inside.is_some_and(|inside| inside.fitted.is_some())
+    }
+
+    /// Reads the pictures of the room's applications that came with their names.
+    fn take_logos(&self, apps: &[room::RoomApp]) {
+        let known = |app: &&room::RoomApp| self.ui.state.hub_app_logo(&logo_of(&app.id)).is_some();
+        let new = apps.iter().filter(|app| !known(app));
+        let new = new.filter(|app| app.logo.starts_with("data:"));
+        let new: Vec<(String, String)> = new
+            .map(|app| (logo_of(&app.id), app.logo.clone()))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let tx = self.sealskin_tx.clone();
+        self.runtime.spawn_blocking(move || {
+            for (app_id, logo) in new {
+                match small_picture(logo.as_bytes(), MAX_LOGO_WIDTH) {
+                    Ok((width, height, rgba)) => {
+                        let _ = tx.blocking_send(SealSkinUpdate::AppLogoDecoded {
+                            app_id,
+                            width,
+                            height,
+                            rgba,
+                        });
+                    }
+                    Err(err) => log::debug!(target: "room", "a logo is left out: {err}"),
+                }
+            }
+        });
     }
 
     fn take_chat(&mut self, line: room::ChatLine) {
@@ -894,8 +1001,10 @@ impl FrontController {
                 self.turn_room_mic(on);
                 return;
             }
-            // The interface has this where the host may do it, which is not yet.
-            RoomAsk::KeepSize(_) => return,
+            RoomAsk::KeepSize(_) => {
+                self.fit_room(false);
+                return;
+            }
         };
         let taken = self
             .rooms

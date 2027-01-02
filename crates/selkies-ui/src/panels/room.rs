@@ -9,7 +9,7 @@
 
 use super::Make;
 use crate::icons::ui as icon;
-use crate::room::{LINE, NAME, Room, RoomAppEntry, RoomLine, RoomPerson, RoomRole};
+use crate::room::{LINE, NAME, Room, RoomAppEntry, RoomLine, RoomPerson, RoomRole, logo_of};
 use crate::state::UiState;
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean, clean_to};
 
@@ -371,10 +371,14 @@ fn apps(make: &Make<'_>, room: &Room) -> Option<Node> {
             (_, true) => make.words("room.appRuns"),
             _ => String::new(),
         };
+        let logo = make.s.hub_app_logo(&logo_of(&app.id));
+        let logo = logo.or_else(|| make.s.hub_app_logo(&app.id));
         let what = What::Item {
             sub,
             badges: Vec::new(),
-            picture: Picture::Letter,
+            picture: logo.map_or(Picture::Letter, |(id, logo)| {
+                Picture::Texture(id, [logo.width, logo.height])
+            }),
             tile: false,
         };
         let mut node = Node::new(format!("room:app:{}", app.id), clean(&app.name), what);

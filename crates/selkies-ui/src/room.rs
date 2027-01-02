@@ -272,6 +272,12 @@ impl Room {
     }
 }
 
+/// By which the logo of a room's application is kept among those of the hub, whose server may be another.
+#[must_use]
+pub fn logo_of(app_id: &str) -> String {
+    format!("room:{app_id}")
+}
+
 /// The command that shows the room, for a notice of it.
 #[must_use]
 pub const fn show() -> UiCommand {

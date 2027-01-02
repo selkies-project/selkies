@@ -13,13 +13,16 @@
 //! ```text
 //! SEALSKIN_LIVE_ROOM=... SEALSKIN_LIVE_DISPLAY=:7 cargo test -p selkies-app --test live_room -- --ignored
 //! ```
+//!
+//! The launch takes `SEALSKIN_LIVE_KEY_FILE` instead, the key file of a user of a server that can launch
+//! applications, the first of which is started and ended.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use selkies_app::front::FrontController;
+use selkies_app::front::{FrontController, SealSkinLaunchConfig};
 use selkies_app::vault::ClientVault;
 use selkies_client_core::reach::Reach;
 use selkies_client_core::{ClientConfig, MemoryPinStore, TlsPolicy};
@@ -27,6 +30,7 @@ use selkies_sealskin::room::{DoorError, RoomLink, enter};
 use selkies_ui::contract::{ClientCapabilities, RoomAsk, UiCommand};
 use selkies_ui::input::ViewportPreset;
 use selkies_ui::room::{NAME, Room, RoomRole};
+use selkies_ui::state::SealSkinWorkspace;
 use serde_json::json;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
@@ -83,6 +87,12 @@ impl Client {
 
     fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         all_until(&mut [self], what, |clients| done(clients[0]));
+    }
+
+    /// Whether the last picture has this size.
+    fn sees(&self, size: (u32, u32)) -> bool {
+        let picture = self.front.newest_picture();
+        picture.is_some_and(|picture| (picture.width, picture.height) == size)
     }
 
     fn ask(&mut self, ask: RoomAsk) {
@@ -143,6 +153,7 @@ fn two_clients_share_a_room() {
     });
     assert!(host.is(|room| room.role == RoomRole::Host));
 
+    guest.front.on_window_resized((1000, 704), 1.0);
     guest.open(&invite);
     guest.until("the guest is asked for a name", |guest| {
         guest.front.ui.state.link.as_ref().is_some_and(|l| l.room)
@@ -192,6 +203,10 @@ fn two_clients_share_a_room() {
     });
     guest.front.send_control("m,300,200,0,0".to_owned());
     guest.until("the guest moves the pointer", |_| pointer() == (300, 200));
+    let both = &mut [&mut host, &mut guest];
+    all_until(both, "the stream fits the guest's window", |both| {
+        both.iter().all(|client| client.sees((1000, 704)))
+    });
     host.ask(RoomAsk::GiveInput(None));
     let both = &mut [&mut host, &mut guest];
     all_until(both, "the host has it back", |both| {
@@ -204,4 +219,58 @@ fn two_clients_share_a_room() {
     host.until("the guest is gone", |host| {
         host.is(|room| room.present().count() == 1)
     });
+}
+
+#[test]
+#[ignore = "needs a live SealSkin server that launches applications (SEALSKIN_LIVE_KEY_FILE)"]
+fn an_application_opens_in_a_room_of_ones_own() {
+    let mut host = Client::new("launch");
+    let key_file = PathBuf::from(env("SEALSKIN_LIVE_KEY_FILE"));
+    host.front.configure_sealskin(SealSkinLaunchConfig {
+        key_file: Some(key_file),
+        ..SealSkinLaunchConfig::default()
+    });
+    fn held(client: &Client) -> Option<&SealSkinWorkspace> {
+        client.front.ui.state.hub.sealskin.as_ref()
+    }
+    host.until("the server answers", |host| {
+        host.front.ui.state.certificate.is_some() || held(host).is_some_and(|ws| ws.connected)
+    });
+    if host.front.ui.state.certificate.is_some() {
+        host.front.trust_certificate();
+    }
+    host.until("its applications are there", |host| {
+        held(host).is_some_and(|ws| !ws.apps.is_empty())
+    });
+    let app_id = held(&host).expect("one").apps[0].id.clone();
+    let workspace = host.front.ui.state.hub.sealskin.as_mut();
+    workspace.expect("one").in_room = true;
+    host.front.execute_ui_command(UiCommand::HubLaunchApp {
+        app_id: app_id.clone(),
+    });
+    host.until(
+        "the room is open and its host sees the application",
+        |host| {
+            host.front.newest_picture().is_some()
+                && host.is(|room| room.connected && room.role == RoomRole::Host)
+        },
+    );
+    assert!(host.is(|room| room.invites == (true, true)));
+    assert!(!held(&host).expect("one").in_room, "for one launch");
+    let known = |room: &Room| room.apps.iter().filter(|app| app.active).count() == 1;
+    host.until("the room's applications are known", |host| host.is(known));
+    host.front.return_to_hub();
+    assert!(host.front.is_in_room(), "it stands behind the hub");
+    host.front.execute_ui_command(UiCommand::HubRefresh);
+    let runs = |host: &Client| {
+        held(host).is_some_and(|ws| ws.running.iter().any(|session| session.app_id == app_id))
+    };
+    host.until("the session is in the list", runs);
+    let before = held(&host).expect("one").running.clone();
+    for session in before.iter().filter(|session| session.app_id == app_id) {
+        host.front.execute_ui_command(UiCommand::HubStopSession {
+            session_id: session.session_id.clone(),
+        });
+    }
+    host.until("it is ended", |host| !runs(host));
 }
