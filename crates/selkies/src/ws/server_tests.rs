@@ -7059,3 +7059,21 @@ async fn a_page_back_as_its_grace_ends_keeps_its_display() {
     );
     assert!(rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY));
 }
+
+/// What a viewer asked to have repaired is forgotten with it.
+#[tokio::test]
+async fn a_page_that_left_keeps_no_record_of_its_repairs() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("_still,1").await;
+    viewer.say("_still,lost").await;
+    let id = viewer.id();
+    let kept = || {
+        let reg = rig.service.reg.lock();
+        reg.repair_times.keys().filter(|(c, _)| *c == id).count()
+    };
+    assert_eq!(kept(), 1, "its lost picture");
+    viewer.conn.teardown().await;
+    assert_eq!(kept(), 0);
+}

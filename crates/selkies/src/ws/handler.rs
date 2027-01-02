@@ -1930,9 +1930,7 @@ impl Connection {
             let mut reg = service.reg.lock();
             let listed = reg.clients.remove(&id).is_some();
             reg.viewers.remove(&id);
-            reg.repair_times.remove(&(id, "keyframe"));
-            reg.repair_times.remove(&(id, "lost"));
-            reg.repair_times.remove(&(id, "settings"));
+            reg.repair_times.retain(|(client, _), _| *client != id);
             reg.video_paused.remove(&id);
             reg.stats_subscribers.remove(&id);
             reg.bulk.remove(&id);
