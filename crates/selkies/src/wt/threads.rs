@@ -101,6 +101,8 @@ impl EndpointThreads {
         Seat {
             threads: self.threads.clone(),
             at,
+            #[cfg(windows)]
+            _tick: FineTick::new(),
         }
     }
 }
@@ -131,6 +133,8 @@ impl Runtime for EndpointThreads {
 pub struct Seat {
     threads: Arc<[Thread]>,
     at: usize,
+    #[cfg(windows)]
+    _tick: FineTick,
 }
 
 impl Seat {
@@ -142,6 +146,30 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         self.threads[self.at].pages.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The system's finer tick, for as long as this lives. Without it a wait on Windows ends up to two
+/// ticks of 15.6 ms late, and a path whose packets leave evenly (`wt::link`) gets a fraction of its
+/// rate. A capture asks for it as well, where there is one.
+#[cfg(windows)]
+#[derive(Debug)]
+struct FineTick;
+
+#[cfg(windows)]
+impl FineTick {
+    fn new() -> FineTick {
+        // SAFETY: the call only counts this user of the tick.
+        unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+        FineTick
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FineTick {
+    fn drop(&mut self) {
+        // SAFETY: the tick was asked for once.
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
     }
 }
 
