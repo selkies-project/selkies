@@ -172,7 +172,7 @@ mod exchange {
                 name = uploads.recv() => {
                     let (Some(name), Some(state)) = (name, state.upgrade()) else { return };
                     if Policy::from_settings().inbound() {
-                        offered.add(name, Instant::now(), monitor.owns_selection());
+                        offered.add(name, Instant::now(), monitor.is_offering());
                         offer(&state, &monitor, &offered).await;
                     }
                 }

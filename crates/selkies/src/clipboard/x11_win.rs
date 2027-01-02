@@ -137,26 +137,45 @@ struct Transfers {
     unread: bool,
 }
 
+/// What is offered.
+enum Offer {
+    Copy(Vec<Entry>),
+    /// The paths of files.
+    Files(Vec<String>),
+}
+
 /// An offer kept for the clipboard, and the sequence number of what it was to replace.
 struct Held {
-    entries: Vec<Entry>,
+    offer: Offer,
     since: Instant,
     sequence: u32,
 }
 
 impl Transfers {
-    /// Replace what the open clipboard holds with `entries`. An error leaves it empty rather than
-    /// holding a part of them.
-    fn place(&mut self, open: &Open, entries: Vec<Entry>) -> Result<(), String> {
+    /// Replace what the open clipboard holds with `offer`. An error leaves it empty rather than
+    /// holding a part of it.
+    fn place(&mut self, open: &Open, offer: Offer) -> Result<(), String> {
         open.empty()?;
         self.offered.clear();
-        for (target, bytes) in &windows_formats::offers(&entries) {
-            if let Err(e) = open.put(format_number(*target), bytes) {
-                let _ = open.empty();
-                return Err(e);
+        let put = match &offer {
+            Offer::Copy(entries) => windows_formats::offers(entries)
+                .iter()
+                .try_for_each(|(target, bytes)| open.put(format_number(*target), bytes)),
+            Offer::Files(paths) => {
+                let effect = format_number(Target::Registered(Registered::DropEffect));
+                open.put(
+                    u32::from(CF_HDROP.0),
+                    &windows_formats::files_to_windows(paths),
+                )
+                .and_then(|()| open.put(effect, &windows_formats::COPY_FILES))
             }
+        };
+        put.inspect_err(|_| {
+            let _ = open.empty();
+        })?;
+        if let Offer::Copy(entries) = offer {
+            self.offered = entries;
         }
-        self.offered = entries;
         Ok(())
     }
 }
@@ -193,7 +212,7 @@ impl Shared {
         let unread = std::mem::take(&mut transfers.unread);
         match transfers.held.take() {
             Some(held) => {
-                if let Err(e) = transfers.place(&open, held.entries) {
+                if let Err(e) = transfers.place(&open, held.offer) {
                     log::warn!(target: "input", "a held clipboard offer failed: {e}");
                 }
             }
@@ -420,6 +439,11 @@ impl X11Monitor {
         self.window.owns_clipboard()
     }
 
+    /// Whether our last offer is what a paste gets: the clipboard holds it, or will once it opens.
+    pub fn is_offering(&self) -> bool {
+        self.owns_selection() || self.shared.transfer().held.is_some()
+    }
+
     /// Stop the watching thread.
     pub fn close(&self) {
         // SAFETY: a window that is gone already fails the call.
@@ -452,10 +476,13 @@ impl X11Monitor {
     }
 
     /// The paths of the files another program copied, as it wrote them; none where the copy is
-    /// not of files or is this monitor's own.
+    /// not of files or is this monitor's own. The edge is raised for one that was shut once it opens.
     pub fn files(&self) -> Result<Vec<String>, String> {
-        let _transfer = self.shared.transfer();
-        let open = Open::acquire(self.window)?;
+        let mut transfers = self.shared.transfer();
+        let open = Open::acquire(self.window).inspect_err(|_| {
+            transfers.unread = true;
+            self.missed();
+        })?;
         if self.window.owns_clipboard() {
             return Ok(Vec::new());
         }
@@ -464,20 +491,9 @@ impl X11Monitor {
     }
 
     /// Take the clipboard and serve the files `paths` until another program writes: a paste copies
-    /// them.
+    /// them. Where it is shut that is an error, and they are placed once it opens.
     pub fn offer_files(&self, paths: &[String]) -> Result<(), String> {
-        let mut transfers = self.shared.transfer();
-        transfers.held = None;
-        let open = Open::acquire(self.window)?;
-        open.empty()?;
-        transfers.offered.clear();
-        let effect = format_number(Target::Registered(Registered::DropEffect));
-        let files = windows_formats::files_to_windows(paths);
-        open.put(u32::from(CF_HDROP.0), &files)
-            .and_then(|()| open.put(effect, &windows_formats::COPY_FILES))
-            .inspect_err(|_| {
-                let _ = open.empty();
-            })
+        self.place(Offer::Files(paths.to_vec()))
     }
 
     /// Empty the clipboard if this server still owns its contents; false when another
@@ -497,16 +513,20 @@ impl X11Monitor {
     /// Take the clipboard and serve `entries` until another application writes. Where it is shut
     /// that is an error, and they are placed once it opens.
     pub fn offer(&self, entries: Vec<Entry>) -> Result<bool, String> {
+        self.place(Offer::Copy(entries)).map(|()| true)
+    }
+
+    fn place(&self, offer: Offer) -> Result<(), String> {
         let mut transfers = self.shared.transfer();
         transfers.held = None;
         match Open::acquire(self.window) {
             Ok(open) => {
                 transfers.unread = false;
-                transfers.place(&open, entries).map(|()| true)
+                transfers.place(&open, offer)
             }
             Err(e) => {
                 transfers.held = Some(Held {
-                    entries,
+                    offer,
                     since: Instant::now(),
                     sequence: sequence(),
                 });
@@ -683,6 +703,23 @@ mod tests {
         raised(&ours);
         holding(&|| assert!(ours.read(true).is_err()));
         assert!(raised(&ours), "a missed read is read again");
+
+        let paths = [r"C:\Files\a.txt".to_string()];
+        holding(&|| {
+            ours.offer_files(&paths).unwrap_err();
+            assert!(ours.is_offering());
+        });
+        settle();
+        assert_eq!(
+            theirs.files().unwrap(),
+            paths,
+            "an upload is there to paste"
+        );
+        theirs.offer_files(&paths).unwrap();
+        raised(&ours);
+        holding(&|| drop(ours.files().unwrap_err()));
+        assert!(raised(&ours), "copied files are looked at again");
+        assert_eq!(ours.files().unwrap(), paths);
 
         holding(&|| assert!(ours.offer(text("stale")).is_err()));
         theirs.offer(text("newer")).unwrap();
