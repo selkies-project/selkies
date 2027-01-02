@@ -30,7 +30,7 @@ The server records what a playback device plays. A machine without sound hardwar
 
 [VB-CABLE](https://www.vb-cable.com) is one, by VB-Audio. It is donationware: all participations are welcome, and its [licence](https://vb-audio.com/Services/licensing.htm) asks for a paid one in professional use. Selkies does not contain it. The line for PowerShell downloads it from VB-Audio and runs its setup, if you name `audio`.
 
-The microphone of a client needs a virtual cable, since Windows gives a program no way to make a microphone. The server finds VB-CABLE and Steam's by itself. With VB-CABLE, applications record the voice from **CABLE Output** while the server plays it into **CABLE Input**. Without a cable it plays on the default playback device, where only someone at the machine hears it. `--microphone-enabled` turns the microphone on.
+The microphone of a client needs a virtual cable, since Windows gives a program no way to make a microphone. The server finds VB-CABLE and Steam's by itself. With VB-CABLE, applications record the voice from **CABLE Output** while the server plays it into **CABLE Input**. Without a cable it plays on the default playback device, where only someone at the machine hears it. The page's microphone button turns the microphone on, and `--microphone-enabled="false|locked"` keeps every page from it.
 
 The voice is never sent back to those who listen. The server records all that is played except what it plays itself, if Windows can do that: every Windows 11 can, and so can Windows 10 version 22H2, though Microsoft names a later build as the first. If Windows cannot, or if `--audio-device-name` or surround sound is set, it records one playback device, and never plays the microphone into that one: where no other is there, it turns the microphone off and says so in its log.
 
@@ -95,4 +95,4 @@ What you then print to **Selkies**, from any program, opens in the page as [on L
 - The server has to run while you print. Without one, each document takes the place of the one before, and the last alone reaches the page.
 - Documents printed right after one another arrive one by one. One that waits its turn can be shown as an error in the printer's queue, and Windows tries it again after a few seconds.
 - Where the command finds no driver, turn on **Microsoft Print to PDF** under **Turn Windows features on or off**.
-- The printer writes into `%LOCALAPPDATA%\Selkies\print` and nowhere else, so leave `--print-spool-path` alone. With another printer that writes PDF files by itself, point that setting at its folder instead: every PDF document that appears there goes to the page.
+- The printer writes into `%LOCALAPPDATA%\Selkies\print` and nowhere else, so leave `--print-spool-path` alone, unless [`SELKIES_DATA_DIR`](windows.md#files) names another folder for the server. With another printer that writes PDF files by itself, point that setting at its folder instead: every PDF document that appears there goes to the page.

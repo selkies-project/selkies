@@ -183,7 +183,7 @@ selkies.exe --port 8080
 
 The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it: in `%LOCALAPPDATA%\Selkies\password.txt`, which the server reads unless you name another file (`--basic-auth-password-file`) or a password. The second answers browsers on the same computer; `--public --enable-https` opens it to others. Unless the installer added its rules, Windows then asks once whether its firewall is to let the program through: allow it for private networks alone, which takes an administrator. If you cancel, others get no answer and Windows does not ask again, until you allow Selkies in its settings under **Allow an app through firewall**. A server that runs goes on with the password it started with.
 
-Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
+Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends and `--publish-input-devices` have no effect on Windows, and with `--unix-socket` the server does not start.
 
 The server ends in order on Ctrl-C, when its console closes, and when Windows signs the user out, restarts, or shuts down: held keys are released and the display layout is put back. What the server started, such as a hook, ends with it.
 
@@ -199,7 +199,7 @@ selkies.exe service password
 selkies.exe --port 8080
 ```
 
-Every command of `selkies.exe` goes by it, so set it for `service forget` too. For a server the service starts, set it in the environment settings of the user; the installer's removal clears the usual folder alone. The folder is closed to other accounts, which takes NTFS: on a stick without it the server keeps nothing, and says so. The printer of `printer install` prints into the usual folder.
+Every command of `selkies.exe` goes by it, so set it for `service forget` too. For a server the service starts, set it in the environment settings of the user; the installer's removal clears the usual folder alone. The folder is closed to other accounts, which takes NTFS: on a stick without it the server keeps nothing, and says so. The printer of `printer install` prints into the usual folder all the same. Make it in a prompt without the variable, and start the server with `--print-spool-path=%LOCALAPPDATA%\Selkies\print`, or what you print does not reach the page.
 
 The server removes what an earlier one left that was ended by force: it puts the display layout back as it starts, and an upload that stopped halfway, `.selkies-upload-` and a number, goes with the next upload into the same folder once it is a day old.
 
@@ -253,7 +253,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Capability | On Windows |
 | --- | --- |
 | Screen | Any monitor of the host, one stream each. Windows 10 draws a thin orange line around a monitor while it is streamed, which the page does not show. With `PIXELFLUX_WINDOWS_CAPTURE=dda` in the server's environment the screen comes from Desktop Duplication, which draws none, and shows no more of the lock screen and of prompts than on Windows 11 |
-| Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD, Intel, or Qualcomm GPU brings an encoder of them; the software encoders of the build elsewhere |
+| Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD or Intel GPU brings an encoder of them, which has not been tried on a real one yet; the software encoders of the build elsewhere |
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
 | Desktop audio | What every playback device plays (with surround sound, and where Windows [cannot leave out what the server plays](windows-drivers.md#sound), the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
 | Microphone | Played into a virtual cable, which applications record |
@@ -277,7 +277,7 @@ Not there yet: MIDI inputs for a client's MIDI devices, forwarding of USB device
 On Windows 11 the webcam of a client can be a camera of the computer, **Selkies Virtual Camera**, which needs no driver. This is there to try: the project's tests saw its picture in a browser on Windows Server 2025, with a made-up one in place of a webcam, but nobody has on a real computer yet, so [tell us](https://github.com/selkies-project/selkies/issues) what you find. Two things turn it on:
 
 - Tick **Bring a camera for applications** in the installer. To add it later, run `msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Camera` with the installer of the version you have, in a prompt started as administrator, and restart the server.
-- Start the server with `--webcam-enabled=true`, and turn the webcam on in the page.
+- Turn the webcam on in the page. `--webcam-enabled="false|locked"` keeps every page from it.
 
 The camera is there while a page sends its webcam, and goes 10 seconds after the last picture or with the server. An application that has it open then finds it unplugged. With `--webcam-on-start=demand` it is always there, and a page is asked for its webcam once an application opens it.
 
@@ -293,8 +293,8 @@ The page shows the webcam's switch disabled, as not available on this host, on W
 
 The displays of a session are the host's monitors: the primary first, then those of an installed Virtual Display Driver, then the rest. The dashboard shows them as **Display 1**, **Display 2**, and so on.
 
-- The display selector switches the window's stream to another display in place, and its last entry shows every display in a grid. A button beside each display opens it in a window of its own.
-- **Add screen** opens the second display in another window. **Extend** gives it the desktop beside the primary, **Duplicate** shows the primary on both.
+- The display selector switches the window's stream to another display in place, and **All displays in grid** shows every one. A button beside each display opens it in a window of its own.
+- **Add Screen** opens the second display in another window. **Extend** gives it the desktop beside the primary, **Duplicate** shows the primary on both.
 - With three monitors or more, all of them can stream at once.
 
 A viewer sees a display other than the primary only while a controller streams that display, and the primary at any other time. The link to a display copied for viewing or for control never holds the token of the page it was copied from.
