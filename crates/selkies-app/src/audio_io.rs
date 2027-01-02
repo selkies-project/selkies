@@ -669,30 +669,43 @@ fn open_input_device(
 ) -> Result<(Stream, Alive), String> {
     let named = |err: &dyn std::fmt::Display| format!("{device}: {err}");
     let config = device.default_input_config().map_err(|err| named(&err))?;
-    let encoder =
-        OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE).map_err(|err| named(&err))?;
-    let voice = Voice {
-        channels: usize::from(config.channels()).max(1),
-        encoder,
-        turn: Resampler::new(1, config.sample_rate(), OPUS_SAMPLE_RATE),
-        heard: Vec::new(),
-        frame: vec![0.0; OPUS_FRAME_SAMPLES_20MS],
-        mic,
-    };
+    let (format, rate) = (config.sample_format(), config.sample_rate());
+    let channels = usize::from(config.channels()).max(1);
     let alive = Alive::default();
-    let failed = alive.listener("microphone");
-    let format = config.sample_format();
-    let config = config.into();
-    let stream = match format {
-        SampleFormat::F32 => input_stream::<f32>(&device, config, voice, alive.clone(), failed),
-        SampleFormat::I16 => input_stream::<i16>(&device, config, voice, alive.clone(), failed),
-        SampleFormat::I32 => input_stream::<i32>(&device, config, voice, alive.clone(), failed),
-        SampleFormat::I24 => {
-            input_stream::<cpal::I24>(&device, config, voice, alive.clone(), failed)
-        }
-        SampleFormat::U16 => input_stream::<u16>(&device, config, voice, alive.clone(), failed),
-        SampleFormat::U8 => input_stream::<u8>(&device, config, voice, alive.clone(), failed),
-        _ => Err(cpal::Error::new(ErrorKind::UnsupportedConfig)),
+    let build = |buffer_size: BufferSize| {
+        let config = StreamConfig {
+            buffer_size,
+            ..config.into()
+        };
+        let encoder = OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE);
+        let voice = Voice {
+            channels,
+            encoder: encoder.map_err(|err| err.to_string())?,
+            turn: Resampler::new(1, rate, OPUS_SAMPLE_RATE),
+            heard: Vec::new(),
+            frame: vec![0.0; OPUS_FRAME_SAMPLES_20MS],
+            mic: mic.clone(),
+        };
+        let (device, alive) = (&device, alive.clone());
+        let failed = alive.listener("microphone");
+        let stream = match format {
+            SampleFormat::F32 => input_stream::<f32>(device, config, voice, alive, failed),
+            SampleFormat::I16 => input_stream::<i16>(device, config, voice, alive, failed),
+            SampleFormat::I32 => input_stream::<i32>(device, config, voice, alive, failed),
+            SampleFormat::I24 => input_stream::<cpal::I24>(device, config, voice, alive, failed),
+            SampleFormat::U16 => input_stream::<u16>(device, config, voice, alive, failed),
+            SampleFormat::U8 => input_stream::<u8>(device, config, voice, alive, failed),
+            _ => Err(cpal::Error::new(ErrorKind::UnsupportedConfig)),
+        };
+        stream.map_err(|err| err.to_string())
+    };
+    // PulseAudio hands over up to two seconds at a time where nothing is asked of it. What is held for
+    // the program is twice as much as is asked for, or as much, and what PipeWire brings at a time has
+    // to fit: that is 1024 samples at 48 kHz in a virtual machine, and with 10 ms some are lost each time.
+    let stream = if cfg!(target_os = "linux") {
+        build(BufferSize::Fixed(rate / 50)).or_else(|_| build(BufferSize::Default))
+    } else {
+        build(BufferSize::Default)
     };
     let stream = stream.map_err(|err| format!("{device} ({format}): {err}"))?;
     log::info!(target: "audio", "the microphone is {device}");
@@ -932,6 +945,31 @@ mod tests {
             count += 1;
         }
         assert!((49..=50).contains(&count), "a second is {count} packets");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a live host audio server with a microphone"]
+    fn the_microphone_comes_whole_and_as_it_is_heard() {
+        use std::time::Duration;
+
+        let (mic, mut sent) = tokio::sync::mpsc::channel(1_000);
+        let (_stream, _alive) = input_of(None, mic).expect("a microphone");
+        let _ = sent.blocking_recv().expect("sound");
+        std::thread::sleep(Duration::from_secs(1));
+        while sent.try_recv().is_ok() {}
+        let (begun, mut last, mut longest) = (Instant::now(), Instant::now(), Duration::ZERO);
+        let mut count = 0;
+        while begun.elapsed() < Duration::from_secs(10) {
+            while sent.try_recv().is_ok() {
+                (last, count) = (Instant::now(), count + 1);
+            }
+            longest = longest.max(last.elapsed());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("{count} packets of 500, the longest wait {longest:?}");
+        assert!((490..=510).contains(&count), "{count} packets");
+        assert!(longest < Duration::from_millis(200), "{longest:?}");
     }
 
     #[cfg(not(target_family = "wasm"))]
