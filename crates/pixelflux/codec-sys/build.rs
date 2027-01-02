@@ -103,6 +103,7 @@ const LIBS: &[Lib] = &[
 const PATCHED: &[(&str, &str, &str)] = &[
     ("x264", "x264_in_place", "x264_encoder_release_input"),
     ("x264", "x264_qp_offsets", "b_qp_offsets"),
+    ("x264", "x264_slice_motion", "b_slice_motion"),
     ("x265", "x265_input_layout", "param_input_layout"),
     ("x265", "x265_constant_blocks", "constantBlocks"),
     ("x265", "x265_qp_offsets", "bQpOffsets"),

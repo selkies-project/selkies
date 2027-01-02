@@ -11,6 +11,7 @@
 const PATCHED: &[&str] = &[
     "x264_in_place",
     "x264_qp_offsets",
+    "x264_slice_motion",
     "x265_input_layout",
     "x265_constant_blocks",
     "x265_qp_offsets",
