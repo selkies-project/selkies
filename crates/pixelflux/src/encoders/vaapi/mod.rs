@@ -71,12 +71,14 @@ use super::session::{RateSettings, check_host_frame};
 use super::sps::{ColorSignal, NoReorder, SRGB_TRANSFER, h264_frame_num_range};
 use crate::CaptureSettings;
 
-/// The slices an H.264 or HEVC picture is cut into, a decoder threading a frame across them.
-/// AMD's VCE is the exception for H.264: it codes a picture cut into four slices at less than
-/// half its one-slice rate (Radeon Pro VII, 2160p: 44.6 against 20.4 ms a frame, 1080p: 8.7
-/// against 5.7), where its HEVC and every other engine measured here cost nothing for them.
-/// The low-power H.264 of Skylake and Broxton is the other (`whole_picture_vdenc`), one slice
-/// where a session takes it, which it does only where the driver offers no full entry point.
+/// The slices an H.264 picture is cut into, a software decoder threading a frame across them.
+/// AMD's VCE is the exception: it codes a picture cut into four slices at less than half its
+/// one-slice rate (Radeon Pro VII, 2160p: 44.6 against 20.4 ms a frame, 1080p: 8.7 against 5.7),
+/// where every other engine measured here costs nothing for them. The low-power H.264 of Skylake
+/// and Broxton is the other (`whole_picture_vdenc`), one slice where a session takes it, which it
+/// does only where the driver offers no full entry point. An HEVC picture is one slice: no
+/// browser's decoder threads plain ones, and each costs its header and the prediction across its
+/// edge.
 const SLICES: u32 = 4;
 /// The bytes a coded buffer holds: the uncompressed picture and some, an upper bound on any
 /// frame.
@@ -1664,10 +1666,9 @@ impl VaapiEncoder {
                 fourcc_name(fourcc)
             ));
         }
-        let wanted_slices = if matches!(arm, Arm::H264(_)) && device.one_slice_h264(entrypoint) {
-            1
-        } else {
-            SLICES
+        let wanted_slices = match arm {
+            Arm::H264(_) if !device.one_slice_h264(entrypoint) => SLICES,
+            _ => 1,
         };
         let slices = match (&arm, slice_caps) {
             (Arm::H264(_) | Arm::H265(_), (Some(max), Some(structure))) => Some(slice_layout(

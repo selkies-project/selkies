@@ -335,11 +335,12 @@ fn a_key_frame_carries_the_sequence_and_a_delta_does_not() {
                 }
                 let packed: Vec<u32> = d.last_packed().into_iter().map(|p| p.0).collect();
                 let wanted: Vec<u32> = match codec {
-                    Codec::H264 | Codec::H265 => [
+                    Codec::H264 => [
                         vec![VAEncPackedHeaderSequence],
                         vec![VAEncPackedHeaderSlice; 4],
                     ]
                     .concat(),
+                    Codec::H265 => vec![VAEncPackedHeaderSequence, VAEncPackedHeaderSlice],
                     Codec::Av1 => vec![VAEncPackedHeaderSequence, VAEncPackedHeaderPicture],
                     _ => vec![],
                 };
@@ -349,8 +350,8 @@ fn a_key_frame_carries_the_sequence_and_a_delta_does_not() {
                 assert_eq!(
                     slices,
                     match codec {
-                        Codec::H264 | Codec::H265 => 4,
-                        Codec::Av1 => 1,
+                        Codec::H264 => 4,
+                        Codec::H265 | Codec::Av1 => 1,
                         _ => 0,
                     },
                     "{codec:?}"
@@ -1234,7 +1235,7 @@ fn hevc_on_gen9_ihd_disables_cross_slice_loop_filtering() {
                     .filter(|p| p.0 == VAEncPackedHeaderSlice)
                     .map(|p| nal(&p.1, if t == 0 { 19 } else { 1 }, true))
                     .collect();
-                assert_eq!(headers.len(), SLICES as usize, "{case} frame {t}");
+                assert_eq!(headers.len(), 1, "{case} frame {t}");
                 let ctu = 32u32;
                 let ctbs = (W as u32).div_ceil(ctu) * (H as u32).div_ceil(ctu);
                 let addr_bits = 32 - (ctbs - 1).leading_zeros();
@@ -2553,13 +2554,14 @@ fn a_bound_the_driver_drops_is_written_back() {
 }
 
 /// On AMD's VCE an H.264 picture is one slice, the cut that encoder codes at twice the rate of
-/// four; its HEVC, and every other device, keep four.
+/// four, and every other device keeps four. An HEVC picture is one slice on any.
 #[test]
 fn an_h264_picture_on_vce_is_one_slice() {
     for (vce, codec, wanted) in [
         (true, Codec::H264, 1),
-        (true, Codec::H265, 4),
+        (true, Codec::H265, 1),
         (false, Codec::H264, 4),
+        (false, Codec::H265, 1),
     ] {
         mock::reset(Driver::generous());
         let node = std::fs::File::open("/dev/null").unwrap();
@@ -2595,7 +2597,7 @@ fn h264_avoids_a_low_power_encoder_that_codes_one_slice() {
     for (whole_picture, entrypoints, codec, low_power, slices) in [
         (true, &both, Codec::H264, false, 4),
         (true, &low_power_only, Codec::H264, true, 1),
-        (true, &both, Codec::H265, true, 4),
+        (true, &both, Codec::H265, true, 1),
         (false, &both, Codec::H264, true, 4),
     ] {
         let mut driver = Driver::generous();
@@ -2641,7 +2643,7 @@ fn skylake_and_broxton_are_told_by_their_pci_ids() {
 /// no session at all.
 #[test]
 fn a_session_cuts_no_more_slices_than_the_driver_takes() {
-    for codec in [Codec::H264, Codec::H265] {
+    for (codec, most) in [(Codec::H264, 2), (Codec::H265, 1)] {
         for max in [1, 2] {
             let mut few = Driver::generous();
             few.attributes.retain(|a| a.0 != VAConfigAttribEncMaxSlices);
@@ -2652,7 +2654,7 @@ fn a_session_cuts_no_more_slices_than_the_driver_takes() {
             encode(&mut enc, 0, true);
             assert_eq!(
                 mock::with(|d| d.last_buffers(VAEncSliceParameterBufferType).len()),
-                max as usize,
+                max.min(most) as usize,
                 "{codec:?}"
             );
         }
