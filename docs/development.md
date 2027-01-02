@@ -45,6 +45,8 @@ When contributing, please follow the overall style of the code, and the names of
 
 Contact information for contributors currently available for paid consulting tasks is available by request in [Discord](https://discord.gg/wDNGDeSW5F).
 
+Selkies has worked together with [Xpra](https://github.com/Xpra-org/xpra) and [neko](https://github.com/m1k1o/neko) and received influences from both.
+
 ### Maintainers
 
 These people make structural decisions for this project and press the `Merge Pull Request` button.
