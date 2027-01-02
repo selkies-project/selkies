@@ -8,13 +8,18 @@
 // headers of one past level 5.2's 36,864 macroblocks as they arrive in RTP, so
 // the page has to ask for less there, and for the whole size on every other
 // codec and transport. A size the operator fixed is not the page's to change:
-// the server's log names it.
+// the server's log names it. Past 4K x264 codes a picture in up to eight slices,
+// and each engine's decoder has to put them together while everything moves.
+import { spawn } from 'node:child_process';
+
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
+import { ENGINES } from '../lib/browsers.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
-import { Host } from '../lib/host.ts';
+import { Host, suitesBin } from '../lib/host.ts';
 import { launchClient, settingsChange } from '../lib/page.ts';
+import { checkPicture, CLEAN_FRACTION, type Checked } from '../lib/scene.ts';
 import { waitWrVideo, waitWsVideo, type VideoSize } from '../lib/stream.ts';
 
 const WINDOW = { width: 4500, height: 3000 };
@@ -112,3 +117,38 @@ test('fixed', async () => {
     }
     res.finish();
 });
+
+for (const engine of ENGINES) {
+    test(`slices-${engine}`, async () => {
+        const res = new Checks(`large-picture-slices-${engine}`);
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            const { url } = await host.start({ label: `slices-${engine}`, mode: 'websockets', env: { SELKIES_ENCODER: 'h264enc', SELKIES_FRAMERATE: '15' } });
+            const client = await launchClient(url, { mode: 'websockets', engine, viewport: WINDOW });
+            const [width, height] = WHOLE.split('x');
+            let painter: ReturnType<typeof spawn> | null = null;
+            try {
+                const size = await settled(() => waitWsVideo(client.page, 5), WHOLE);
+                res.check('the whole size is shown', size === WHOLE, size);
+                painter = spawn(suitesBin('motion-scene'), [process.env.E2E_DISPLAY ?? '', width, height, '15'], { stdio: 'ignore' });
+                const seen = new Map<number, Checked>();
+                for (const until = Date.now() + 40_000; Date.now() < until && seen.size < 20;) {
+                    const picture = await checkPicture(client.page);
+                    // Between two pictures the code strip may be read half drawn.
+                    if (picture && picture.ambiguous === 0 && picture.index > 0) seen.set(picture.index, picture);
+                    await sleep(100);
+                }
+                const broken = [...seen.values()].filter((p) => p.mismatch > CLEAN_FRACTION);
+                res.check('twenty moving pictures are read', seen.size >= 20, seen.size);
+                res.check('and each is the one it says it is, in every slice', broken.length === 0, broken.slice(0, 3));
+            } finally {
+                painter?.kill();
+                await client.browser.close();
+            }
+        } finally {
+            await host.stop();
+            await host.close();
+        }
+        res.finish();
+    });
+}
