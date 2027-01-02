@@ -193,7 +193,8 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
    */
   const extend = (stamp: number): number => {
     const base = newest ?? stamp;
-    return base + ((stamp - base) | 0);
+    // Math.imul wraps its product to a signed 32-bit number, as the difference has to be
+    return base + Math.imul(stamp - base, 1);
   };
   /** Which blocks hold a tile's pixels, and how many. */
   let held = new Uint8Array(0);
