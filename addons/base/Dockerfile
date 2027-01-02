@@ -568,17 +568,14 @@ USER 0
 # so the committed layer keeps the setuid bit on a file owned by uid 1000,
 # which the kernel refuses to honor.
 SHELL ["/bin/sh", "-c"]
-# Enable sudo through sudo-root with uid 0.
-# `restore` returns the owners and bits recorded when the build released them.
+# `restore` returns the owners and bits recorded when the build released them,
+# and with them sudo, which works through sudo-root with uid 0.
 # The uid-1000 fakeroot layers above install helpers of their own (polkit's
 # agent helper and pkexec, utempter) that no record covers and that really
 # belong to uid 1000, and the kernel honors neither bit on a file it does not
 # own, so those are named here. Every image layered on this one releases what
 # it inherits the same way and names the helpers its own packages bring.
 RUN selkies-privileged-files restore && \
-    if [ -d "/usr/libexec/sudo" ]; then SUDO_LIB="/usr/libexec/sudo"; else SUDO_LIB="/usr/lib/sudo"; fi && \
-    chown -R -f -h --no-preserve-root root:root /usr/bin/sudo-root /etc/sudo.conf /etc/sudoers /etc/sudoers.d /etc/sudo_logsrvd.conf "${SUDO_LIB}" || echo 'Failed to provide root permissions in some paths relevant to sudo' && \
-    chmod -f 4755 /usr/bin/sudo-root || echo 'Failed to set chmod setuid for root' && \
     for helper in /usr/lib/polkit-1/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1 /usr/bin/pkexec; do \
         if [ -e "$helper" ]; then chown -f root:root "$helper" && chmod -f 4755 "$helper" || echo "Failed to restore setuid for $helper"; fi; \
     done && \

@@ -12,6 +12,8 @@
 # update to any package owning one -- util-linux, shadow, sudo, fuse3, dbus --
 # fails such a layer outright. `release` records what is privileged and hands
 # it to the session user; `restore` puts every recorded owner and bit back.
+# sudo's plugins and settings go along: they have no bit to find them by, but
+# are root's as well, since sudo takes them from nobody else.
 #
 # Both need the real chown syscall, which a build stage has before `USER 1000`.
 # A running session reaches it through `sudo-root`, which is itself one of the
@@ -24,16 +26,50 @@ set -eu
 manifest="/var/lib/selkies-privileged-files"
 session="1000:1000"
 
+# What sudo takes from root alone, whichever files its package has by now
+own_sudo() {
+    for path in /etc/sudo.conf /etc/sudoers /etc/sudoers.d /etc/sudo_logsrvd.conf \
+        /usr/libexec/sudo /usr/lib/sudo /usr/bin/sudo-root; do
+        if [ -e "${path}" ]; then chown -R -h "$1" "${path}"; fi
+    done
+}
+
+# /usr/bin/sudo is a link to fakeroot and the real one is sudo-root. An update
+# to sudo puts its own program back in that place, unless the package's system
+# for such a choice knows of it: the alternatives where sudo is one of them
+# (Ubuntu), else a diversion (Debian).
+keep_alias() {
+    [ "$(readlink /usr/bin/sudo)" = /usr/bin/fakeroot ] && [ -e /usr/bin/sudo-root ] || return 0
+    if [ "$(readlink /usr/bin/sudo-root)" = /etc/alternatives/sudo ]; then
+        real="$(readlink -f /usr/bin/sudo-root)"
+        ln -snf "${real}" /usr/bin/sudo-root
+        set -- --slave /usr/bin/sudoedit sudoedit "${real}"
+        if [ -e /usr/sbin/visudo.ws ]; then set -- "$@" --slave /usr/sbin/visudo visudo /usr/sbin/visudo.ws; fi
+        update-alternatives --quiet --install /usr/bin/sudo sudo /usr/bin/fakeroot 1 "$@"
+        update-alternatives --quiet --set sudo /usr/bin/fakeroot
+    elif [ -z "$(dpkg-divert --list /usr/bin/sudo)" ]; then
+        dpkg-divert --quiet --local --no-rename --divert /usr/bin/sudo-root --add /usr/bin/sudo
+    fi
+}
+
 case "${1:-}" in
     release)
         # Releasing twice would record the released state as the truth
         if [ -e "${manifest}" ]; then exit 0; fi
+        keep_alias
         find / -xdev -perm /6000 -printf '%#m %U %G %p\n' | sort -k4 > "${manifest}"
         cut -d' ' -f4- "${manifest}" | while read -r path; do
             chown "${session}" "${path}"
         done
+        own_sudo "${session}"
+        # Written by root just now, where the package database is the session's
+        chown -h "${session}" /usr/bin/sudo /usr/bin/sudoedit /usr/sbin/visudo /etc/alternatives/sudo* \
+            /etc/alternatives/visudo* /var/lib/dpkg/alternatives/sudo /var/lib/dpkg/diversions* 2>/dev/null || true
         ;;
     restore)
+        own_sudo root:root
+        # An update under fakeroot leaves it writable, which visudo objects to
+        if [ -e /etc/sudoers ]; then chmod 0440 /etc/sudoers; fi
         while read -r mode owner group path; do
             [ -e "${path}" ] || continue
             # chown drops the bits, so the mode goes back after the ownership
