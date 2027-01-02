@@ -33,6 +33,7 @@ x11rb::atom_manager! {
         WM_TAKE_FOCUS,
         _NET_ACTIVE_WINDOW,
         _NET_CLIENT_LIST,
+        _NET_CURRENT_DESKTOP,
         _NET_SUPPORTING_WM_CHECK,
         _NET_WM_PID,
         _NET_WM_STATE,
@@ -1966,5 +1967,27 @@ fn a_host_without_an_agent_screen_is_heard_before_the_root_windows_property() {
     assert!(client.until(Duration::from_secs(3), |c| c.active_window() == Some(window)));
     assert!(client.agent_windows().is_empty());
     assert!(client.mpx_devices().agent_ptr.is_none(), "a seat was made");
+    manager.stop();
+}
+
+/// `wmctrl -a` and `xdotool windowactivate` ask for the window's desktop, which is all of them.
+#[test]
+fn activating_an_agents_window_leaves_the_user_on_the_desktop() {
+    let Some((_server, display, client, manager, _agent_ptr, agent_kbd)) = spawn_mpx_test_session() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let (user_win, _agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
+    let ask = |window: Window, kind: u32, value: u32| {
+        let event = ClientMessageEvent::new(32, window, kind, [value, 0, 0, 0, 0]);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let sent = client.conn.send_event(false, client.root, mask, event);
+        sent.unwrap().check().unwrap();
+    };
+    ask(client.root, client.atoms._NET_CURRENT_DESKTOP, 0xffff_ffff);
+    ask(agent_win, client.atoms._NET_ACTIVE_WINDOW, 2);
+    client.settle();
+    assert_eq!(client.active_window(), Some(user_win));
+    assert_eq!(client.core_focus(), user_win);
+    assert_eq!(client.agent_focus(agent_kbd), agent_win);
     manager.stop();
 }

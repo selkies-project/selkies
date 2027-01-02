@@ -3714,7 +3714,11 @@ impl Manager {
             return;
         }
         if e.type_ == a._NET_CURRENT_DESKTOP {
-            self.dispatch(Event::ActivateDesktop(data[0]));
+            // A program that activates a window goes to the window's desktop first, and sends this
+            // for one that is on all of them, as those of the agent screen are.
+            if data[0] != ALL_DESKTOPS {
+                self.dispatch(Event::ActivateDesktop(data[0]));
+            }
             return;
         }
         if e.type_ == a._NET_SHOWING_DESKTOP {
