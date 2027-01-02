@@ -7031,3 +7031,31 @@ async fn the_audio_forgets_a_page_cut_in_its_handshake() {
     assert!(rig.seat(page, "", "", None).await.is_none(), "it was gone");
     assert_eq!(engine.client_capability(id), None);
 }
+
+/// A page comes back as its grace ends, while the keys it held are let go.
+#[tokio::test]
+async fn a_page_back_as_its_grace_ends_keeps_its_display() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *rig.input.hold_release.lock() = Some(hold.clone());
+    owner.client().set_closed(Some(1006));
+    owner.conn.teardown().await;
+    let ends = async {
+        while rig.input.hold_release.lock().is_some() {
+            settle().await;
+        }
+    };
+    let ends = tokio::time::timeout(Duration::from_secs(5), ends).await;
+    assert!(ends.is_ok(), "what it held is let go");
+    let back = rig.owner("a").await;
+    hold.notify_one();
+    settle().await;
+    assert_eq!(*rig.input.released.lock(), 1);
+    assert!(
+        rig.service.reg.lock().owns(back.id(), PRIMARY_DISPLAY),
+        "the display was taken from the page that came back"
+    );
+    assert!(rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY));
+}

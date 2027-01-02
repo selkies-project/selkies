@@ -2101,12 +2101,18 @@ pub(crate) async fn teardown_if_unclaimed(
         }
         break;
     }
+    // Ahead of the last look, behind which nothing is awaited: a page seated meanwhile keeps the
+    // display. What is held as the service goes down ends with the input stack.
+    if held
+        && !service.stopping()
+        && !claimed(&service)
+        && let Some(input) = service.input()
+    {
+        input.release_held_input().await;
+    }
     if claimed(&service) {
         info!(target: "ws", "Display '{display_id}' was claimed by a new connection during the grace period; teardown skipped.");
         return;
-    }
-    if held && let Some(input) = service.input() {
-        input.release_held_input().await;
     }
     {
         let mut st = service.st.lock();

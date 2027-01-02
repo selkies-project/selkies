@@ -639,6 +639,8 @@ impl Tokens for FakeTokens {
 pub struct FakeInput {
     pub messages: Mutex<Vec<(String, String, ClientId)>>,
     pub released: Mutex<u32>,
+    /// Holds the next release of what is held, once it is asked for, until notified.
+    pub hold_release: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub gamepads: Mutex<Vec<ClientId>>,
     pub lost_slots: Mutex<Vec<(ClientId, Vec<u32>)>>,
     pub lost_midi: Mutex<Vec<ClientId>>,
@@ -657,6 +659,10 @@ impl Input for FakeInput {
             .push((message.to_string(), display_id.to_string(), conn_id));
     }
     async fn release_held_input(&self) {
+        let hold = self.hold_release.lock().take();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         *self.released.lock() += 1;
     }
     async fn release_gamepads_for_conn(&self, conn_id: ClientId) {
