@@ -3551,7 +3551,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_connection_verdict_has_moonlights_hysteresis() {
+    fn the_connection_verdict_has_a_hysteresis() {
         assert_eq!(
             verdicts(&[1.0], 60),
             vec![],

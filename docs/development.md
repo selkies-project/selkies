@@ -41,12 +41,6 @@ Regardless of your experience level, there is always something that you could he
 
 When contributing, please follow the overall style of the code, and the names of all variables, classes, or functions should be unambiguous and as less generic/confusing as possible.
 
-## Influenced Projects
-
-Currently in collaboration and received influences from: <https://github.com/Xpra-org/xpra>, <https://github.com/m1k1o/neko>
-
-Provided heavy influences to other projects: <https://github.com/nestriness/nestri>, <https://github.com/Steam-Headless/docker-steam-headless>, <https://github.com/ai-dock>
-
 ## Contributors
 
 Contact information for contributors currently available for paid consulting tasks is available by request in [Discord](https://discord.gg/wDNGDeSW5F).
@@ -92,7 +86,7 @@ This section is a knowledge base for code contributions and development.
 
 ## Resources
 
-- **Our [Documentation](README.md) and [Issues](https://github.com/selkies-project/selkies/issues)/[Pull Requests](https://github.com/selkies-project/selkies/pulls)** (including closed Issues/Pull Requests) and <https://github.com/m1k1o/neko/issues/371>
+- **Our [Documentation](README.md) and [Issues](https://github.com/selkies-project/selkies/issues)/[Pull Requests](https://github.com/selkies-project/selkies/pulls)** (including closed Issues/Pull Requests)
 
 - Projects behind the current media stack, including the native crates in this workspace: the `rtc-*` crates of [webrtc-rs](https://github.com/webrtc-rs/rtc) (the sans-IO crates the WebRTC stack is built over, `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` vendored under `crates/selkies-rtc/vendor`), [`pixelflux`](https://github.com/selkies-project/selkies/tree/main/crates/pixelflux) (screen capture and video encoding), and [`pcmflux`](https://github.com/selkies-project/selkies/tree/main/crates/pcmflux) (audio capture and Opus encoding)
 

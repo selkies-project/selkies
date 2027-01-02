@@ -46,18 +46,6 @@ export SDL_JOYSTICK_DEVICE=/dev/input/event1000:/dev/input/event1001:/dev/input/
 
 Check the [Input Interposer README.md](https://github.com/selkies-project/selkies/tree/main/addons/input-interposer/README.md) documentation for usage instruction and compiling information on other platforms.
 
-Check the following links for explanations of similar, but different attempts, for reference:
-
-<https://github.com/Steam-Headless/dumb-udev>
-
-<https://github.com/games-on-whales/inputtino>
-
-<https://github.com/games-on-whales/inputtino/tree/stable/src/uhid>
-
-<https://games-on-whales.github.io/wolf/stable/dev/fake-udev.html>
-
-<https://github.com/games-on-whales/wolf/tree/stable/src/fake-udev>
-
 ## fake-udev
 
 The [fake-udev](https://github.com/selkies-project/selkies/tree/main/addons/fake-udev) addon provides a `libudev` shared library (`libudev.so.1`) designed to be used with `LD_PRELOAD`. It intercepts `libudev` calls and adds a fixed set of virtual gamepads to what the system's `libudev` reports, so that applications which discover input devices through `libudev` (for example, via `udev_enumerate_scan_devices`) find the Selkies virtual gamepads; a pad is listed only while the interposer serves it, and one served later arrives as a hotplug add, so a scanner never opens a node that would only time out. A running udev daemon is no substitute on this backend: the pads exist only as interposer sockets, so a real `libudev` query never reports them (the [kernel devices](#kernel-gamepads) are the case where it does). fake-udev covers discovery and the [Input Interposer](#input-interposer) covers the device itself — applications that enumerate through `libudev` need both, and, like the interposer, it uses `LD_PRELOAD` by design.

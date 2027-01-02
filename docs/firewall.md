@@ -45,7 +45,7 @@ A Docker host carries a bridge for its containers (`docker0`, and a `br-…` bri
 
 ### Restricting the Ports: Port Range, UDP Mux, TCP Mux, and ICE-lite
 
-Instead of the whole ephemeral UDP range above, the ports WebRTC uses on the host can be confined, the way Pion-based servers do it:
+Instead of the whole ephemeral UDP range above, the ports WebRTC uses on the host can be confined:
 
 - **Port range** (`--webrtc-port-range=50000-50100`, `SELKIES_WEBRTC_PORT_RANGE`): every session's host ICE candidate binds a UDP port inside the window, tried in random order so concurrent sessions sharing one window spread without coordination. Open or forward exactly that range (`-p 50000-50100:50000-50100/udp`, without remapping). This is distinct from the TURN relay's `TURN_MIN_PORT`/`TURN_MAX_PORT`.
 - **UDP mux** (`--webrtc-udp-mux-port=59000`, `SELKIES_WEBRTC_UDP_MUX_PORT`): every session shares one UDP port, bound once on each host address as the webrtc mode starts; sessions are told apart by their ICE username fragment, and STUN discovery rides the same port. Open or forward that single port (`-p 59000:59000/udp`). A port range set beside it is unused.
