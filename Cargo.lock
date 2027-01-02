@@ -8741,6 +8741,8 @@ dependencies = [
  "as-raw-xcb-connection",
  "gethostname",
  "libc",
+ "libloading 0.8.9",
+ "once_cell",
  "rustix 1.1.7",
  "x11rb-protocol 0.14.0",
  "xcursor",
