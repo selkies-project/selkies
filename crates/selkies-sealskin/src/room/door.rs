@@ -155,7 +155,7 @@ pub enum DoorError {
 }
 
 /// What somebody is given at the door.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Ticket {
     /// By which the same person comes in again.
     pub link: RoomLink,
@@ -168,6 +168,17 @@ pub struct Ticket {
     cookies: String,
     tls: TlsPolicy,
     reach: Reach,
+}
+
+impl std::fmt::Debug for Ticket {
+    /// Without the cookies, which let in as the token does.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ticket")
+            .field("link", &self.link)
+            .field("permission", &self.permission)
+            .field("rules", &self.rules)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The links a room is shared by.
@@ -361,6 +372,22 @@ mod tests {
     use super::*;
 
     const ROOM: &str = "0c000000-0000-4000-8000-000000000007";
+
+    #[test]
+    fn nothing_that_lets_in_is_printed() {
+        let link = "https://seal.example/room/0c000000-0000-4000-8000-00000000000a?token=secret";
+        let ticket = Ticket {
+            link: RoomLink::parse(link).expect("a link"),
+            permission: Permission::Participant,
+            rules: Rules::default(),
+            invites: Invites::default(),
+            cookies: "collab_token_x=secret".to_owned(),
+            tls: TlsPolicy::SystemRoots,
+            reach: Reach::Anywhere,
+        };
+        let printed = format!("{ticket:?}");
+        assert!(!printed.contains("secret"), "{printed}");
+    }
 
     #[test]
     fn a_rooms_address_is_told_from_every_other() {

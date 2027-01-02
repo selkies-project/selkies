@@ -258,9 +258,15 @@ impl Heard {
         let list = |key: &str| said.get(key).and_then(Value::as_array);
         Some(match said.get("type")?.as_str()? {
             "state_update" => {
-                let people = list("viewers")?.iter().take(MOST_PEOPLE);
+                // The server lists whoever was ever there. Who is there is not to be cut off by them.
+                let is_there = |one: &&Value| one.get("online") == Some(&Value::Bool(true));
+                let mut listed: Vec<&Value> = list("viewers")?.iter().collect();
+                if listed.len() > MOST_PEOPLE {
+                    listed.sort_by_key(|one| !is_there(one));
+                    listed.truncate(MOST_PEOPLE);
+                }
                 Self::State(RoomState {
-                    people: people.filter_map(Person::read).collect(),
+                    people: listed.into_iter().filter_map(Person::read).collect(),
                     speaker: token(said.get("designated_speaker")),
                 })
             }
@@ -344,6 +350,13 @@ fn app(app: &Value) -> Option<RoomApp> {
     })
 }
 
+/// A line of chat as it is sent and as the room says it.
+#[must_use]
+pub fn line_of(text: &str) -> String {
+    let line: String = text.trim().chars().take(LONGEST_LINE).collect();
+    line.trim_end().to_owned()
+}
+
 /// What is asked of the server. It hears those of the host from the host alone.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
@@ -391,7 +404,7 @@ impl Ask {
                 ("set_username", json!({ "username": name }))
             }
             Self::Say { text, answers } => {
-                let text: String = text.trim().chars().take(LONGEST_LINE).collect();
+                let text = line_of(text);
                 let mut fields = json!({ "message": text });
                 if let Some(answers) = answers {
                     fields["replyTo"] = json!(answers);
@@ -448,6 +461,19 @@ mod tests {
         lines
             .map(|line| Heard::read(line).unwrap_or_else(|| panic!("{line}")))
             .collect()
+    }
+
+    #[test]
+    fn who_is_there_is_not_cut_off_by_all_who_left() {
+        let person = |n: usize, online: bool| json!({ "token": n.to_string(), "username": "a", "online": online });
+        let gone = (0..3_000).map(|n| person(n, false));
+        let viewers: Vec<Value> = gone.chain([person(9_999, true)]).collect();
+        let said = json!({ "type": "state_update", "viewers": viewers });
+        let Some(Heard::State(state)) = Heard::read(&said.to_string()) else {
+            panic!("a state");
+        };
+        assert!(state.person("9999").is_some(), "the one who reads this");
+        assert!(state.people.len() <= MOST_PEOPLE);
     }
 
     #[test]

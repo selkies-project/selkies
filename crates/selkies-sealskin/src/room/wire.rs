@@ -32,10 +32,12 @@ use tokio_websockets::{CloseCode, Message};
 
 use super::door::Ticket;
 use super::media::{Kind, Packet, PublicId};
-use super::words::{Ask, Heard};
+use super::words::{Ask, Heard, Permission};
 
-/// The largest message: a list of applications with their pictures in it.
+/// The largest message: for the host a list of applications with their pictures in it, and for a guest,
+/// whom the server may be a stranger's to, a list of people or a packet.
 const MOST: usize = 16 * 1024 * 1024;
+const MOST_FOR_A_GUEST: usize = 4 * 1024 * 1024;
 /// The server pings every 20 seconds, so a connection that says nothing for this long is gone.
 const SILENT: Duration = Duration::from_secs(65);
 /// How long a connection has to open, and the longest between two tries.
@@ -231,7 +233,11 @@ impl Wire {
             url::form_urlencoded::byte_serialize(self.ticket.token().as_bytes()).collect();
         let path = format!("/ws/room/{}?token={token}", self.ticket.link.session());
         let config = self.ticket.config("/");
-        let opened = tokio::time::timeout(OPENS, open_beside(&config, &path, MOST)).await;
+        let most = match self.ticket.permission {
+            Permission::Controller => MOST,
+            Permission::Participant | Permission::ReadOnly => MOST_FOR_A_GUEST,
+        };
+        let opened = tokio::time::timeout(OPENS, open_beside(&config, &path, most)).await;
         let socket = match opened {
             Ok(Ok(socket)) => socket,
             // The token is nobody's any more, or the session is over.
