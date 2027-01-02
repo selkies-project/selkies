@@ -439,6 +439,11 @@ fn a_service_reads_back_every_value_the_container_was_given() {
         ),
         ("lines that name variables", "CERT", "{\nPATH=/nowhere\n}"),
         ("a name no shell takes", "app.kubernetes.io", "x"),
+        ("a user's number", "UID", "1000"),
+        ("the number a program runs as", "EUID", "1000"),
+        ("the parent's number", "PPID", "1"),
+        ("bash's own options", "BASHOPTS", "extglob"),
+        ("the shell's own options", "SHELLOPTS", "braceexpand"),
     ] {
         let mut writer = Command::new("bash");
         writer
