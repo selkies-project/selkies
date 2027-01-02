@@ -19,6 +19,11 @@
 //! restores the operator's menu and value), and only then the paint-over and threading
 //! defaults, which depend on the resolved encoder. A service task that dies logs the error
 //! and clears the active mode, so the status route tells the truth.
+//!
+//! A switch runs on a task of its own to its end, whether or not its asker waits for it: the page
+//! that asks is often the first to go, and hyper drops a request's handler with its connection. A
+//! switch dropped between the stop of one service and the start of the next would leave a mode
+//! named that nothing serves.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,10 +77,12 @@ struct Active {
     generation: u64,
 }
 
-/// The server's supervisor: the registered services, the active one, and the switch lock.
+/// The server's supervisor: the registered services, the active one, and the switch lock. A clone
+/// is the same supervisor.
+#[derive(Clone)]
 pub struct ModeSupervisor {
-    services: Vec<(String, Arc<dyn StreamingService>)>,
-    lock: tokio::sync::Mutex<()>,
+    services: Arc<[(String, Arc<dyn StreamingService>)]>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     active: Arc<Mutex<Active>>,
 }
 
@@ -83,8 +90,8 @@ impl ModeSupervisor {
     /// A supervisor over `services`, in the order given, none active yet.
     pub fn new(services: Vec<(String, Arc<dyn StreamingService>)>) -> ModeSupervisor {
         ModeSupervisor {
-            services,
-            lock: tokio::sync::Mutex::new(()),
+            services: services.into(),
+            lock: Arc::default(),
             active: Arc::new(Mutex::new(Active {
                 mode: None,
                 task: None,
@@ -159,34 +166,8 @@ impl ModeSupervisor {
         }));
     }
 
-    /// Stop whatever runs, for shutdown.
-    pub async fn stop(&self) {
-        let _guard = self.lock.lock().await;
-        self.stop_service().await;
-    }
-}
-
-/// Bring the settings in line with the transport about to start.
-fn apply_mode_to_settings(mode: &str) {
-    let mut s = settings_mut();
-    s.set_str("mode", mode.to_string());
-    s.apply_webrtc_encoder_filter();
-    s.resolve_paint_over_default();
-    s.resolve_cpu_encode_threading_default();
-}
-
-#[async_trait]
-impl Supervisor for ModeSupervisor {
-    fn current_mode(&self) -> Option<String> {
-        self.active.lock().mode.clone()
-    }
-
-    fn available_modes(&self) -> Vec<String> {
-        let offered = self.services.iter().filter(|(mode, s)| s.offers(mode));
-        offered.map(|(mode, _)| mode.clone()).collect()
-    }
-
-    async fn switch_to_mode(&self, mode: &str) -> Result<(), String> {
+    /// The switch itself ([`Supervisor::switch_to_mode`]), which nothing may drop halfway.
+    async fn switch(&self, mode: &str) -> Result<(), String> {
         let Some(service) = self.service(mode) else {
             return Err(format!("Service {mode} not found"));
         };
@@ -219,6 +200,39 @@ impl Supervisor for ModeSupervisor {
         }
         self.start_service(mode, service);
         Ok(())
+    }
+
+    /// Stop whatever runs, for shutdown.
+    pub async fn stop(&self) {
+        let _guard = self.lock.lock().await;
+        self.stop_service().await;
+    }
+}
+
+/// Bring the settings in line with the transport about to start.
+fn apply_mode_to_settings(mode: &str) {
+    let mut s = settings_mut();
+    s.set_str("mode", mode.to_string());
+    s.apply_webrtc_encoder_filter();
+    s.resolve_paint_over_default();
+    s.resolve_cpu_encode_threading_default();
+}
+
+#[async_trait]
+impl Supervisor for ModeSupervisor {
+    fn current_mode(&self) -> Option<String> {
+        self.active.lock().mode.clone()
+    }
+
+    fn available_modes(&self) -> Vec<String> {
+        let offered = self.services.iter().filter(|(mode, s)| s.offers(mode));
+        offered.map(|(mode, _)| mode.clone()).collect()
+    }
+
+    async fn switch_to_mode(&self, mode: &str) -> Result<(), String> {
+        let (modes, mode) = (self.clone(), mode.to_string());
+        let switch = tokio::spawn(async move { modes.switch(&mode).await });
+        switch.await.unwrap_or_else(|e| Err(e.to_string()))
     }
 
     async fn sessions(&self) -> Vec<Json> {
@@ -316,6 +330,8 @@ mod tests {
         started: AtomicUsize,
         stopped: AtomicUsize,
         end: Notify,
+        /// Holds the next end, once it is asked for, until told.
+        hold_end: Mutex<Option<Arc<Notify>>>,
         running: Mutex<bool>,
         die: bool,
         /// The modes entered, and one that cannot be.
@@ -329,6 +345,7 @@ mod tests {
                 started: AtomicUsize::new(0),
                 stopped: AtomicUsize::new(0),
                 end: Notify::new(),
+                hold_end: Mutex::default(),
                 running: Mutex::new(false),
                 die,
                 entered: Mutex::default(),
@@ -363,6 +380,10 @@ mod tests {
             }
             *self.running.lock() = true;
             self.end.notified().await;
+            let hold = self.hold_end.lock().take();
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
             *self.running.lock() = false;
             Ok(())
         }
@@ -503,6 +524,69 @@ mod tests {
             (mode().as_str(), counts()),
             ("webtransport", ((2, 1), (2, 2)))
         );
+        sup.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_switch_runs_to_its_end_after_its_asker_left() {
+        if crate::http::testing::rerun_alone(
+            "http::supervisor::tests::a_switch_runs_to_its_end_after_its_asker_left",
+        ) {
+            return;
+        }
+        use tower::ServiceExt;
+        let (ws, rtc) = (Fake::new(false), Fake::new(false));
+        crate::http::testing::ensure_settings();
+        let sup = Arc::new(ModeSupervisor::new(vec![
+            ("websockets".into(), ws.clone()),
+            ("webrtc".into(), rtc.clone()),
+        ]));
+        let until = |reached: Box<dyn Fn() -> bool>| async move {
+            let polled = async {
+                while !reached() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let waited = tokio::time::timeout(Duration::from_secs(5), polled).await;
+            waited.is_ok()
+        };
+        let (runs, stopped) = (ws.clone(), ws.clone());
+        sup.switch_to_mode("websockets").await.unwrap();
+        assert!(until(Box::new(move || *runs.running.lock())).await);
+        let hold = Arc::new(Notify::new());
+        *ws.hold_end.lock() = Some(hold.clone());
+        let config = crate::http::HttpConfig {
+            enable_dual_mode: true,
+            ..Default::default()
+        };
+        let state = crate::http::AppState::new(config, sup.clone());
+        let request = axum::http::Request::post("/api/switch")
+            .body(axum::body::Body::from(r#"{"mode": "webrtc"}"#))
+            .unwrap();
+        // The service was told to stop, and the request goes as it does with its connection.
+        tokio::select! {
+            biased;
+            answer = crate::http::build(state, Vec::new()).oneshot(request) => {
+                panic!("answered before its asker left: {answer:?}")
+            }
+            told = until(Box::new(move || stopped.stopped.load(Ordering::SeqCst) == 1)) => {
+                assert!(told, "the switch began");
+            }
+        }
+        hold.notify_one();
+        let serves = rtc.clone();
+        assert!(
+            until(Box::new(move || *serves.running.lock())).await,
+            "mode {:?} is named and nothing serves it",
+            sup.current_mode()
+        );
+        assert_eq!(sup.current_mode().as_deref(), Some("webrtc"));
+        // No stop is left over to end the next start at once.
+        sup.switch_to_mode("websockets").await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(*ws.running.lock() && !*rtc.running.lock());
         sup.stop().await;
     }
 
