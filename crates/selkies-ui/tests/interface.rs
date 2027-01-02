@@ -3721,6 +3721,14 @@ fn the_cameras_stand_over_the_stream_while_the_interface_is_closed() {
         ui.scene().find("room:face:bob").is_none(),
         "no picture came"
     );
+    let top = |ui: &SelkiesUi| ui.scene().find("room:face:ann").expect("Ann").rect[1];
+    let free = top(&ui);
+    ui.state.room.as_mut().expect("a room").camera = true;
+    ui.rebuild();
+    assert!(
+        top(&ui) >= 28.0 && top(&ui) > free,
+        "under the window's badges"
+    );
     let _ = press(&mut ui, "room:face:ann");
     assert!(ui.state.dashboard_open, "a press opens the room");
     assert_eq!(ui.state.active_tab, room_view());

@@ -944,7 +944,10 @@ impl Stage<'_> {
         let (edge, gap) = (self.px(12.0), self.look.gap());
         let wide = self.px(if self.is_narrow() { 96.0 } else { 148.0 });
         let high = wide * 0.75;
-        let fit = ((h - edge * 2.0 + gap) / (high + gap)).floor().max(0.0) as usize;
+        // The window's own badges of an open camera and microphone stand over them.
+        let badges = panels::room::is_open(self.state);
+        let from = if badges { self.px(36.0) } else { edge };
+        let fit = ((h - from - edge + gap) / (high + gap)).floor().max(0.0) as usize;
         let mut faces = panels::room::faces(self.state);
         faces.truncate(fit);
         if faces.is_empty() || w < wide * 2.0 {
@@ -952,7 +955,7 @@ impl Stage<'_> {
         }
         let left = x + w - edge - wide;
         let mut flow = Flow::new(self.look);
-        let mut top = y + edge;
+        let mut top = y + from;
         for face in faces {
             flow.place(face, [left, top, wide, high]);
             top += high + gap;
@@ -961,7 +964,7 @@ impl Stage<'_> {
             items: flow.out,
             ..Part::new(
                 "faces",
-                [left, y + edge, wide, top - gap - y - edge],
+                [left, y + from, wide, top - gap - y - from],
                 Ground::Bare,
             )
         })

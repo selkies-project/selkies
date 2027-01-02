@@ -114,6 +114,13 @@ fn face(make: &Make<'_>, room: &Room, person: &RoomPerson, act: Act) -> Node {
     Node::new(id, name_of(make, person), what).acting(act)
 }
 
+/// Whether the user's own camera or microphone is open, for the room or for its session.
+pub fn is_open(state: &UiState) -> bool {
+    let own = |key: &str| state.settings.client_override(key) == Some(&true.into());
+    let in_room = |room: &Room| room.camera || room.mic;
+    state.room.as_deref().is_some_and(in_room) || own("webcam_enabled") || own("microphone_enabled")
+}
+
 /// The cameras that are seen over the stream while the interface is closed; a press on one opens the
 /// room.
 pub fn faces(state: &UiState) -> Vec<Node> {
