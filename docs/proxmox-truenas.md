@@ -186,10 +186,12 @@ start.
 ```dockerfile
 FROM debian:trixie-slim
 ARG SELKIES_VERSION
-ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-amd64.deb /tmp/selkies.deb
-RUN apt-get update \
- && apt-get install -y --no-install-recommends /tmp/selkies.deb python3 python3-libvirt xkb-data \
- && rm -rf /var/lib/apt/lists/* /tmp/selkies.deb \
+ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-amd64.deb /tmp/
+ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/SHA256SUMS /tmp/
+RUN cd /tmp && sha256sum --check --ignore-missing SHA256SUMS \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends /tmp/selkies-*.deb python3 python3-libvirt xkb-data \
+ && rm -rf /var/lib/apt/lists/* /tmp/selkies-*.deb /tmp/SHA256SUMS \
  && useradd --system --uid 64802 --user-group --create-home selkies-vm
 ADD https://raw.githubusercontent.com/selkies-project/selkies/${SELKIES_VERSION}/infra/qemu/qmp-relay.py /
 ```
@@ -295,10 +297,12 @@ add these in their place:
 ```dockerfile
 FROM debian:trixie-slim
 ARG SELKIES_VERSION
-ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-amd64.deb /tmp/selkies.deb
-RUN apt-get update \
- && apt-get install -y --no-install-recommends /tmp/selkies.deb xkb-data \
- && rm -rf /var/lib/apt/lists/* /tmp/selkies.deb
+ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-amd64.deb /tmp/
+ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/SHA256SUMS /tmp/
+RUN cd /tmp && sha256sum --check --ignore-missing SHA256SUMS \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends /tmp/selkies-*.deb xkb-data \
+ && rm -rf /var/lib/apt/lists/* /tmp/selkies-*.deb /tmp/SHA256SUMS
 COPY console.sh /
 CMD ["bash", "/console.sh"]
 ```
