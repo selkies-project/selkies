@@ -23,7 +23,7 @@ curl -u proxyuser:proxypass \
   -X POST https://selkies.example/api/tokens -d @tokens.json
 ```
 
-The master token is also accepted as a Bearer credential on every other API route below, so an operator can upload, download, or scrape metrics with it.
+The master token is also accepted as a Bearer credential on the other API routes below, except where the table names another credential, so an operator can upload, download, or scrape metrics with it.
 
 A session token is what a client holds. The client page is opened with it in the fragment, `https://host/#token=<session token>`, or in the query, `https://host/?token=<session token>` (a deployment subfolder goes in front as usual). In the fragment it follows a display or sharing keyword after `&` (`#display2-right&token=<session token>`), percent-encoded as a query value is, and the fragment's token wins when a page has both. The token's provisioned role is authoritative: a viewer token cannot drive input, own a display, open a second display, or upload, whatever the page asks for.
 
@@ -36,7 +36,7 @@ The static web client (`/`, its scripts and assets) is served without credential
 | Route | Credential |
 |---|---|
 | `/api/websockets` (WebSocket data transport) | the `selkies.token.<token, base64url without padding>` subprotocol offered beside `selkies`, which the handshake selects, or `?token=` |
-| `POST /api/webtransport` (in WebTransport mode: a one-time ticket for the page's session over QUIC, which carries the ticket and never the token) | session token; refused to another site's page (403) |
+| `POST /api/webtransport` (in WebTransport mode: a one-time ticket for the page's session over QUIC, which carries the ticket and never the token) | session token; the master token opens no stream; refused to another site's page (403) |
 | `/api/webtransport/line` (a WebSocket kept beside that session and silent, by whose end the server learns of a client that was killed) | the session's ticket, as the `selkies.line.<ticket>` subprotocol offered beside `selkies` |
 | `/api/webrtc/signaling` (WebRTC signaling) | `client_token` in the HELLO message; the in-process server peer presents the master token |
 | `/api/tokens` | master token only (`Authorization` Bearer, or the `Selkies-Authorization` fallback) |
@@ -58,6 +58,7 @@ The static web client (`/`, its scripts and assets) is served without credential
 | `/api/displays` and `POST /api/displays/vdd` (on Windows, the monitors of the host and the virtual ones among them) | session or master token; viewer tokens are refused (403) |
 | `/api/pelorus/...` (when `--pelorus`) | session or master token; viewer tokens are refused (403). Every request but a `GET` from another site's page is refused (403) on any server, with a master token or without |
 | `/api/pelorus/mcp` (when `--pelorus-mcp` is on beside `--pelorus`) | the key of an agent let in at `/api/pelorus/agents` only, as `Authorization: Bearer`; the master token, session tokens, and the Basic login are refused (401), and a request from another site's page is (403) on any server. A key made with a session token holds while that token is a controller's |
+| `/api/file-dialog/<id>/...` (the files of a dialog answered from the browser, with `--file-dialogs`) | session or master token; viewer tokens are refused (403) |
 | `/api/computer-use`, and the paths kept from pixelflux's own server, `/computer-use`, `/record_start`, `/record_stop`, and `/record_status` (when `--computer-use-token` is set and no `--computer-use-bind` moves them to a listener of their own; `404` otherwise) | the Computer Use token only, as `Authorization: Bearer`; the master token, session tokens, and the Basic login are refused (401), with or without a master token |
 
 Each route takes the credential its own registration in the server names, wherever its path sits, and a request that presents none is never treated as a controller. A path under `/api/` that no route serves answers a request without a token as the routes above do (`401`), so it learns nothing of which routes a deployment serves.
@@ -90,7 +91,7 @@ Both can be on. Basic authentication then guards the page load and anything that
 
 ## Origin Checks
 
-Independent of the mode: `--allowed-origins` (`SELKIES_ALLOWED_ORIGINS`) is the cross-site WebSocket-hijacking guard on the streaming socket. Empty, the default, admits same-origin browsers and non-browser clients that send no `Origin` at all; a comma-separated list admits exactly those origins, which is what an embedding page on another host needs, and `*` admits any. Which pages may show the client in a frame at all is `--frame-ancestors` (`SELKIES_FRAME_ANCESTORS`), sent as the Content-Security-Policy `frame-ancestors` directive: unset or empty it is `'self'`, which refuses every other origin's frame, so another site cannot lay the session under clicks meant for itself; a platform embedding the desktop from another origin lists that origin (a list admits those pages alone), `*` admits any page, and `'none'` refuses every frame.
+Independent of the mode: `--allowed-origins` (`SELKIES_ALLOWED_ORIGINS`) is the cross-site guard on every WebSocket of the server and on the requests that change something. Empty, the default, admits same-origin browsers and non-browser clients that send no `Origin` at all; a comma-separated list admits those origins beside the server's own, which is what an embedding page on another host needs, and `*` admits any. Which pages may show the client in a frame at all is `--frame-ancestors` (`SELKIES_FRAME_ANCESTORS`), sent as the Content-Security-Policy `frame-ancestors` directive: unset or empty it is `'self'`, which refuses every other origin's frame, so another site cannot lay the session under clicks meant for itself; a platform embedding the desktop from another origin lists that origin (a list admits those pages alone), `*` admits any page, and `'none'` refuses every frame.
 
 ## Without a Master Token
 

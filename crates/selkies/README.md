@@ -25,7 +25,7 @@ This server provides the backend infrastructure for establishing and managing in
     *   Supports dynamic adjustments to streaming parameters such as bitrate and framerate.
 
 4.  **Remote Input Handling:**
-    *   Receives and processes user input events (e.g., mouse, keyboard, clipboard) from the client, primarily transmitted over WebRTC data channels.
+    *   Receives and processes user input events (e.g., mouse, keyboard, clipboard) from the client, over the WebSocket, the WebTransport session, or a WebRTC data channel.
     *   Injects these inputs into the server's environment to enable remote control and interaction.
 
 5.  **Dynamic RTC Configuration (WebRTC Mode):**
@@ -59,7 +59,7 @@ This server provides the backend infrastructure for establishing and managing in
     *   Clients must present a valid token to establish a WebSocket connection: a token from the page's fragment as a WebSocket subprotocol, or `?token=...`.
     *   Assigns roles (e.g., `controller`, `viewer`) and properties (e.g., gamepad `slot`) to clients based on their token.
     *   Enforces permissions on the server-side, restricting actions that viewers can perform.
-    *   Automatically disconnects clients if their token is revoked or their permissions change.
+    *   Automatically disconnects clients if their token is revoked or its role changes.
 
 ### Token Management API
 
@@ -72,10 +72,10 @@ When secure mode is enabled (`SELKIES_MASTER_TOKEN` is set), the server exposes 
 **Request Body:** A JSON object where each key is a unique access token string you create, and the value is a permissions object defining that token's capabilities.
 
 **Permissions Object Fields:**
-*   `"role"`: (String, required) Can be one of the following:
+*   `"role"`: (String; a token without one is a viewer) Can be one of the following:
     *   `"controller"`: Full access. Can send keyboard, mouse, and all other input events (unless overridden by `mk_control`).
     *   `"viewer"`: Restricted access. Primarily for viewing the stream. Can be granted specific input rights via the `slot` or `mk_control` properties.
-*   `"slot"`: (Integer, list of integers, or `null`, required) Assigns input slots, primarily for gamepads.
+*   `"slot"`: (Integer, list of integers, or `null`, which is the default) Assigns input slots, primarily for gamepads.
     *   `null`: No specific input slot.
     *   `1` - `4`: Grants the user control over the specific virtual gamepad slot (Player 1 through Player 4).
     *   A list, such as `[3, 4]`: Grants several slots to one client, for several controllers in one browser. Its

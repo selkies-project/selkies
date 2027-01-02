@@ -37,7 +37,7 @@ If this does not fix the connection issue (normally when the server is behind an
 
 ### Static 1:1 NAT (cloud instance with a public IP)
 
-If your host sits behind **static 1:1 NAT** — most commonly a cloud instance whose private address is mapped one-to-one to a fixed public/elastic IP, with the WebRTC UDP ports forwarded (see [Self-Hosted Instances](#self-hosted-instances)) — the host ICE candidates Selkies gathers still carry the *private* address, which a remote peer cannot reach, so the connection falls back to a TURN relay (or fails if none is configured). Set the command-line option `--webrtc-public-ip` or the environment variable `SELKIES_WEBRTC_PUBLIC_IP` to your public IPv4 and/or IPv6 address (comma- or space-separated to supply both); Selkies then advertises each address in its host ICE candidates of the matching family (equivalent to a `NAT1TO1` mapping) so the peer connects directly. Server-reflexive (STUN) and relay (TURN) candidates are left untouched, so hole-punching and TURN fallback still work if the direct path is blocked. Leave it empty (the default) on any host that is not behind static 1:1 NAT.
+If your host sits behind **static 1:1 NAT** — most commonly a cloud instance whose private address is mapped one-to-one to a fixed public/elastic IP, with the WebRTC UDP ports forwarded (see [Self-Hosted Instances](#self-hosted-instances)) — the host ICE candidates Selkies gathers still carry the *private* address, which a remote peer cannot reach, so the connection falls back to a TURN relay (or fails if none is configured). Set the command-line option `--webrtc-public-ip` or the environment variable `SELKIES_WEBRTC_PUBLIC_IP` to your public IPv4 and/or IPv6 address (comma- or space-separated to supply both); Selkies then advertises each address in its host ICE candidates of the matching family (equivalent to a `NAT1TO1` mapping) so the peer connects directly. Server-reflexive (STUN) and relay (TURN) candidates are left untouched, so hole-punching and TURN fallback still work if the direct path is blocked. Leave it empty (the default) on any host that is not behind static 1:1 NAT. An address that changes needs no setting where a STUN server answers, which is asked over IPv4 and IPv6 alike.
 
 ### Container Bridges
 
@@ -72,7 +72,9 @@ In most cases when either of your server or client does not have a restrictive f
 
 [Open Relay](https://www.metered.ca/tools/openrelay) is a free TURN server instance that may be used for personal testing purposes, but may not be optimal for production usage.
 
-**While the [Open Relay](https://www.metered.ca/tools/openrelay) TURN server is the default when no TURN server is set, because there is only one server location, any connection with the type `relay` will add substantial latency as well as stutters to your connections.**
+The [container images](components/desktop-image.md) bring a TURN server of their own, which starts with the WebRTC mode unless you set another. Publish its ports as shown there.
+
+**While the [Open Relay](https://www.metered.ca/tools/openrelay) TURN server is the default outside the container images when no TURN server is set, because there is only one server location, any connection with the type `relay` will add substantial latency as well as stutters to your connections.**
 
 For self-hosting with restricted host networks, [Cloudflare Calls TURN](https://developers.cloudflare.com/calls/turn/overview/) provides free geodistributed TURN servers for the first 1000 GB per month (0.05 USD per GB afterwards), using the `--enable-cloudflare-turn=`, `--cloudflare-turn-token-id=`, and `--cloudflare-turn-api-token=` options. Other cloud TURN server services also exist.
 
@@ -96,9 +98,9 @@ After configuring your TURN server, the following options are required to be use
 
 ### TURN Server Authentication Methods
 
-There are currently four different supported TURN server authentication methods, in the order of priority:
+There are four methods of authentication, in the order of priority below. Cloudflare's TURN service, where `--enable-cloudflare-turn=true` is set and answers, comes before all of them:
 
-- Using the JSON configuration file authentication method with the `selkies --rtc-config-json=` option or the `SELKIES_RTC_CONFIG_JSON` environment variable. Selkies probes this file periodically, so it will automatically update the TURN authentication credentials if the JSON file is updated. **All other STUN/TURN credentials are overridden if this file exists.**
+- Using the JSON configuration file authentication method with the `selkies --rtc-config-json=` option or the `SELKIES_RTC_CONFIG_JSON` environment variable. Selkies probes this file periodically, so it will automatically update the TURN authentication credentials if the JSON file is updated. **All STUN/TURN settings below are overridden if this file exists.**
 
 - Using the TURN REST API authentication method with the `selkies --turn-rest-uri=` option or the `SELKIES_TURN_REST_URI` environment variable. Selkies probes this REST API endpoint periodically, so it will automatically update the TURN authentication credentials. Consult the **[TURN-REST](components/turn.md#turn-rest)** section for more details of this authentication method. **All other STUN/TURN credentials below are overridden if this option is provided and is valid.**
 
@@ -112,7 +114,7 @@ The `--turn-host=` and `--turn-port=` options or the equivalent environment vari
 
 Moreover, the `--stun-host=` and `--stun-port=` STUN server options, defaulting to `stun.l.google.com` and `19302` (the default Google STUN servers), take priority for traditional long-term credential authentication or time-limited TURN shared secret credential authentication, but are NOT used for the JSON configuration file authentication method and TURN REST API authentication method. The JSON configuration file authentication method and TURN REST API authentication method takes the first STUN server received from their respective configuration file or API.
 
-If you are using Selkies in a private network without access to the internet, you must update the `--stun-host=` and `--stun-port=` options to your local STUN/TURN server if using traditional long-term credential authentication or time-limited TURN shared secret credential authentication. Else, you may have WebRTC connectivity issues. The JSON configuration file authentication method and TURN REST API authentication method uses the first STUN server received from the configuration file or API.
+In a private network without access to the internet, pages on the same network connect without a STUN server; each connection waits 0.3 seconds for its answer at most. Where such a network has routers of its own between the page and the server, set `--stun-host=` and `--stun-port=` to your own STUN/TURN server. The browser is still given the public servers of Google and Cloudflare after yours; to name yours alone, use the JSON configuration file.
 
 ## coTURN
 
