@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "De Shields van Brave blokkeren de toetsenbordvergrendeling, dus één druk op Escape verlaat de gamemodus. Sta de toetsenbord-API voor deze site toe in de fingerprinting-instellingen van Shields om Escape ingedrukt te kunnen houden.",
  "notifications.keyboardLockUnavailable": "Deze browser biedt geen toetsenbordvergrendeling, dus één druk op Escape verlaat de gamemodus in plaats van de sessie te bereiken.",
  "notifications.machineNoAgent": "In deze virtuele machine draait geen gastagent, dus kopieën en uploads komen er niet aan. Log erop in of installeer er spice-vdagent (virtio-win-guest-tools op Windows).",
+ "notifications.onlyWatches": "Alle plaatsen om deze sessie te besturen zijn bezet, dus u kijkt mee. Laad opnieuw of maak opnieuw verbinding zodra er iemand weg is.",
  "notifications.poorConnection": "Slechte verbinding",
  "notifications.switchToWebsockets": "Overschakelen naar WebSockets",
  "notifications.title": "Meldingen",

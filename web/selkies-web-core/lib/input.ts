@@ -546,6 +546,8 @@ function trackpadGain(speed: number): number {
 export interface RoleVerdict {
     role: string;
     slot?: number | number[] | null;
+    /** Set where the page came to control the session and watches, every place for that being taken. */
+    limited?: boolean;
 }
 
 /**
@@ -555,7 +557,8 @@ export interface RoleVerdict {
  */
 export function isRoleVerdict(value: unknown): value is RoleVerdict {
     if (!isRecord(value) || typeof value.role !== 'string') return false;
-    const { slot } = value;
+    const { slot, limited } = value;
+    if (limited !== undefined && typeof limited !== 'boolean') return false;
     return slot === undefined || slot === null || typeof slot === 'number'
         || (Array.isArray(slot) && slot.every((s: unknown): boolean => typeof s === 'number'));
 }

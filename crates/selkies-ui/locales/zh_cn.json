@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Brave 的 Shields 屏蔽了键盘锁定，因此按一次 Escape 就会退出游戏模式。请在 Shields 的指纹识别控制中为此站点允许键盘 API，以便改为长按 Escape。",
  "notifications.keyboardLockUnavailable": "此浏览器不提供键盘锁定，因此按一次 Escape 就会退出游戏模式，而不会传到会话中。",
  "notifications.machineNoAgent": "此虚拟机中没有运行客户机代理，因此复制的内容和上传的文件无法到达。请登录该虚拟机，或在其中安装 spice-vdagent（Windows 上为 virtio-win-guest-tools）。",
+ "notifications.onlyWatches": "控制此会话的名额已满，因此您正在观看。等有人离开后，请重新加载或重新连接。",
  "notifications.poorConnection": "网络连接不佳",
  "notifications.switchToWebsockets": "切换到 WebSockets",
  "notifications.title": "通知",

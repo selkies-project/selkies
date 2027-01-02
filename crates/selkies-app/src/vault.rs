@@ -22,10 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
-use aws_lc_rs::rand as lc_rand;
+use aws_lc_rs::{hmac, rand as lc_rand};
 use parking_lot::{Mutex, RwLock};
 use selkies_client_core::input::{GrabKey, GrabPreset, GrabShortcut};
-use selkies_client_core::{AuthConfig, TlsPinStore, TransportChoice};
+use selkies_client_core::{AuthConfig, ClientConfig, TlsPinStore, TransportChoice};
 use selkies_ui::contract::UiShellId;
 use selkies_ui::state::{ActivatorEdge, SavedHost, SealSkinAuthKind};
 use serde::de::DeserializeOwned;
@@ -487,6 +487,21 @@ impl ClientVault {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// An id of this device for the server `config` names, the same in every run and another for
+    /// every server, so that no two can tell that a device is the same; empty where the vault keeps
+    /// nothing.
+    #[must_use]
+    pub fn device_id(&self, config: &ClientConfig) -> String {
+        let Some(place) = config.place().filter(|_| self.keeps()) else {
+            return String::new();
+        };
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
+        let said = format!("device {}", place.origin().ascii_serialization());
+        let tag = hmac::sign(&key, said.as_bytes());
+        let id = tag.as_ref().iter().take(16);
+        id.map(|byte| format!("{byte:02x}")).collect()
     }
 
     /// Parses the currently persisted [`ClientPreferences::grab_shortcut`] into a [`GrabShortcut`].
@@ -1028,6 +1043,21 @@ mod tests {
         let (one, two) = (running.path.clone(), next.path.clone());
         drop((running, next));
         assert!(!one.exists() && !two.exists());
+    }
+
+    #[test]
+    fn a_device_is_the_same_in_every_run_and_another_to_every_server() {
+        let dir = TempDirGuard::new("device");
+        let of = |vault: &ClientVault, url: &str| vault.device_id(&ClientConfig::new(url));
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let desk = of(&vault, "https://desk.example/?role=viewer");
+        assert_eq!(desk.len(), 32);
+        drop(vault);
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        assert_eq!(of(&vault, "https://desk.example"), desk);
+        assert_ne!(of(&vault, "https://lab.example"), desk);
+        let passing = ClientVault::of_this_run().expect("a vault");
+        assert_eq!(of(&passing, "https://desk.example"), "", "one all share");
     }
 
     #[test]

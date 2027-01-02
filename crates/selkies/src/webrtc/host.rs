@@ -18,6 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::display::Layouts;
+use crate::places::Places;
 use crate::webrtc::pipeline::{MediaPipeline, PipelineAudio, PipelineConfig, PipelineHost};
 use crate::ws::host::{
     CaptureFactory, Clipboard, Display, LayoutOutcome, Metrics, Stats, Supervisor, Tokens, Webcam,
@@ -291,6 +292,8 @@ pub trait RtcMetrics: Send + Sync {
 /// (`WebRtcService::attach_input`), since it holds the service back.
 #[derive(Clone)]
 pub struct WebRtcDeps {
+    /// The pages' places, the same table for every transport of a server.
+    pub places: Arc<Places>,
     pub tokens: Arc<dyn Tokens>,
     pub clipboard: Arc<dyn Clipboard>,
     pub display: Arc<dyn DisplayPlane>,

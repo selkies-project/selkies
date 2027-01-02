@@ -191,8 +191,8 @@ The client pushes state changes and telemetry back to the parent window (`window
     *   **Payload:** `{ type: 'sidebarButtonStatusUpdate', video: <boolean>, audio: <boolean>, microphone: <boolean>, gamepad: <boolean>, midi: <boolean> }`
     *   **Description:** Similar to `pipelineStatusUpdate`, explicitly formatted for updating external UI buttons.
 *   **`clientRoleUpdate`**
-    *   **Payload:** `{ type: 'clientRoleUpdate', role: <string> }`
-    *   **Description:** Sent when the server authenticates the user and assigns a role (`'controller'`, `'viewer'`).
+    *   **Payload:** `{ type: 'clientRoleUpdate', role: <string>, limited: <boolean> }`
+    *   **Description:** Sent when the server authenticates the user and assigns a role (`'controller'`, `'viewer'`). `limited` is set where the page came to control the session and watches, every place for that (`max_controllers`) being taken.
 *   **`trackpadModeUpdate`**
     *   **Payload:** `{ type: 'trackpadModeUpdate', enabled: <boolean> }`
     *   **Description:** Sent on connection to sync the UI with the client's current trackpad mode state.

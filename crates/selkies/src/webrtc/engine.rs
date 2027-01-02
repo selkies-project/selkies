@@ -72,6 +72,7 @@ use tokio::task::JoinHandle;
 
 use crate::display::capture::CommonFrames;
 use crate::input::authority::{Admission, Sender, admit};
+use crate::places::Places;
 use crate::settings::{WEBRTC_ENCODER_CHOICES, settings, software_encoders, software_video_path};
 use crate::stats::stats_request;
 use crate::webrtc::bridge::{BridgeHooks, PipelineBridge};
@@ -200,6 +201,10 @@ impl EngineHost for NoHost {}
 pub struct PeerRequest {
     pub peer_id: String,
     pub client_type: ClientType,
+    /// The most its credential allowed it as it signaled.
+    pub granted: ClientType,
+    /// Whether it asked to control the session and watches for want of a place.
+    pub limited: bool,
     pub client_token: Option<String>,
     pub display_id: String,
     pub client_slot: Option<i64>,
@@ -217,6 +222,8 @@ impl PeerRequest {
         PeerRequest {
             peer_id: peer_id.to_string(),
             client_type,
+            granted: client_type,
+            limited: false,
             client_token: None,
             display_id: display_id.to_string(),
             client_slot: None,
@@ -234,6 +241,10 @@ pub struct PeerEntry {
     pub channel: Option<ChannelTx>,
     pub pointer: Option<ChannelTx>,
     pub client_type: ClientType,
+    /// The most its credential allowed it as it signaled, which its token has to go on allowing.
+    pub granted: ClientType,
+    /// Whether it asked to control the session and watches for want of a place.
+    pub limited: bool,
     /// The token's slot in secure mode, else the one the peer claimed at hello.
     pub client_slot: Json,
     pub client_token: Option<String>,
@@ -448,6 +459,7 @@ pub struct RtcEngine {
     me: Weak<RtcEngine>,
     pub(crate) host: RwLock<Arc<dyn EngineHost>>,
     pub(crate) tokens: Arc<dyn Tokens>,
+    places: Arc<Places>,
     topology: RwLock<IceTopology>,
     muxes: RwLock<IceMuxes>,
     certificate: Arc<Certificate>,
@@ -468,6 +480,7 @@ impl RtcEngine {
     /// An engine with its identity certificate and no ICE muxes open yet.
     pub fn new(
         tokens: Arc<dyn Tokens>,
+        places: Arc<Places>,
         host: Arc<dyn EngineHost>,
         topology: IceTopology,
     ) -> Result<Arc<RtcEngine>, String> {
@@ -476,6 +489,7 @@ impl RtcEngine {
             me: me.clone(),
             host: RwLock::new(host),
             tokens,
+            places,
             topology: RwLock::new(topology),
             muxes: RwLock::new(IceMuxes::default()),
             certificate,
@@ -821,6 +835,8 @@ impl RtcEngine {
         let PeerRequest {
             peer_id,
             client_type,
+            granted,
+            limited,
             client_token,
             display_id,
             client_slot,
@@ -967,6 +983,8 @@ impl RtcEngine {
                 channel: None,
                 pointer: None,
                 client_type,
+                granted,
+                limited,
                 client_slot: peer_slot,
                 client_token: client_token.clone(),
                 connected_at: crate::ws::unix_now(),
@@ -1534,15 +1552,16 @@ impl RtcEngine {
     // Gates.
 
     /// A viewer holding the active mk token is a read-write collaborator while `enable_collab` is
-    /// on. Fail-safe: any missing piece stays read-only.
-    pub fn viewer_is_collaborator(&self, token: Option<&str>) -> bool {
+    /// on, unless the limit of controllers leaves the token to another page
+    /// ([`Places::may_type`]). Fail-safe: any missing piece stays read-only.
+    pub fn viewer_is_collaborator(&self, peer: &str, token: Option<&str>) -> bool {
         let Some(token) = token.filter(|t| !t.is_empty()) else {
             return false;
         };
         if !settings().enable_collab().on {
             return false;
         }
-        self.tokens.active_mk_token().as_deref() == Some(token)
+        self.tokens.active_mk_token().as_deref() == Some(token) && self.places.may_type(peer)
     }
 
     /// Token-level input authority in secure mode: the active mk-token holder, or a
@@ -1557,8 +1576,13 @@ impl RtcEngine {
     }
 
     /// Whether a peer may drive keyboard and mouse, composing both gates; deliberately fail-safe.
-    pub fn peer_holds_input_authority(&self, client_type: ClientType, token: Option<&str>) -> bool {
-        if client_type == ClientType::Viewer && !self.viewer_is_collaborator(token) {
+    pub fn peer_holds_input_authority(
+        &self,
+        peer: &str,
+        client_type: ClientType,
+        token: Option<&str>,
+    ) -> bool {
+        if client_type == ClientType::Viewer && !self.viewer_is_collaborator(peer, token) {
             return false;
         }
         if !self.tokens.is_secure() {
@@ -1573,11 +1597,13 @@ impl RtcEngine {
     /// identity rather than a gamepad restriction, so it is dropped.
     pub fn input_sender(
         &self,
+        peer: &str,
         client_type: ClientType,
         token: Option<&str>,
         slot: &Json,
     ) -> Sender {
         let controller = client_type == ClientType::Controller;
+        let typing = token.filter(|_| controller || self.places.may_type(peer));
         let held = if self.tokens.is_secure() {
             token.and_then(|t| self.tokens.lookup(t)).map(|e| e.slot)
         } else if controller {
@@ -1591,9 +1617,9 @@ impl RtcEngine {
             } else {
                 crate::core::Role::Viewer
             }),
-            holds_mk_token: token
+            holds_mk_token: typing
                 .is_some_and(|t| self.tokens.active_mk_token().as_deref() == Some(t)),
-            input_authorized: self.mk_input_authorized(token),
+            input_authorized: self.mk_input_authorized(typing),
             slot: held.filter(|s| !s.is_null()),
             co_controller: false,
         }
@@ -1615,13 +1641,14 @@ impl RtcEngine {
         kind: ChannelKind,
         peer_id: &str,
     ) {
-        let (client_type, token, display, slot, channel) = {
+        let (client_type, granted, token, display, slot, channel) = {
             let peers = self.peers.lock();
             let Some(entry) = peers.get(peer_id) else {
                 return;
             };
             (
                 entry.client_type,
+                entry.granted,
                 entry.client_token.clone(),
                 entry.display_id.clone(),
                 entry.client_slot.clone(),
@@ -1637,7 +1664,7 @@ impl RtcEngine {
         if let Some(token) = token.as_deref().filter(|t| !t.is_empty())
             && self.tokens.is_secure()
         {
-            let controller = client_type == ClientType::Controller;
+            let controller = granted == ClientType::Controller;
             let current = self
                 .tokens
                 .lookup(token)
@@ -1729,7 +1756,7 @@ impl RtcEngine {
             debug!(target: "webrtc", "Ignoring SETTINGS payload from a viewer (display '{display}')");
             return;
         }
-        let sender = self.input_sender(client_type, token.as_deref(), &slot);
+        let sender = self.input_sender(peer_id, client_type, token.as_deref(), &slot);
         let admission = admit(
             &msg,
             &sender,
@@ -1977,19 +2004,24 @@ impl RtcEngine {
 
     /// Send a peer its mk-token input verdict: `mk_access,1` attaches the client's input context,
     /// `mk_access,0` detaches it. Sent to controllers as well as viewers, since a handoff strips a
-    /// controller's authority too. No-op outside secure mode; gated on secure mode itself, not on
+    /// controller's authority too. Outside secure mode only a page that is `limited` to watching for
+    /// want of a place is told, as its address says it drives; gated on secure mode itself, not on
     /// an mk token existing, so a handoff that clears the token still pushes the 0.
     pub fn send_collab_state(
         &self,
+        peer: &str,
         channel: &ChannelTx,
         client_type: ClientType,
         token: Option<&str>,
     ) {
         if !self.tokens.is_secure() {
+            if self.peers.lock().get(peer).is_some_and(|p| p.limited) {
+                channel.send_system("mk_access,0");
+            }
             return;
         }
         let granted = if client_type == ClientType::Viewer {
-            self.viewer_is_collaborator(token)
+            self.viewer_is_collaborator(peer, token)
         } else {
             self.mk_input_authorized(token)
         };
@@ -1997,11 +2029,13 @@ impl RtcEngine {
     }
 
     /// Tell the client its effective role and slot: role coercion is decided server-side, so the
-    /// page must learn the verdict to degrade its own UI.
+    /// page must learn the verdict to degrade its own UI, and that it is `limited` to watching for
+    /// want of a place, to say so.
     pub fn send_auth_success(
         &self,
         channel: &ChannelTx,
         client_type: ClientType,
+        limited: bool,
         token: Option<&str>,
     ) {
         let role = if client_type == ClientType::Controller {
@@ -2012,7 +2046,10 @@ impl RtcEngine {
         let slot = token
             .and_then(|t| self.tokens.lookup(t))
             .map_or(Json::Null, |e| e.slot);
-        let verdict = json!({"role": role, "slot": slot}).to_string();
+        let mut verdict = json!({"role": role, "slot": slot});
+        if limited {
+            verdict["limited"] = json!(true);
+        }
         channel.send_system(&format!("auth_success,{verdict}"));
     }
 
@@ -2163,16 +2200,16 @@ impl PeerEvents for EngineEvents {
                     let mut peers = engine.peers.lock();
                     peers.get_mut(peer).map(|entry| {
                         entry.channel = Some(tx.clone());
-                        (entry.client_type, entry.client_token.clone())
+                        (entry.client_type, entry.limited, entry.client_token.clone())
                     })
                 };
-                let Some((client_type, token)) = details else {
+                let Some((client_type, limited, token)) = details else {
                     return;
                 };
                 let host = engine.host();
                 host.data_open(peer, &tx);
-                engine.send_collab_state(&tx, client_type, token.as_deref());
-                engine.send_auth_success(&tx, client_type, token.as_deref());
+                engine.send_collab_state(peer, &tx, client_type, token.as_deref());
+                engine.send_auth_success(&tx, client_type, limited, token.as_deref());
                 engine.send_video_declined(&tx, peer);
                 host.demand_sync();
             }

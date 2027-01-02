@@ -36,6 +36,7 @@ pub use platform::{SUPERVISED, hold_window, keep_log, owns_console};
 
 use log::{info, warn};
 
+use crate::places::{Limits, Places};
 use crate::settings::{settings, socket_dir};
 
 /// The one line that says what this server came up as: transport, capture backend, encoder
@@ -341,7 +342,9 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         None => compositor.clipboard(),
     };
     let late_clipboard = Arc::new(stack::LateClipboard::default());
+    let places = Places::new(Limits::from_settings());
     let service = WsService::new(WsDeps {
+        places: places.clone(),
         tokens: Arc::new(state.tokens.clone()),
         clipboard: late_clipboard.clone(),
         display: display(screens.clone()),
@@ -410,6 +413,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let rtc_policy = Arc::new(RtcClipboardPolicy(std::sync::OnceLock::new()));
     let rtc_service = WebRtcService::new(
         WebRtcDeps {
+            places,
             tokens: Arc::new(state.tokens.clone()),
             clipboard: rtc_policy.clone(),
             display: Arc::new(ServerPlane(display(rtc_screens.clone()))),

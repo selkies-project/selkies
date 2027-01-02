@@ -412,7 +412,10 @@ route, verb, or confinement boundary above.
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard, window
   mutation verbs, or another role; a route takes the credentials its registration declares whatever its path, a request
-  that presents none is anonymous and never a controller, and a handler acting for a controller takes the gate's grant);
+  that presents none is anonymous and never a controller, and a handler acting for a controller takes the gate's grant;
+  the limits of controllers and viewers, `places.rs`, lower a connection's role or refuse it and never raise one. The ids
+  by which a page is known again are its own word, so the limits are no boundary between holders of one credential who
+  work together);
   the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
   task every client depends on); native decoder and FFI memory safety, RED bounds, Computer-Use token checks, and
   peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement:

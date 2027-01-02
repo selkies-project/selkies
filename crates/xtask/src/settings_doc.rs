@@ -258,7 +258,8 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Sharing",
-        lead: "Viewer and player links for a session without provisioned tokens.",
+        lead: "Viewer and player links for a session without provisioned tokens, and how many people \
+               may take part in any session.",
         names: &[
             "enable_sharing",
             "enable_shared",
@@ -266,6 +267,8 @@ const SECTIONS: &[Section] = &[
             "enable_player2",
             "enable_player3",
             "enable_player4",
+            "max_controllers",
+            "max_viewers",
         ],
     },
     Section {

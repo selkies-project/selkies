@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Brave के Shields कीबोर्ड लॉक को रोकते हैं, इसलिए Escape की एक दबाव गेमिंग मोड से बाहर कर देती है। Escape को दबाकर रखने के लिए Shields के फ़िंगरप्रिंटिंग नियंत्रणों में इस साइट के लिए कीबोर्ड API की अनुमति दें।",
  "notifications.keyboardLockUnavailable": "यह ब्राउज़र कीबोर्ड लॉक नहीं देता, इसलिए Escape की एक दबाव सत्र तक पहुँचने के बजाय गेमिंग मोड से बाहर कर देती है।",
  "notifications.machineNoAgent": "इस वर्चुअल मशीन में कोई गेस्ट एजेंट नहीं चल रहा है, इसलिए कॉपी की गई सामग्री और अपलोड उस तक नहीं पहुँचते। उसमें साइन इन करें, या वहाँ spice-vdagent इंस्टॉल करें (Windows पर virtio-win-guest-tools)।",
+ "notifications.onlyWatches": "इस सत्र को नियंत्रित करने की सभी जगहें भरी हैं, इसलिए आप केवल देख रहे हैं। किसी के जाने के बाद पेज फिर से लोड करें या दोबारा कनेक्ट करें।",
  "notifications.poorConnection": "कमज़ोर कनेक्शन",
  "notifications.switchToWebsockets": "WebSockets पर स्विच करें",
  "notifications.title": "सूचनाएँ",

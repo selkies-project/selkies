@@ -98,7 +98,7 @@ fn on_mic(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
         (entry.client_type, entry.client_token.clone())
     };
     let allowed = may_feed_microphone(
-        &engine.input_sender(client_type, token.as_deref(), &Json::Null),
+        &engine.input_sender(peer, client_type, token.as_deref(), &Json::Null),
         settings().enable_collab().on,
     );
     let queue = {
@@ -199,7 +199,7 @@ fn on_webcam(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
     };
     let role = match client_type {
         ClientType::Controller => Role::Controller,
-        _ if engine.viewer_is_collaborator(token.as_deref()) => Role::Collaborator,
+        _ if engine.viewer_is_collaborator(peer, token.as_deref()) => Role::Collaborator,
         _ => Role::Viewer,
     };
     let webcam = shared_webcam();

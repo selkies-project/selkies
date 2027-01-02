@@ -1086,6 +1086,7 @@ mod tests {
         });
         let service = WebRtcService::new(
             WebRtcDeps {
+                places: Default::default(),
                 tokens: Arc::new(FakeTokens::default()),
                 clipboard: Arc::new(FakeClipboard),
                 display: plane.clone(),

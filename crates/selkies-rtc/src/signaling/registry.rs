@@ -76,6 +76,37 @@ pub trait SessionAuthority: Send + Sync + 'static {
     fn master_token(&self) -> Option<String>;
     /// A token's entry, compared in constant time so the reply says nothing of a guess.
     fn lookup(&self, token: &str) -> Option<TokenPermissions>;
+
+    /// The role a page that is about to be registered takes its place in the session with: the one
+    /// it asks for, or a viewer's where the session has no place for another controller. Asked
+    /// under the registry's lock, in the order the hellos are taken, and never for a page that
+    /// resumes.
+    ///
+    /// # Errors
+    ///
+    /// What the page is told where there is no place for it at all.
+    fn seat(&self, page: &PageClaim<'_>) -> Result<ClientType, String> {
+        Ok(page.client_type)
+    }
+
+    /// The page of `peer_id`, which was given a place, is registered no more. It may come back,
+    /// unless it was `replaced` by another page or refused after all.
+    fn unseat(&self, _peer_id: &str, _replaced: bool) {}
+}
+
+/// A page that asks for its place ([`SessionAuthority::seat`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageClaim<'a> {
+    pub peer_id: &'a str,
+    /// The role it asks for, held to what its credential grants.
+    pub client_type: ClientType,
+    /// The most its credential grants.
+    pub granted: ClientType,
+    pub display_id: &'a str,
+    pub tab_id: Option<&'a str>,
+    pub browser_id: Option<&'a str>,
+    /// Its session token, with a master token configured.
+    pub token: Option<&'a str>,
 }
 
 /// An authority with no master token: secure mode off.
@@ -151,6 +182,9 @@ struct Peer {
     is_server: bool,
     seq: u64,
     client_type: Option<ClientType>,
+    /// The role its hello asked for, held to its credential; `client_type` is the one it has.
+    asked_type: Option<ClientType>,
+    granted: Option<ClientType>,
     client_slot: Option<i64>,
     client_token: Option<String>,
     status: Status,
@@ -176,6 +210,11 @@ pub struct PeerInfo {
     pub host: Option<String>,
     pub is_server: bool,
     pub client_type: Option<ClientType>,
+    /// The most its credential granted as it signaled: a page may ask for less, and be given less
+    /// ([`SessionAuthority::seat`]).
+    pub granted: Option<ClientType>,
+    /// Whether it asked for a controller's role and was given a viewer's for want of a place.
+    pub limited: bool,
     pub client_slot: Option<i64>,
     pub client_token: Option<String>,
     pub display_id: String,
@@ -321,6 +360,8 @@ impl PeerRegistry {
             host: peer.host.clone(),
             is_server: peer.is_server,
             client_type: peer.client_type,
+            granted: peer.granted,
+            limited: peer.client_type != peer.asked_type,
             client_slot: peer.client_slot,
             client_token: peer.client_token.clone(),
             display_id: peer.display_id.clone(),
@@ -557,7 +598,10 @@ impl PeerRegistry {
 
     /// Detach a peer from shared state, telling its partner: the server is told the session
     /// ended and keeps its socket, since it serves every client.
-    fn evict_dead_peer(state: &mut State, pid: &str) {
+    ///
+    /// Its place in the session is kept for it a while, unless it was `replaced`.
+    fn evict_dead_peer(&self, state: &mut State, pid: &str, replaced: bool) {
+        self.options.authority.unseat(pid, replaced);
         let peer_type = state.peers.get(pid).and_then(|peer| peer.client_type);
         if let Some(other_id) = state.sessions.remove(pid)
             && let Some(client_type) = peer_type
@@ -596,13 +640,17 @@ impl PeerRegistry {
     /// Evict a peer whatever its liveness: a live holder is superseded with 4001, and that
     /// counts toward the storm; a dead one is only reaped, which is routine housekeeping.
     fn evict_peer(&self, state: &mut State, pid: &str, reason: &str, storm_key: StormKey) {
-        if let Some(peer) = state.peers.get(pid)
-            && !peer.socket.is_closed()
-        {
-            peer.socket.close(4001, reason);
+        let live = state
+            .peers
+            .get(pid)
+            .is_some_and(|peer| !peer.socket.is_closed());
+        if live {
+            if let Some(peer) = state.peers.get(pid) {
+                peer.socket.close(4001, reason);
+            }
             self.record_eviction(state, storm_key);
         }
-        Self::evict_dead_peer(state, pid);
+        self.evict_dead_peer(state, pid, live);
     }
 
     /// A client's token gate, with a master token configured.
@@ -646,11 +694,22 @@ impl PeerRegistry {
         }
     }
 
+    /// The most a client's credential allows it: its token's role with a master token configured,
+    /// under the ceiling of its transport credential.
+    fn granted(&self, token: Option<&str>, ceiling: Option<ClientType>) -> ClientType {
+        if ceiling == Some(ClientType::Viewer) {
+            return ClientType::Viewer;
+        }
+        self.secure_effective_client_type(Some(ClientType::Controller), token)
+            .unwrap_or(ClientType::Viewer)
+    }
+
     /// Hand a client's session to the socket of a hello naming its resume key. It keeps its
     /// peer id and its session; a socket of its still open (the cut reached the page alone)
     /// is closed without ending the session. Returns the peer, its partner, and the lines
     /// held for it; `None` where no session of this client is open to resume: none of its
-    /// key, another role, display or token, or the partner gone.
+    /// key, another role than it asked for or was given, another display or token, or the partner
+    /// gone.
     fn resume(
         state: &mut State,
         socket: &Arc<PeerSocket>,
@@ -678,7 +737,7 @@ impl PeerRegistry {
         }
         let peer = state.peers.get(&peer_id)?;
         if peer.status != Status::Session
-            || peer.client_type != client_type
+            || !(client_type == peer.client_type || client_type == peer.asked_type)
             || peer.display_id != hello.display_id
             || peer.client_token != hello.client_token
         {
@@ -711,9 +770,15 @@ impl PeerRegistry {
         host: Option<&str>,
         ceiling: Option<ClientType>,
     ) -> Result<String, Refusal> {
-        let hello = parse_hello(text)?;
+        let mut hello = parse_hello(text)?;
         let mut state = self.state();
         let mut client_type = hello.client_type;
+        let mut granted = None;
+        let peer_id = format!(
+            "{}-{}",
+            if hello.is_server { "server" } else { "client" },
+            random_id()
+        );
         if !hello.is_server && self.secure_token_rejected(hello.client_token.as_deref()) {
             return Err(Refusal {
                 code: 4001,
@@ -746,13 +811,37 @@ impl PeerRegistry {
                 }
                 return Ok(peer_id);
             }
-            self.admit_client(&mut state, &hello, client_type, raddr)?;
         }
-        let peer_id = format!(
-            "{}-{}",
-            if hello.is_server { "server" } else { "client" },
-            random_id()
-        );
+        let asked_type = client_type;
+        if let Some(asked) = asked_type {
+            let most = self.granted(hello.client_token.as_deref(), ceiling);
+            granted = Some(most);
+            let authority = &self.options.authority;
+            let secure = authority.master_token().is_some();
+            let seat = authority.seat(&PageClaim {
+                peer_id: &peer_id,
+                client_type: asked,
+                granted: most,
+                display_id: &hello.display_id,
+                tab_id: hello.client_tab_id.as_deref(),
+                browser_id: hello.client_browser_id.as_deref(),
+                token: hello.client_token.as_deref().filter(|_| secure),
+            });
+            let seated = seat.map_err(|reason| Refusal {
+                code: 4000,
+                log: format!("no place for another {} from {raddr}", asked.as_str()),
+                reason,
+            })?;
+            if seated != asked {
+                // It watches as a page of a view-only link does, which holds no player's slot.
+                hello.client_slot = Some(-1);
+            }
+            client_type = Some(seated);
+            if let Err(refusal) = self.admit_client(&mut state, &hello, client_type, raddr) {
+                authority.unseat(&peer_id, true);
+                return Err(refusal);
+            }
+        }
         let seq = state.next_seq;
         state.next_seq += 1;
         state.peers.insert(
@@ -765,6 +854,8 @@ impl PeerRegistry {
                 is_server: hello.is_server,
                 seq,
                 client_type,
+                asked_type,
+                granted,
                 client_slot: hello.client_slot,
                 client_token: hello.client_token,
                 status: Status::Idle,
@@ -781,6 +872,7 @@ impl PeerRegistry {
         );
         if socket.send_text("HELLO".to_owned()).is_err() {
             state.peers.remove(&peer_id);
+            self.options.authority.unseat(&peer_id, false);
             return Err(Refusal {
                 code: 1006,
                 reason: String::new(),
@@ -971,7 +1063,7 @@ impl PeerRegistry {
                 .get(&pid)
                 .is_some_and(|peer| peer.socket.is_closed());
             if dead && !state.holds.contains_key(&pid) {
-                Self::evict_dead_peer(state, &pid);
+                self.evict_dead_peer(state, &pid, false);
                 info!(target: "signaling", "Evicting dead controller {pid} ahead of viewer from {raddr}");
             }
         }
@@ -1210,7 +1302,7 @@ impl PeerRegistry {
         let raddr = peer.raddr.clone();
         let client_type = peer.client_type;
         let peer_socket = Arc::clone(&peer.socket);
-        Self::evict_dead_peer(&mut state, peer_id);
+        self.evict_dead_peer(&mut state, peer_id, false);
         if is_server {
             for other in state.peers.values() {
                 if !other.is_server {

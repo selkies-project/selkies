@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Brave'in Shields özelliği klavye kilidini engeller; bu yüzden tek bir Escape oyun modundan çıkar. Escape'i basılı tutabilmek için Shields parmak izi denetimlerinde bu site için klavye API'sine izin verin.",
  "notifications.keyboardLockUnavailable": "Bu tarayıcı klavye kilidi sunmaz; bu yüzden tek bir Escape oturuma ulaşmak yerine oyun modundan çıkar.",
  "notifications.machineNoAgent": "Bu sanal makinede konuk aracısı çalışmıyor, bu yüzden kopyalananlar ve yüklemeler ona ulaşmıyor. Makinede oturum açın veya oraya spice-vdagent yükleyin (Windows'ta virtio-win-guest-tools).",
+ "notifications.onlyWatches": "Bu oturumu denetlemek için tüm yerler dolu, bu yüzden yalnızca izliyorsunuz. Biri ayrıldığında sayfayı yeniden yükleyin veya yeniden bağlanın.",
  "notifications.poorConnection": "Zayıf bağlantı",
  "notifications.switchToWebsockets": "WebSockets'e geç",
  "notifications.title": "Bildirimler",

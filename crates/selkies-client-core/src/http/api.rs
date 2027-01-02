@@ -250,18 +250,13 @@ impl SelkiesHttpClient {
     }
 
     /// Asks for a WebTransport session with `POST /api/webtransport`, as the role and the player's
-    /// slot the endpoint names: the answer's bytes, empty where the server offers none. The server
-    /// ties what it gives out to the origin it was asked from.
-    pub async fn webtransport_offer(
-        &self,
-        role: Option<String>,
-        slot: Option<String>,
-    ) -> Result<Bytes> {
+    /// slot the endpoint names and with what else the client says of itself, `asked`: the answer's
+    /// bytes, empty where the server offers none. The server ties what it gives out to the origin it
+    /// was asked from.
+    pub async fn webtransport_offer(&self, asked: &[(&str, &str)]) -> Result<Bytes> {
         let mut url = self.api_url("/api/webtransport")?;
-        for (name, value) in [("role", role), ("slot", slot)] {
-            if let Some(value) = value {
-                url.query_pairs_mut().append_pair(name, &value);
-            }
+        if !asked.is_empty() {
+            url.query_pairs_mut().extend_pairs(asked);
         }
         let origin = self.base_url.origin().ascii_serialization();
         let headers = [("origin", origin.as_str())];

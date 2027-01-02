@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Os Shields do Brave bloqueiam o bloqueio de teclado, por isso um único Escape sai do modo de jogo. Permita a API de teclado para este site nos controles de impressão digital dos Shields para poder segurar Escape.",
  "notifications.keyboardLockUnavailable": "Este navegador não oferece bloqueio de teclado, por isso um único Escape sai do modo de jogo em vez de chegar à sessão.",
  "notifications.machineNoAgent": "Nenhum agente convidado está em execução nesta máquina virtual, por isso o que é copiado e enviado não chega a ela. Entre nela ou instale nela o spice-vdagent (virtio-win-guest-tools no Windows).",
+ "notifications.onlyWatches": "Todos os lugares para controlar esta sessão estão ocupados, por isso você está apenas assistindo. Recarregue ou conecte-se de novo quando alguém sair.",
  "notifications.poorConnection": "Conexão fraca",
  "notifications.switchToWebsockets": "Mudar para WebSockets",
  "notifications.title": "Notificações",

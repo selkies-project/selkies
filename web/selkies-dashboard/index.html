@@ -47,7 +47,15 @@
         var agent = navigator.userAgent;
         if (!status || status.current_mode !== 'webtransport' || location.search || location.hash || !window.isSecureContext
           || !window.WebTransport || (/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent))) return;
-        var offer = new URL('api/webtransport', document.baseURI).href;
+        // Which page asks, as the core says it (`sessionURL`), which takes the session of these words alone.
+        var kept = function (store, key) {
+          if (!store.getItem(key)) store.setItem(key, Array.from(crypto.getRandomValues(new Uint8Array(16)), function (b) { return b.toString(16).padStart(2, '0'); }).join(''));
+          return store.getItem(key);
+        };
+        var app = (location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
+        var who = new URLSearchParams({ tab: kept(sessionStorage, 'selkies_tab_id'), browser: kept(localStorage, 'selkies_browser_id'),
+          display: sessionStorage.getItem(app + '_selected_display') || 'primary' });
+        var offer = new URL('api/webtransport?' + who, document.baseURI).href;
         var worker = new Worker(URL.createObjectURL(new Blob(['(' + function () {
           // A policy may let a page start workers and those load nothing.
           importScripts(URL.createObjectURL(new Blob([''], { type: 'text/javascript' })));

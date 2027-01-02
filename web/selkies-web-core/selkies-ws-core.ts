@@ -174,7 +174,7 @@ import { createMidi } from './lib/midi.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting, type HoldKeys } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, browserId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -611,6 +611,12 @@ let clientMode: string | null = null;
 let clientRole: string | null = null;
 let clientSlot: number | number[] | null | undefined = null;
 let isTokenAuthMode = false;
+/**
+ * Whether this page came to control the session and found every place for that
+ * taken. It asks for no more than to watch from then on, so that a place which
+ * comes free is not taken by a page whose user does not expect it: a reload asks anew.
+ */
+let watchesOnly = false;
 let audioContext: AudioContext | null;
 /** Whether the playback context was suspended as it ran, and has not run since. */
 let playbackSuspended = false;
@@ -9426,7 +9432,7 @@ class WorkerWebSocket {
   }
 
   const ws_protocol = location.protocol === 'http:' ? 'ws://' : 'wss://';
-  let websocketEndpointURL = new URL(`${ws_protocol}${window.location.host}${pathname}`);
+  const websocketEndpointURL = new URL(`${ws_protocol}${window.location.host}${pathname}`);
   // A token from the page's fragment rides the subprotocols, never the URL.
   const tokenProtocols = sessionTokenProtocols();
   const wsParams = new URLSearchParams();
@@ -9446,6 +9452,18 @@ class WorkerWebSocket {
   // Under /api like the signaling socket, so one proxy rule covers everything.
   websocketEndpointURL.pathname += 'api/websockets';
 
+  /**
+   * The address to connect to now: which page this is, so that it finds the
+   * place it had, and whether it only watches (`watchesOnly`).
+   */
+  const sessionURL = (): URL => {
+    const url = new URL(websocketEndpointURL.href);
+    for (const [name, value] of [['tab', pageTabId()], ['browser', browserId()], ['display', displayId], ['watch', watchesOnly ? '1' : null]] as const) {
+      if (value) url.searchParams.set(name, value);
+    }
+    return url;
+  };
+
   // `?socket_worker=false` keeps the socket on the page, which is also what a
   // policy forbidding blob workers leaves; the fallback below is the same path.
   const socketWorkerParam = urlParams.get('socket_worker');
@@ -9456,7 +9474,7 @@ class WorkerWebSocket {
   let directReceived: (() => number) | null = null;
   /** Opens the session socket on the page, counted here as the worker counts its own. */
   const openPageSocket = (): void => {
-    const direct = new WebSocket(websocketEndpointURL.href, tokenProtocols);
+    const direct = new WebSocket(sessionURL().href, tokenProtocols);
     direct.binaryType = 'arraybuffer';
     let received = 0;
     const countReceived = (event: MessageEvent): void => {
@@ -9482,7 +9500,7 @@ class WorkerWebSocket {
     if (!trial) webTransportAsked = false;
     if (!webTransportWanted || webTransportBar() !== null) return undefined;
     if (!trial && webTransportFailed >= (webTransportOpened ? 2 : 1)) return undefined;
-    const offer = new URL(websocketEndpointURL.href);
+    const offer = sessionURL();
     offer.protocol = location.protocol;
     offer.pathname = offer.pathname.replace(/websockets$/, 'webtransport');
     offer.searchParams.delete('token');
@@ -9578,7 +9596,7 @@ class WorkerWebSocket {
    * @param missed Called where none opened.
    */
   const openBeside = (ask: WebTransportAsk | undefined, missed: () => void): WorkerWebSocket => {
-    const next = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, undefined, ask);
+    const next = new WorkerWebSocket(sessionURL().href, playsAudio(), tokenProtocols, undefined, ask);
     beside = next;
     // Not where another page has taken the session meanwhile.
     next.onopen = (): void => { if (sessionOver) dropBeside(); else goOver(next); };
@@ -9710,7 +9728,7 @@ class WorkerWebSocket {
     try {
       if (!socketWorkerEnabled) throw new Error('socket_worker=false');
       if (workersBlocked()) throw new Error("the page's Content-Security-Policy refuses workers");
-      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, (): void => {
+      const candidate: WorkerWebSocket = new WorkerWebSocket(sessionURL().href, playsAudio(), tokenProtocols, (): void => {
         if (websocket !== candidate) return;
         console.warn("[websockets] the page's Content-Security-Policy refused the socket worker; reading on the page");
         openPageSocket();
@@ -10504,18 +10522,28 @@ class WorkerWebSocket {
           console.error("Failed to parse AUTH_SUCCESS message:", e);
           return;
         }
+        if (permissions.limited) {
+          if (initializationComplete && !isSharedMode) {
+            // It controlled the session before a drop, and somebody has its place now.
+            console.log('Every place to control the session is taken by now. Coming back to watch.');
+            reconnectByReload = true;
+            websocket!.close();
+            return;
+          }
+          watchesOnly = true;
+        }
         clientRole = permissions.role;
         clientSlot = permissions.slot;
         console.log(`Authentication successful. Received Role: ${clientRole}, Slot: ${clientSlot}`);
         publishViewerGrants({ pad: slotList(clientSlot) !== null });
-        window.postMessage({ type: 'clientRoleUpdate', role: clientRole }, window.location.origin);
+        window.postMessage({ type: 'clientRoleUpdate', role: clientRole, limited: permissions.limited === true }, window.location.origin);
 
         if (window.webrtcInput && typeof window.webrtcInput.updateControllerSlot === 'function') {
             window.webrtcInput.updateControllerSlot(clientSlot);
         }
 
         if (clientRole === 'viewer') {
-            console.log("Token-based client is a 'viewer'. Applying shared mode compatibility settings.");
+            console.log("The server made this client a 'viewer'. Applying shared mode compatibility settings.");
             isSharedMode = true;
             clearPinnedStreamFit(canvas?.parentElement);
             if (window.webrtcInput) {
@@ -10623,7 +10651,7 @@ class WorkerWebSocket {
 
         if (!isTokenAuthMode) {
             const hash = urlFragmentKeyword();
-            if (hash === '#shared' || /^#display(?:[1-9]\d+|[2-9])-shared$/.test(hash) || viewOnlyQuery) {
+            if (watchesOnly || hash === '#shared' || /^#display(?:[1-9]\d+|[2-9])-shared$/.test(hash) || viewOnlyQuery) {
                 clientRole = 'viewer'; clientSlot = null;
             } else if (hash.startsWith('#player')) {
                 clientRole = 'viewer'; clientSlot = Number.parseInt(hash.substring(7), 10) || null;

@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Braves Shields blokerer tastaturlåsen, så et enkelt tryk på Escape forlader spiltilstand. Tillad tastatur-API'et for dette websted under Shields' fingeraftrykskontroller for at kunne holde Escape nede i stedet.",
  "notifications.keyboardLockUnavailable": "Denne browser tilbyder ingen tastaturlås, så et enkelt tryk på Escape forlader spiltilstand i stedet for at nå sessionen.",
  "notifications.machineNoAgent": "Der kører ingen gæsteagent i denne virtuelle maskine, så kopier og uploads når ikke frem til den. Log ind på den, eller installer spice-vdagent der (virtio-win-guest-tools på Windows).",
+ "notifications.onlyWatches": "Alle pladser til at styre denne session er optaget, så du ser kun med. Genindlæs eller opret forbindelse igen, når nogen er gået.",
  "notifications.poorConnection": "Dårlig forbindelse",
  "notifications.switchToWebsockets": "Skift til WebSockets",
  "notifications.title": "Notifikationer",

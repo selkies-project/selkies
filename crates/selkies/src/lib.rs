@@ -37,6 +37,7 @@ pub mod machine;
 pub mod media;
 pub mod midi;
 pub mod pelorus;
+pub mod places;
 #[cfg(target_os = "linux")]
 pub mod quarantine;
 pub mod remote;

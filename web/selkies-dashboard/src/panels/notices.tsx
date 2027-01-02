@@ -13,6 +13,8 @@
  * core's `transportAdvice` raises while its media path keeps failing beside a
  * working signaling socket (withdrawn once a session connects, offering the
  * switch to WebSockets where the settings would: dual mode on, not a viewer),
+ * that the page only watches since every place to control the session is taken
+ * (`limited` in `clientRoleUpdate`),
  * the standing one while an agent is at work on the desktop (`agents`), which
  * pauses it, stops it, and lets it go on,
  * and the mark over the stream while the server finds this page's connection
@@ -43,6 +45,9 @@ import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow
 
 const TRANSPORT_TOAST_ID = "transport-advice";
 const AGENTS_TOAST_ID = "agents";
+const ONLY_WATCHES_TOAST_ID = "only-watches";
+/** Who came to control the session has to read why nothing they do there has an effect. */
+const ONLY_WATCHES_MS = 20000;
 /** One offer at a time, as there is one clipboard. */
 const COPIED_TOAST_ID = "clipboard-files";
 /** How long a copy of files is offered. */
@@ -143,6 +148,7 @@ export function Notices() {
     return onCoreMessage((message) => {
       if (message.type === "clientRoleUpdate") {
         viewer = message.role === "viewer";
+        if (message.limited === true) toast.info(t("notifications.onlyWatches"), { id: ONLY_WATCHES_TOAST_ID, duration: ONLY_WATCHES_MS });
         return;
       }
       if (message.type === "transportAdvice") {

@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Brave の Shields がキーボードロックを遮断するため、Escape を一度押すとゲームモードが終了します。Escape を長押しできるようにするには、Shields のフィンガープリント設定でこのサイトのキーボード API を許可してください。",
  "notifications.keyboardLockUnavailable": "このブラウザーにはキーボードロックがないため、Escape を一度押すとセッションに届かずゲームモードが終了します。",
  "notifications.machineNoAgent": "この仮想マシンではゲストエージェントが動作していないため、コピーした内容やアップロードは届きません。仮想マシンにサインインするか、そこに spice-vdagent（Windows では virtio-win-guest-tools）をインストールしてください。",
+ "notifications.onlyWatches": "このセッションを操作できる枠がすべて埋まっているため、閲覧のみとなっています。誰かが退出したら、再読み込みするか接続し直してください。",
  "notifications.poorConnection": "接続が不安定です",
  "notifications.switchToWebsockets": "WebSockets に切り替える",
  "notifications.title": "通知",

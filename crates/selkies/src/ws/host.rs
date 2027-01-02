@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 use crate::audio::{AudioDecodes, AudioPacket, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::Layouts;
+use crate::places::Places;
 use crate::stats::StreamSource;
 use crate::webcam::demand::DemandTransport;
 use crate::ws::client::ClientId;
@@ -515,6 +516,8 @@ pub trait Metrics: Send + Sync {
 /// service back and is attached after (`WsService::attach_input`).
 #[derive(Clone)]
 pub struct WsDeps {
+    /// The pages' places, the same table for every transport of a server.
+    pub places: Arc<Places>,
     pub tokens: Arc<dyn Tokens>,
     pub clipboard: Arc<dyn Clipboard>,
     pub display: Arc<dyn Display>,

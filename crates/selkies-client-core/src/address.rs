@@ -16,6 +16,8 @@
 //! The credentials leave the address as they are read. It is what the title, the saved places, the
 //! log, and a shared link show.
 
+use std::sync::atomic::Ordering;
+
 use url::Url;
 
 use crate::types::{AuthConfig, ClientConfig, DisplayPosition};
@@ -179,6 +181,22 @@ impl ClientConfig {
             let role = url.query_pairs().find(|(name, _)| name == "role");
             role.is_some_and(|(_, role)| role.eq_ignore_ascii_case("viewer"))
         })
+    }
+
+    /// What a connection for the session says of who it is, as a page's does: the client, the
+    /// device, the display, and whether it asks to watch alone ([`Self::only_watches`]).
+    #[must_use]
+    pub fn introduction(&self) -> Vec<(&'static str, &str)> {
+        let watch = self.only_watches.load(Ordering::Relaxed);
+        [
+            ("tab", self.client_id.as_str()),
+            ("browser", self.device_id.as_str()),
+            ("display", self.display_id.as_str()),
+            ("watch", if watch { "1" } else { "" }),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .collect()
     }
 
     /// Whether the session's sound is this connection's to play: that of the primary display, whose
@@ -385,6 +403,22 @@ mod tests {
         assert!(read("https://desk/").hears());
         assert!(!read("https://desk/#display2").hears());
         assert!(read("https://desk/#display2-shared").hears());
+    }
+
+    #[test]
+    fn a_client_says_who_it_is_and_nothing_it_does_not_know() {
+        let mut config = read("https://desk/#display2");
+        assert_eq!(config.introduction(), [("display", "display2")]);
+        config.client_id = "me".to_owned();
+        config.device_id = "mine".to_owned();
+        config.only_watches.store(true, Ordering::Relaxed);
+        let all = [
+            ("tab", "me"),
+            ("browser", "mine"),
+            ("display", "display2"),
+            ("watch", "1"),
+        ];
+        assert_eq!(config.introduction(), all);
     }
 
     #[test]

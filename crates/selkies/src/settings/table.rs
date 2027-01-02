@@ -1462,6 +1462,34 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "max_controllers",
+        kind: Kind::Int,
+        default: "0",
+        help: "How many people may control the session at once, 0 (the default) for any number. A page that comes as one more watches, and says so; with enable_sharing or enable_shared off it is refused instead, unless there is a master token. One person's pages on several displays count once: the pages of one browser are one person, or of one session token where there is a master token. A page that leaves keeps its place for 15 seconds, so a reload finds it, and a page that watches gets a free one by being reloaded. With a master token the token table still names every role, and this only limits it.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(0.0),
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "max_viewers",
+        kind: Kind::Int,
+        default: "0",
+        help: "How many pages may watch the session at once, 0 (the default) for any number; one more is refused with a reason. Every page that does not control the session counts: view-only links and logins, gamepad players, and who watches because of max_controllers. To have nobody watch, turn enable_shared off.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(0.0),
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "debug",
         kind: Kind::Bool,
         default: "False",
@@ -3722,6 +3750,14 @@ impl Settings {
 
     pub fn enable_shared(&self) -> BoolSetting {
         self.bool_setting("enable_shared")
+    }
+
+    pub fn max_controllers(&self) -> i64 {
+        self.int_value("max_controllers")
+    }
+
+    pub fn max_viewers(&self) -> i64 {
+        self.int_value("max_viewers")
     }
 
     pub fn enable_player2(&self) -> BoolSetting {

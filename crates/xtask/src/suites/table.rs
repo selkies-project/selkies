@@ -929,6 +929,21 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/controller_limit.spec.ts",
+        tier: "e2e",
+        timeout: 900,
+        selectors: &[
+            "websockets",
+            "webrtc",
+            "webtransport",
+            "secure-websockets",
+            "secure-webrtc",
+            "switch",
+            "dashboard",
+        ],
+        name: None,
+    },
+    Suite {
         path: "e2e/multi_controller.spec.ts",
         tier: "e2e",
         timeout: 600,

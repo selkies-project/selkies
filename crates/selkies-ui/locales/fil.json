@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Hinaharang ng Shields ng Brave ang keyboard lock, kaya isang pindot lang ng Escape ay lalabas sa gaming mode. Payagan ang keyboard API para sa site na ito sa mga kontrol ng fingerprinting ng Shields para mapindot nang matagal ang Escape.",
  "notifications.keyboardLockUnavailable": "Walang keyboard lock ang browser na ito, kaya isang pindot lang ng Escape ay lalabas sa gaming mode sa halip na umabot sa session.",
  "notifications.machineNoAgent": "Walang tumatakbong guest agent sa virtual machine na ito, kaya hindi nakakarating doon ang mga kinopya at in-upload. Mag-sign in dito, o i-install doon ang spice-vdagent (virtio-win-guest-tools sa Windows).",
+ "notifications.onlyWatches": "Okupado na ang lahat ng puwesto para kontrolin ang session na ito, kaya nanonood ka lang. Mag-reload o kumonekta muli kapag may umalis na.",
  "notifications.poorConnection": "Mahinang koneksyon",
  "notifications.switchToWebsockets": "Lumipat sa WebSockets",
  "notifications.title": "Mga notipikasyon",

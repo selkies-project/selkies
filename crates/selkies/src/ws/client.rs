@@ -38,6 +38,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_websockets::{CloseCode, Message};
 
 use crate::capture::still::StillTiles;
+use crate::core::Role;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::input::cursor::CursorTurn;
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
@@ -434,6 +435,8 @@ pub struct Perms {
     pub token: Option<String>,
     /// `controller` or `viewer`.
     pub role: String,
+    /// The most its credential allowed it as it connected, which its token has to go on allowing.
+    pub granted: Role,
     /// `null`, a slot number, or a list of them.
     pub slot: Json,
     /// Eight hex characters naming the session on `/api/sessions`.
@@ -2121,6 +2124,7 @@ pub(crate) mod testing {
             let perms = Perms {
                 token: None,
                 role: "controller".into(),
+                granted: Role::Controller,
                 slot: Json::Null,
                 id: format!("{id:08x}"),
                 connected_at: 0.0,
@@ -2264,6 +2268,7 @@ pub(crate) mod testing {
             let perms = Perms {
                 token: None,
                 role: role.into(),
+                granted: Role::of(role),
                 slot: Json::Null,
                 id: format!("{id:08x}"),
                 connected_at: 0.0,
@@ -2305,6 +2310,7 @@ pub(crate) mod testing {
             let perms = Perms {
                 token: None,
                 role: role.into(),
+                granted: Role::of(role),
                 slot: Json::Null,
                 id: format!("{id:08x}"),
                 connected_at: 0.0,
@@ -2390,6 +2396,7 @@ mod tests {
         let perms = Perms {
             token: None,
             role: "controller".into(),
+            granted: Role::Controller,
             slot: Json::Null,
             id: "00000001".into(),
             connected_at: 0.0,
@@ -2446,6 +2453,7 @@ mod tests {
         let perms = Perms {
             token: None,
             role: "controller".into(),
+            granted: Role::Controller,
             slot: Json::Null,
             id: "00000001".into(),
             connected_at: 0.0,
@@ -2536,6 +2544,7 @@ mod tests {
         let perms = Perms {
             token: None,
             role: "controller".into(),
+            granted: Role::Controller,
             slot: Json::Null,
             id: "00000002".into(),
             connected_at: 0.0,
@@ -2590,6 +2599,7 @@ mod tests {
         let perms = Perms {
             token: None,
             role: "controller".into(),
+            granted: Role::Controller,
             slot: Json::Null,
             id: format!("{id:08x}"),
             connected_at: 0.0,

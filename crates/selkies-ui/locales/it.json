@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Gli Shields di Brave bloccano il blocco della tastiera, quindi una sola pressione di Esc esce dalla modalità gioco. Consenti l'API tastiera per questo sito nei controlli antifingerprinting degli Shields per poter tenere premuto Esc.",
  "notifications.keyboardLockUnavailable": "Questo browser non offre il blocco della tastiera, quindi una sola pressione di Esc esce dalla modalità gioco invece di raggiungere la sessione.",
  "notifications.machineNoAgent": "In questa macchina virtuale non è in esecuzione alcun agente guest, quindi ciò che viene copiato o caricato non la raggiunge. Accedi alla macchina o installa lì spice-vdagent (virtio-win-guest-tools su Windows).",
+ "notifications.onlyWatches": "Tutti i posti per controllare questa sessione sono occupati, quindi stai solo guardando. Ricarica o riconnettiti quando qualcuno se ne sarà andato.",
  "notifications.poorConnection": "Connessione scarsa",
  "notifications.switchToWebsockets": "Passa a WebSockets",
  "notifications.title": "Notifiche",

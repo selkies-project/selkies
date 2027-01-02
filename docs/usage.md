@@ -153,6 +153,17 @@ Every page streams from the one encoder its display has, and a page that does no
 
 `--enable-sharing=false` (`SELKIES_ENABLE_SHARING`) turns the feature off, and one page then holds the session: a second one takes it over instead of joining. `--enable-shared` and `--enable-player2` through `--enable-player4` drop individual links, and `--ui-sidebar-show-sharing=false` hides the section while leaving the links working.
 
+How many people control the session at once, and how many watch it, has no limit unless you set one. With `--max-controllers=1` (`SELKIES_MAX_CONTROLLERS`) one person drives and everybody else watches, whoever opens the session's own address first:
+
+- A page that comes when every place is taken watches the session, and says so. With sharing or the viewer links off it is refused with a reason instead.
+- Nobody is given a place unasked. Once the person who drives has left, somebody who watches gets the place by reloading their page.
+- A page that leaves keeps its place for 15 seconds, so a reload, a dropped connection, or a change of the streaming mode finds it again. A new tab of the same browser takes that place too. A browser that stores nothing for the page cannot be known again, and its place is free at once.
+- One person's pages on several displays count once. The pages of one browser are one person; a second display opened on another device counts as somebody else, unless both hold the same session token. Two pages on the same display are two places, in one browser as well.
+
+`--max-viewers` (`SELKIES_MAX_VIEWERS`) limits the pages that watch. One more is refused, and its page shows why. Every page that does not control the session counts: the links above, the players among them, a login with the view-only password, and the pages that watch because of `--max-controllers`. Agents and Computer Use count for neither limit.
+
+The limits decide who drives the session. What a login opens besides, such as the file routes of the API, follows the login as before.
+
 These fragments apply when the server has no master token. Under [Secure Mode](secure-mode.md) a client presents a provisioned session token that carries its own role and gamepad slot, and the sharing fragments are ignored. A copied link carries no token, the sharer's own included, so each holder needs a token of their own, which follows the fragment after `&token=`. A viewer's page has no menu; it shows the touch gamepad's button while its token holds a gamepad slot (on a touch screen, and not while a physical gamepad is in use) and the on-screen keyboard's button while it holds keyboard and mouse input (until a physical keyboard is used), each added and removed as a new token table changes what it holds.
 
 ## Operator API

@@ -243,6 +243,7 @@ impl WsService {
     /// Make the service ready to serve again after a `shutdown`, as a mode switch back needs.
     pub fn begin(&self) {
         self.shutdown_called.store(false, Ordering::Relaxed);
+        self.deps.places.resume();
     }
 
     /// Attach the input stack, which is built over this service (`InputHost`).
@@ -347,30 +348,36 @@ impl WsService {
         self.reg.lock().captures.get(display_id).cloned()
     }
 
-    /// Whether `client` holds input authority: the mk-token holder while one is named, else
-    /// any controller.
-    pub(crate) fn holds_input_authority(&self, role: &str, token: Option<&str>) -> bool {
+    /// Whether `client` holds input authority: a page of the mk token while one is named
+    /// ([`Self::has_mk_token`]), else any controller.
+    pub(crate) fn holds_input(&self, client: &Client) -> bool {
         match self.deps.tokens.active_mk_token() {
-            Some(mk) => token == Some(mk.as_str()),
-            None => role == "controller",
+            Some(_) => self.has_mk_token(client),
+            None => !client.is_viewer(),
         }
+    }
+
+    /// Whether the active mk token is `client`'s to type with: its own token, unless the limit of
+    /// controllers leaves it to another page ([`crate::places::Places::may_type`]).
+    fn has_mk_token(&self, client: &Client) -> bool {
+        let mk = self.deps.tokens.active_mk_token();
+        mk.is_some_and(|mk| client.token().as_deref() == Some(mk.as_str()))
+            && (!client.is_viewer() || self.deps.places.may_type(&client.id.to_string()))
     }
 
     /// Whether a page holds a display's full permissions: a controller that may drive keyboard
     /// and mouse, not a viewer, which only watches, nor a gamepad player.
     pub(crate) fn holds_full_control(&self, client: &Client) -> bool {
-        let perms = client.perms();
-        perms.role == "controller"
-            && self.holds_input_authority(&perms.role, perms.token.as_deref())
+        !client.is_viewer() && self.holds_input(client)
     }
 
     /// The `MK_ACCESS` verdict a tokened client is told: input authority, with a viewer also
     /// held to `enable_collab`, so a read-only viewer attaches no input context the gate drops.
-    pub(crate) fn mk_access_verdict(&self, role: &str, token: Option<&str>) -> bool {
-        if role != "controller" && !settings().enable_collab().on {
+    pub(crate) fn mk_access_verdict(&self, client: &Client) -> bool {
+        if client.is_viewer() && !settings().enable_collab().on {
             return false;
         }
-        self.holds_input_authority(role, token)
+        self.holds_input(client)
     }
 
     /// What the input gates read about a client: its role, its tokens' standing in the live
@@ -394,10 +401,8 @@ impl WsService {
             } else {
                 Role::Controller
             }),
-            holds_mk_token: tokens
-                .active_mk_token()
-                .is_some_and(|mk| perms.token.as_deref() == Some(mk.as_str())),
-            input_authorized: self.holds_input_authority(&perms.role, perms.token.as_deref()),
+            holds_mk_token: self.has_mk_token(client),
+            input_authorized: self.holds_input(client),
             slot: Some(slot).filter(|s| !s.is_null()),
             co_controller: self.reg.lock().is_beside(client.id),
         }
@@ -414,13 +419,8 @@ impl WsService {
     }
 
     /// Whether a viewer is a collaborator: it holds the mk token, with `enable_collab` on.
-    pub(crate) fn is_collaborator(&self, token: Option<&str>) -> bool {
-        settings().enable_collab().on
-            && self
-                .deps
-                .tokens
-                .active_mk_token()
-                .is_some_and(|mk| token == Some(mk.as_str()))
+    pub(crate) fn is_collaborator(&self, client: &Client) -> bool {
+        settings().enable_collab().on && self.has_mk_token(client)
     }
 
     /// Whether a page's request to repair its display's stream (`kind`: a key frame or a lost
@@ -2753,12 +2753,12 @@ impl WsService {
 
     // ---- token reconciliation ---------------------------------------------------------------
 
-    /// Whether the table still gives `token` the `role` its socket connected with.
-    pub(crate) fn holds_role(&self, token: &str, role: &str) -> bool {
+    /// Whether the table still gives `token` the role it `granted` its socket as that connected.
+    pub(crate) fn holds_role(&self, token: &str, granted: Role) -> bool {
         self.deps
             .tokens
             .lookup(token)
-            .is_some_and(|entry| (entry.role == "controller") == (role == "controller"))
+            .is_some_and(|entry| Role::of(&entry.role) == granted)
     }
 
     /// Reconcile live connections against the current token table: a socket whose token
@@ -2775,8 +2775,9 @@ impl WsService {
             let Some(token) = perms.token.as_deref() else {
                 continue;
             };
-            if !self.holds_role(token, &perms.role) {
+            if !self.holds_role(token, perms.granted) {
                 client.revoke();
+                self.deps.places.give_up(&client.id.to_string());
                 if let Some(input) = self.input() {
                     input.withdraw_windows(client.id);
                 }
@@ -2795,12 +2796,7 @@ impl WsService {
                 client.close(4002, "Token revoked").await;
                 continue;
             };
-            let new_role = if entry.role == "controller" {
-                "controller"
-            } else {
-                "viewer"
-            };
-            if perms.role != new_role {
+            if perms.granted != Role::of(&entry.role) {
                 info!(target: "ws", "Disconnecting client {} due to: Permissions changed significantly", client.remote);
                 client
                     .close(4002, "Permissions changed significantly")
@@ -2822,7 +2818,7 @@ impl WsService {
                 }
                 let update = format!(
                     "ROLE_UPDATE,{}",
-                    json!({"role": new_role, "slot": entry.slot})
+                    json!({"role": perms.role, "slot": entry.slot})
                 );
                 if client.send(Frame::text(update)).await.is_ok() {
                     let mut updated = perms.clone();
@@ -2832,7 +2828,7 @@ impl WsService {
                     warn!(target: "ws", "Could not send role update to {}, connection closed.", client.remote);
                 }
             }
-            let access = self.mk_access_verdict(new_role, Some(&token));
+            let access = self.mk_access_verdict(&client);
             if !access && let Some(input) = self.input() {
                 input.release_midi_for_conn(client.id);
                 input.withdraw_windows(client.id);
@@ -6168,6 +6164,7 @@ impl WsService {
             return;
         }
         debug!(target: "ws", "Transport shutdown initiated...");
+        self.deps.places.pause();
         let port: Arc<dyn DemandTransport> = self.arc();
         self.deps.webcam.demand_detach(&port);
         let clients = self.clients();

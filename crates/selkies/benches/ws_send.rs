@@ -179,6 +179,7 @@ impl Plane {
         let perms = Perms {
             token: None,
             role: "controller".into(),
+            granted: selkies::core::Role::Controller,
             slot: serde_json::Value::Null,
             id: "0badc0de".into(),
             connected_at: 0.0,

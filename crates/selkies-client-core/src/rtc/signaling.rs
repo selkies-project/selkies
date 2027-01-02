@@ -10,6 +10,7 @@
 //! A socket that is cut while the media run on is opened again with the same key, for which the server
 //! holds the session a few seconds.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -64,7 +65,8 @@ fn hello(config: &ClientConfig, key: &str) -> String {
             .find(|(k, _)| k == name)
             .map(|(_, value)| value.into_owned())
     };
-    let viewer = config.watches();
+    let strict = config.watches();
+    let viewer = strict || config.only_watches.load(Ordering::Relaxed);
     let role = if viewer {
         SessionRole::Viewer
     } else {
@@ -81,11 +83,12 @@ fn hello(config: &ClientConfig, key: &str) -> String {
         "client_type": if role == SessionRole::Viewer { "viewer" } else { "controller" },
         // The controller is the first player, and who only watches is none.
         "client_slot": slot.map_or(if viewer { -1 } else { 1 }, i16::from),
-        "client_strict_viewer": viewer && slot.is_none(),
+        "client_strict_viewer": strict && slot.is_none(),
         "client_token": token,
         "display_id": config.display_id,
         "display_position": position.as_str(),
         "client_tab_id": config.client_id,
+        "client_browser_id": config.device_id,
         "resume_key": key,
         "page_size": [config.initial_width, config.initial_height],
         "fullcolor_codecs": ours.full_color_codecs(),
@@ -304,5 +307,24 @@ mod tests {
                 serde_json::from_str(hello.trim_start_matches("HELLO client ")).unwrap();
             assert_eq!(meta["client_slot"], json!(slot), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn a_client_told_to_watch_asks_for_no_more_as_it_comes_back() {
+        let mut config = ClientConfig::new("https://desk.example");
+        config.device_id = "mine".to_owned();
+        config.only_watches.store(true, Ordering::Relaxed);
+        let hello = hello(&config, "key");
+        let meta: Value = serde_json::from_str(hello.trim_start_matches("HELLO client ")).unwrap();
+        assert_eq!(
+            (&meta["client_type"], &meta["client_slot"]),
+            (&json!("viewer"), &json!(-1))
+        );
+        assert_eq!(meta["client_browser_id"], json!("mine"));
+        assert_eq!(
+            meta["client_strict_viewer"],
+            json!(false),
+            "no view-only link, which a server may have turned off"
+        );
     }
 }

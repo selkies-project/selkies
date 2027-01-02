@@ -544,6 +544,8 @@ enum SessionUpdate {
     ConnectionChanged(ConnectionStatus),
     InUse(InUse),
     RoleChanged(SessionRole),
+    /// Every place to control the session is taken, so this client watches.
+    OnlyWatches,
     ViewerGrantsChanged(ViewerGrants),
     ServerSettings(Counted<Map<String, Value>>),
     /// No decoder here shows the stream.
@@ -1822,6 +1824,8 @@ impl FrontController {
     pub fn connect_direct(&mut self, mut config: ClientConfig) {
         self.disconnect();
         config.read_address();
+        config.device_id = self.vault.device_id(&config);
+        config.only_watches = Arc::default();
         self.certificate_question = None;
         self.blocked = None;
         self.ui.state.say_lost(false);
@@ -4054,6 +4058,10 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
+            SessionUpdate::OnlyWatches => {
+                self.notice(ToastLevel::Warn, "notifications.onlyWatches", "");
+                true
+            }
             SessionUpdate::ViewerGrantsChanged(grants) => {
                 self.ui.state.snapshot.viewer_grants = grants;
                 self.ui.mark_dirty();
@@ -5507,6 +5515,9 @@ async fn run_background_session(
                 }
                 TransportEvent::RoleChanged(role) => {
                     let _ = rx_updates.send(SessionUpdate::RoleChanged(role)).await;
+                }
+                TransportEvent::OnlyWatches => {
+                    let _ = rx_updates.send(SessionUpdate::OnlyWatches).await;
                 }
                 TransportEvent::ViewerGrantsChanged(grants) => {
                     let _ = rx_updates

@@ -94,7 +94,7 @@ impl WebRtcService {
             client_type == ClientType::Controller
                 && self
                     .engine
-                    .peer_holds_input_authority(client_type, token.as_deref())
+                    .peer_holds_input_authority(peer, client_type, token.as_deref())
         })
     }
 

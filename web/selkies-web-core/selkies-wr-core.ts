@@ -3921,6 +3921,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				stopWebcamCapture();
 				midi.close();
 				void releaseWakeLock();
+				// What the alert said stays on the page once it is closed.
+				if (statusDisplayElement) {
+					statusDisplayElement.textContent = `Connection Terminated: ${msg}`;
+					statusDisplayElement.classList.remove('hidden');
+				}
 				alert("Disconnected: " + msg + " Please try again.");
 			}
 
@@ -4285,6 +4290,11 @@ perms = parsed;
 					playerInputTargetIndex = slotPlayerIndex(clientSlot);
 					roleTold = true;
 					midi.permitted();
+					if (perms.limited) {
+						// A place that comes free is not taken by a page whose user does not expect it.
+						signaling.client_type = CLIENT_VIEWER;
+						signaling.client_slot = -1;
+					}
 					console.log(`Server role verdict: role=${clientRole}, slot=${clientSlot}`);
 					if (slotsFromVerdict) publishViewerGrants({ pad: slotList(clientSlot) !== null });
 					if (input) {
@@ -4300,7 +4310,7 @@ perms = parsed;
 							}
 						}
 					}
-					window.postMessage({ type: 'clientRoleUpdate', role: clientRole }, window.location.origin);
+					window.postMessage({ type: 'clientRoleUpdate', role: clientRole, limited: perms.limited === true }, window.location.origin);
 					if (machineTrouble) updateStatusDisplay();
 				} else if (action.startsWith('capture_demand,') && !isSharedMode) {
 					// The user's own toggle outranks the session, as in applyStartPolicy.

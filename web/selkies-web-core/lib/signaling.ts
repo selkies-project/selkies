@@ -48,7 +48,7 @@
  * @module
  */
 
-import { pageTabId, randomId, recalledCcStart } from './util.ts';
+import { browserId, pageTabId, randomId, recalledCcStart } from './util.ts';
 import { type Fields, fields, isRecord, numberOr, oneOf, stringOr } from './narrow.ts';
 
 
@@ -265,6 +265,7 @@ export class WebRTCSignaling {
             'display_id': this.display_id,
             'display_position': this.display_position,
             'client_tab_id': pageTabId(),
+            'client_browser_id': browserId(),
             'cc_start_kbps': recalledCcStart(this.display_id),
             'resume_key': this.resume_key,
         };

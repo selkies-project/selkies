@@ -35,6 +35,16 @@ pub enum Role {
 }
 
 impl Role {
+    /// The role a connection has by the token table's word for it, or a page's: a controller's for
+    /// that name, a viewer's for any other.
+    pub fn of(name: &str) -> Role {
+        if name == "controller" {
+            Role::Controller
+        } else {
+            Role::Viewer
+        }
+    }
+
     /// The role's wire name.
     pub fn as_str(self) -> &'static str {
         match self {

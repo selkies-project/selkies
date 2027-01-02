@@ -51,7 +51,7 @@ pub mod wire;
 pub use client::{ClientEvent, Connector, RegistryConnector, SignalingClient, SignalingError};
 pub use lifecycle::{DisplayGraphs, NoGraph, RECONNECT_GRACE, Release, StopGrace};
 pub use registry::{
-    HELD_LINES_MAX, HELLO_TIMEOUT, OpenAuthority, PeerInfo, PeerRegistry, SESSION_HOLD,
+    HELD_LINES_MAX, HELLO_TIMEOUT, OpenAuthority, PageClaim, PeerInfo, PeerRegistry, SESSION_HOLD,
     SessionAuthority, SignalingOptions, TokenPermissions,
 };
 pub use socket::{

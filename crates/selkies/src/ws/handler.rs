@@ -63,16 +63,18 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{Sink, Stream, StreamExt};
 use log::{debug, error, info, warn};
+use selkies_rtc::signaling::valid_display_id;
 use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
 use tokio_websockets::Message;
 
 use crate::audio::{AudioDecodes, MicWrite};
-use crate::core::PRIMARY_DISPLAY;
+use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::http::access::{Access, Routes};
 use crate::http::auth::{Principal, handshake_session_token, query_param};
 use crate::http::listen::ConnInfo;
 use crate::input::authority::{Admission, may_feed_microphone, page_put_to_use};
+use crate::places::{NO_CONTROLLER_PLACE, Page, Seat, page_id};
 use crate::settings::{WS_MAX_MESSAGE_BYTES, settings};
 use crate::stats::stats_request;
 use crate::ws::client::{
@@ -198,6 +200,7 @@ pub async fn websocket_handler(
             query_param(parts.uri.query(), "slot"),
         )
     };
+    let (page, watches) = page_of(parts.uri.query());
     let peer = PeerInfo::of(&parts);
     crate::settings::encoder_probe::resolved().await;
     upgrade
@@ -208,18 +211,39 @@ pub async fn websocket_handler(
                 token,
                 role: query_role,
                 slot: query_slot,
+                page,
+                watches,
                 tried: false,
             };
             run_socket(service, socket, peer, who).await;
         })
 }
 
+/// Which page asks for a connection, by the `tab`, `browser`, and `display` of its query, and by
+/// `watch=1` whether it asks for no more than to watch, whatever its credential allows: one that
+/// was told there is no place for it to control the session stays a viewer as it reconnects.
+pub fn page_of(query: Option<&str>) -> (Page, bool) {
+    let display = query_param(query, "display").filter(|id| valid_display_id(id));
+    let page = Page {
+        tab: page_id(query_param(query, "tab").as_deref()),
+        browser: page_id(query_param(query, "browser").as_deref()),
+        token: None,
+        display: display.unwrap_or_else(|| PRIMARY_DISPLAY.to_string()),
+    };
+    let watches = query_param(query, "watch").is_some_and(|v| v == "1");
+    (page, watches)
+}
+
 /// Who a page says it is as it connects: its session token, empty outside secure mode, and the
 /// role and player slot it asks for there.
+#[derive(Clone, Default)]
 pub struct Handshake {
     pub token: String,
     pub role: String,
     pub slot: Option<String>,
+    /// Which page it is, and whether it asks to watch alone ([`page_of`]).
+    pub page: Page,
+    pub watches: bool,
     /// Whether the page tried the session's path before it took it, as one that comes back to
     /// WebTransport does. It is the page's own word.
     pub tried: bool,
@@ -264,6 +288,7 @@ where
     let perms = Perms {
         token: None,
         role: "controller".into(),
+        granted: Role::Controller,
         slot: Json::Null,
         id: format!("{:08x}", rand::random::<u32>()),
         connected_at: session_time(),
@@ -279,7 +304,7 @@ where
 
     let mut conn = Connection::new(service.clone(), client.clone());
     let mut early = Early::new();
-    let handshake = conn.handshake(&who.token, &who.role, who.slot.as_deref(), who.tried);
+    let handshake = conn.handshake(who);
     if read_beside(&client, &mut stream, &mut early, handshake).await {
         let mut abort = abort;
         let mut last_heard = now();
@@ -504,15 +529,31 @@ impl Connection {
         }
     }
 
-    /// Auth, the reconnect debounce, and the handshake pushes, in the order the client reads
-    /// them; false when the connection ends here.
-    pub(crate) async fn handshake(
-        &mut self,
-        token: &str,
-        query_role: &str,
-        query_slot: Option<&str>,
-        tried: bool,
-    ) -> bool {
+    /// Auth, the page's place in the session, the reconnect debounce, and the handshake pushes, in
+    /// the order the client reads them; false when the connection ends here.
+    ///
+    /// A page is told its role by `AUTH_SUCCESS`: in secure mode always, and elsewhere, where its
+    /// address names the role, when it watches for want of a place (`limited`).
+    pub(crate) async fn handshake(&mut self, who: Handshake) -> bool {
+        let seated = self.introduced(who).await;
+        if !seated {
+            // Nobody took the place it may have had: its page may try again.
+            self.service.deps.places.leave(&self.page);
+        }
+        seated
+    }
+
+    async fn introduced(&mut self, who: Handshake) -> bool {
+        let Handshake {
+            token,
+            role: query_role,
+            slot: query_slot,
+            mut page,
+            watches,
+            tried,
+        } = who;
+        let token = token.as_str();
+        let limited;
         let service = self.service.clone();
         let secure = service.deps.tokens.is_secure();
         let mut perms = self.client.perms();
@@ -526,24 +567,27 @@ impl Connection {
                 return false;
             };
             perms.token = Some(token.to_string());
-            perms.role = if entry.role == "controller" {
-                "controller".into()
-            } else {
-                "viewer".into()
-            };
+            perms.granted = Role::of(&entry.role);
             perms.slot = entry.slot;
+            page.token.clone_from(&perms.token);
+            let asked = if watches { Role::Viewer } else { perms.granted };
+            let Some(seat) = self.seated(page, asked, perms.granted).await else {
+                return false;
+            };
+            perms.role = seat.role.as_str().into();
+            limited = seat.limited;
             self.client.set_perms(perms.clone());
-            let payload = json!({"role": perms.role, "slot": perms.slot});
-            if !handshake_says(&self.client, format!("AUTH_SUCCESS,{payload}")).await {
+            if !self.say_role(&perms, limited).await {
                 return false;
             }
         } else {
-            let role = if query_role == "viewer" {
+            let role = if query_role == "viewer" || watches {
                 "viewer"
             } else {
                 "controller"
             };
             let slot = query_slot
+                .as_deref()
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .filter(|s| (2..=4).contains(s));
             let refusal = {
@@ -562,20 +606,21 @@ impl Connection {
                 }
             };
             if let Some(refusal) = refusal {
-                warn!(target: "ws", "Refusing legacy client {}: {refusal}", self.client.remote);
-                if self
-                    .client
-                    .send_bounded(Frame::text(format!("KILL {refusal}")), BOUNDED_SEND_SECONDS)
-                    .await
-                    .is_ok()
-                {
-                    self.client.close(1008, &refusal).await;
-                }
+                self.refuse(&refusal).await;
                 return false;
             }
-            perms.role = role.into();
+            perms.granted = Role::of(role);
+            let Some(seat) = self.seated(page, perms.granted, perms.granted).await else {
+                return false;
+            };
+            perms.role = seat.role.as_str().into();
+            limited = seat.limited;
+            let slot = slot.filter(|_| !limited);
             perms.slot = slot.map(Json::from).unwrap_or(Json::Null);
             self.client.set_perms(perms.clone());
+            if limited && !self.say_role(&perms, true).await {
+                return false;
+            }
         }
 
         let at = now();
@@ -626,7 +671,7 @@ impl Connection {
             .insert(self.client.id, self.client.clone());
         // A change of the table since the lookup above reconciled the sockets listed by then,
         // which this one was not.
-        if secure && !service.holds_role(token, &perms.role) {
+        if secure && !service.holds_role(token, perms.granted) {
             service.reg.lock().clients.remove(&self.client.id);
             warn!(target: "ws", "Rejecting connection from {}: its token was revoked as it connected.", self.client.remote);
             self.client
@@ -652,9 +697,9 @@ impl Connection {
         // sends its first SETTINGS as its socket opens, and the rate it kept waits for this
         // ping's pong (`seat`), read beside this (`read_beside`).
         self.ping_opening();
-        if secure {
+        if secure || limited {
             // After MODE, which makes the page build the input context this verdict applies to.
-            let granted = service.mk_access_verdict(&perms.role, perms.token.as_deref());
+            let granted = service.mk_access_verdict(&self.client);
             self.client.reply(Frame::text(if granted {
                 "MK_ACCESS,1"
             } else {
@@ -686,6 +731,43 @@ impl Connection {
         mic.open().await;
         self.mic = Some(mic);
         true
+    }
+
+    /// The page's place in the session, as `asked` or as a viewer; `None` where there is none, which
+    /// it has been told.
+    async fn seated(&mut self, page: Page, asked: Role, granted: Role) -> Option<Seat> {
+        let places = &self.service.deps.places;
+        match places.take(&self.page, page, asked, granted) {
+            Ok(seat) => {
+                if seat.limited {
+                    info!(target: "ws", "Client {} watches: every place to control the session is taken.", self.client.remote);
+                }
+                Some(seat)
+            }
+            Err(reason) => {
+                self.refuse(reason).await;
+                None
+            }
+        }
+    }
+
+    /// Tell the page its role; whether it took it.
+    async fn say_role(&mut self, perms: &Perms, limited: bool) -> bool {
+        let mut verdict = json!({"role": perms.role, "slot": perms.slot});
+        if limited {
+            verdict["limited"] = json!(true);
+        }
+        handshake_says(&self.client, format!("AUTH_SUCCESS,{verdict}")).await
+    }
+
+    /// Turn the page away for good, with what it shows its user.
+    async fn refuse(&mut self, reason: &str) {
+        warn!(target: "ws", "Refusing client {}: {reason}", self.client.remote);
+        let kill = Frame::text(format!("KILL {reason}"));
+        let told = self.client.send_bounded(kill, BOUNDED_SEND_SECONDS).await;
+        if told.is_ok() {
+            self.client.close(1008, reason).await;
+        }
     }
 
     fn handshake_failed(&mut self) -> bool {
@@ -743,7 +825,7 @@ impl Connection {
     /// pixelflux with its payload sliced in place, never copied.
     async fn handle_webcam(&mut self, data: Bytes) {
         let perms = self.client.perms();
-        let collaborator = self.service.is_collaborator(perms.token.as_deref());
+        let collaborator = self.service.is_collaborator(&self.client);
         if !self
             .service
             .deps
@@ -1092,6 +1174,10 @@ impl Connection {
             supersede(&self.client, "a newer page of this tab is connected").await;
             return Flow::Break(());
         }
+        if !service.deps.places.go_to(&self.page, &display_id) {
+            self.refuse(NO_CONTROLLER_PLACE).await;
+            return Flow::Break(());
+        }
         // Held until the page is seated, which is by the end of this call.
         let mut _place = None;
         if display_id != PRIMARY_DISPLAY {
@@ -1320,6 +1406,7 @@ impl Connection {
         if let Some(input) = service.input() {
             input.withdraw_windows(old.id);
         }
+        service.deps.places.give_up(&old.id.to_string());
         supersede(&old, &reason).await;
     }
 
@@ -1874,13 +1961,11 @@ impl Connection {
         }
         // The release rule is in the module docs: primary owner, or last input-capable client.
         let is_primary_owner = service.reg.lock().owns(id, PRIMARY_DISPLAY);
-        let others_hold = service
-            .clients()
-            .iter()
-            .any(|c| service.holds_input_authority(&c.role(), c.token().as_deref()));
-        let departing_authority = service
-            .holds_input_authority(&perms.role, perms.token.as_deref())
-            && (is_primary_owner || !others_hold);
+        let others_hold = service.clients().iter().any(|c| service.holds_input(c));
+        let departing_authority =
+            service.holds_input(&self.client) && (is_primary_owner || !others_hold);
+        // Not before: who may type with a shared token follows from who is there.
+        service.deps.places.leave(&self.page);
         // A cut (no close frame: an ingress retiring, the network) leaves the page to reconnect
         // in place, still holding what it held: its keys and buttons stay down through the grace
         // and are let go only if it does not come back. So they are for one that closes its

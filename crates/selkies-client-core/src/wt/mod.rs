@@ -79,17 +79,16 @@ pub fn can_ask(endpoint: &str) -> bool {
 }
 
 /// Ask the server of `http` for a session: `None` where it has none for this client.
-pub async fn offer(http: &SelkiesHttpClient, endpoint: &str) -> Result<Option<Offer>> {
-    let query = Url::parse(endpoint.trim()).ok();
-    let asked = |name: &str| {
-        let mut pairs = query.as_ref()?.query_pairs();
-        pairs
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.into_owned())
-    };
-    let answer = http
-        .webtransport_offer(asked("role"), asked("slot"))
-        .await?;
+pub async fn offer(http: &SelkiesHttpClient, config: &ClientConfig) -> Result<Option<Offer>> {
+    let url = Url::parse(config.endpoint.trim()).ok();
+    let query: Vec<_> = url.iter().flat_map(Url::query_pairs).collect();
+    let named = query.iter().map(|(name, value)| (&**name, &**value));
+    let mut asked: Vec<(&str, &str)> = ["role", "slot"]
+        .iter()
+        .filter_map(|wanted| named.clone().find(|(name, _)| name == wanted))
+        .collect();
+    asked.extend(config.introduction());
+    let answer = http.webtransport_offer(&asked).await?;
     // 204: nothing to offer.
     Ok(serde_json::from_slice::<Offer>(&answer)
         .ok()
@@ -108,7 +107,7 @@ pub async fn open(
         return (None, Outcome::None);
     }
     let asked = std::time::Instant::now();
-    let offer = match tokio::time::timeout(OFFER, offer(http, endpoint)).await {
+    let offer = match tokio::time::timeout(OFFER, offer(http, config)).await {
         Ok(Ok(Some(offer))) => offer,
         // The server answered, and not with a session.
         Ok(

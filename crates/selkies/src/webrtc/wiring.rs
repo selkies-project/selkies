@@ -232,10 +232,13 @@ impl InputHost for RtcInputHost {
                 .lock()
                 .iter()
                 .find(|(_, p)| p.conn == id)
-                .map(|(_, p)| (p.client_type, p.client_token.clone(), p.client_slot.clone()))
+                .map(|(peer, p)| {
+                    let (token, slot) = (p.client_token.clone(), p.client_slot.clone());
+                    (peer.clone(), p.client_type, token, slot)
+                })
         });
-        details.map_or_else(Sender::default, |(client_type, token, slot)| {
-            engine.input_sender(client_type, token.as_deref(), &slot)
+        details.map_or_else(Sender::default, |(peer, client_type, token, slot)| {
+            engine.input_sender(&peer, client_type, token.as_deref(), &slot)
         })
     }
 

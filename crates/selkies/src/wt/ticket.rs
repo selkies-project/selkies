@@ -20,6 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
 
 use super::line::Line;
+use crate::places::Page;
 
 /// How long a page has from the answer to the CONNECT.
 pub const TICKET_LIFE: Duration = Duration::from_secs(10);
@@ -35,6 +36,9 @@ pub struct Claim {
     pub token: String,
     pub role: String,
     pub slot: Option<String>,
+    /// Which page it is, and whether it asks to watch alone (`ws::handler::page_of`).
+    pub page: Page,
+    pub watches: bool,
     /// The origin the ticket was given to, which the CONNECT must name too.
     pub origin: String,
 }
@@ -122,6 +126,8 @@ mod tests {
             token: String::new(),
             role: role.into(),
             slot: None,
+            page: Page::default(),
+            watches: false,
             origin: "https://desk.example".into(),
         }
     }

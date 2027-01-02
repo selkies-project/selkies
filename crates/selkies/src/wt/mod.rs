@@ -55,7 +55,7 @@ use crate::http::auth::{Principal, fetched_cross_site, query_param};
 use crate::http::tls::{TlsError, provider};
 use crate::settings::settings;
 use crate::ws::WsService;
-use crate::ws::handler::{Handshake, run_link};
+use crate::ws::handler::{Handshake, page_of, run_link};
 use crate::wt::cert::Certificates;
 use crate::wt::congestion::{Path, WindowFactory};
 use crate::wt::handshakes::{Answer, Handshakes, Place};
@@ -184,6 +184,7 @@ async fn offer(State(wt): State<Arc<WebTransport>>, parts: Parts) -> Response {
     };
     let controller = Principal::of(&parts.extensions).grant().is_some();
     let asked = |name: &str| query_param(parts.uri.query(), name).filter(|_| controller);
+    let (page, watches) = page_of(parts.uri.query());
     let claim = Claim {
         token,
         role: if controller {
@@ -192,6 +193,8 @@ async fn offer(State(wt): State<Arc<WebTransport>>, parts: Parts) -> Response {
             "viewer".into()
         },
         slot: asked("slot"),
+        page,
+        watches,
         origin: origin.to_string(),
     };
     let ticket = wt.tickets.issue(claim, Instant::now());
@@ -417,6 +420,8 @@ impl WebTransport {
             token: claim.token,
             role: claim.role,
             slot: claim.slot,
+            page: claim.page,
+            watches: claim.watches,
             tried,
         };
         let service = self.service.clone();

@@ -174,7 +174,7 @@ test.describe('webtransport', () => {
         const watched: Watched = { page, said: [], asked: [] };
         page.on('console', (m) => { if ([OPENED, BLOCKED, NONE, REJECTED].includes(m.text())) watched.said.push(m.text()); });
         // The socket worker asks, whose requests a page's own events leave out.
-        await context.route('**/api/webtransport', async (route) => { watched.asked.push(route.request().url()); await route.continue(); });
+        await context.route(/\/api\/webtransport(\?|$)/, async (route) => { watched.asked.push(route.request().url()); await route.continue(); });
         await page.goto(url);
         return watched;
     }
@@ -273,7 +273,7 @@ test.describe('webtransport', () => {
             const context = await browser.newContext({ viewport: VIEWPORT });
             const asked: number[] = [];
             let served = 0;
-            await context.route('**/api/webtransport', async (route) => { asked.push(Date.now()); await route.continue(); });
+            await context.route(/\/api\/webtransport(\?|$)/, async (route) => { asked.push(Date.now()); await route.continue(); });
             await context.route('**/selkies-core.js', async (route) => { await sleep(late); served = Date.now(); await route.continue(); });
             const page = await context.newPage();
             const said: string[] = [];

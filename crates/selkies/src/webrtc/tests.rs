@@ -27,9 +27,11 @@ use tokio::sync::broadcast;
 use crate::audio::AudioPacket;
 use crate::clipboard::outbound::ClipboardHost;
 use crate::clipboard::{Clipboard, Payload, Policy as ClipboardPolicy, Session};
+use crate::core::Role;
 use crate::display::{Layout, Layouts};
 use crate::http::testing::rerun_alone;
 use crate::input::InputHost;
+use crate::places::{Page, Places};
 use crate::remote::display::RemoteDisplay;
 use crate::remote::{ONE_DISPLAY, tests as remote};
 use crate::session_screens::ScreenTransport;
@@ -518,6 +520,7 @@ impl Rig {
         let tokens = Arc::new(FakeTokens::default());
         let supervisor = Arc::new(FakeSupervisor::default());
         let mut deps = WebRtcDeps {
+            places: Default::default(),
             tokens: tokens.clone(),
             clipboard: Arc::new(FakeClipboard),
             display: plane.clone(),
@@ -1371,6 +1374,7 @@ fn engine_rig() -> (Arc<RtcEngine>, Arc<RecordingHost>) {
     let host = Arc::new(RecordingHost::default());
     let engine = RtcEngine::new(
         Arc::new(FakeTokens::default()),
+        Default::default(),
         host.clone(),
         IceTopology::default(),
     )
@@ -2194,6 +2198,7 @@ mod probe {
         let mode = Arc::new(Mode(Mutex::new(Some("webrtc".into()))));
         let service = WebRtcService::new(
             WebRtcDeps {
+                places: Default::default(),
                 tokens: Arc::new(FakeTokens::default()),
                 clipboard: Arc::new(FakeClipboard),
                 display: FakePlane::new(&log, (1920, 1080)),
@@ -3210,7 +3215,13 @@ async fn gates_secure_mode_reads_the_live_table() {
             slot: Json::Null,
         },
     )]);
-    let engine = RtcEngine::new(tokens.clone(), host.clone(), IceTopology::default()).unwrap();
+    let engine = RtcEngine::new(
+        tokens.clone(),
+        Default::default(),
+        host.clone(),
+        IceTopology::default(),
+    )
+    .unwrap();
     engine
         .start_rtc_connection(PeerRequest::new("c1", ClientType::Controller, "primary"))
         .await;
@@ -3674,6 +3685,96 @@ async fn owner_reconciliation_closes_a_revoked_peer_and_keeps_the_rest() {
         1,
         "the input went to another token, which leaves its keys down"
     );
+    rig.service.shutdown().await;
+}
+
+/// A page that watches for want of a place keeps its session through a change of the table, which
+/// still gives its token the role it came with, and its messages are a viewer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_over_the_limit_is_a_viewer_to_every_gate() {
+    let places = Places::new(crate::places::Limits {
+        controllers: 1,
+        viewers: 0,
+        may_watch: true,
+    });
+    let held = places.clone();
+    let rig = Rig::with((1920, 1080), quick(), move |deps| deps.places = held);
+    let entry = || crate::ws::host::TokenEntry {
+        role: "controller".into(),
+        slot: Json::Null,
+    };
+    *rig.tokens.table.lock() = Some(vec![("one".into(), entry()), ("two".into(), entry())]);
+    rig.service.begin().await.unwrap();
+    for (id, token) in [("a", "one"), ("b", "two"), ("c", "two")] {
+        let page = Page {
+            tab: Some(id.into()),
+            token: Some(token.into()),
+            display: "primary".into(),
+            ..Page::default()
+        };
+        let seat = places.take(id, page, Role::Controller, Role::Controller);
+        let limited = seat.unwrap().limited;
+        assert_eq!(limited, id != "a");
+        let client_type = match limited {
+            true => ClientType::Viewer,
+            false => ClientType::Controller,
+        };
+        rig.signaling_up(id).await;
+        let request = PeerRequest {
+            granted: ClientType::Controller,
+            limited,
+            client_token: Some(token.into()),
+            ..PeerRequest::new(id, client_type, "primary")
+        };
+        rig.service.engine.start_rtc_connection(request).await;
+    }
+    let says = async |id: &str, msg: &str| {
+        rig.service
+            .engine
+            .on_input_channel_message(Message::Text(msg.into()), ChannelKind::Input, id)
+            .await;
+    };
+    let heard = || rig.input.messages.lock().len();
+    says("b", "kd,97").await;
+    says("b", "cmd,xterm").await;
+    assert_eq!(heard(), 0);
+    says("b", "STOP_VIDEO").await;
+    let paused = |id: &str| {
+        rig.service
+            .engine
+            .peers
+            .lock()
+            .get(id)
+            .unwrap()
+            .video_paused
+    };
+    assert!(paused("b"), "what a viewer may say is heard");
+    says("a", "kd,97").await;
+    assert_eq!(heard(), 1);
+
+    *rig.tokens.mk.lock() = Some("two".into());
+    rig.service.reconcile_webrtc_peers().await;
+    assert_eq!(
+        rig.service.engine.peers.lock().iter().count(),
+        3,
+        "all stay"
+    );
+    says("a", "kd,97").await;
+    says("c", "kd,97").await;
+    assert_eq!(heard(), 1, "the token's other page watches");
+    says("b", "kd,97").await;
+    assert_eq!(heard(), 2, "the table hands the keyboard over");
+
+    let (channel, mut sent) = ChannelTx::recording();
+    let engine = &rig.service.engine;
+    engine.send_auth_success(&channel, ClientType::Viewer, true, Some("two"));
+    engine.send_collab_state("c", &channel, ClientType::Viewer, Some("two"));
+    let told: Vec<_> = typed(&mut sent)
+        .iter()
+        .map(|m| m["data"]["action"].as_str().unwrap_or("").to_string())
+        .collect();
+    let verdict = r#"auth_success,{"limited":true,"role":"viewer","slot":null}"#;
+    assert_eq!(told, [verdict, "mk_access,0"]);
     rig.service.shutdown().await;
 }
 

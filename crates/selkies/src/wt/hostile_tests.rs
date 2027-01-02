@@ -317,6 +317,8 @@ async fn a_revoked_token_opens_no_session_and_keeps_none() {
         token: token.into(),
         role: String::new(),
         slot: None,
+        page: Default::default(),
+        watches: false,
         origin: ORIGIN.into(),
     };
     let mut with = |token: &str| {
@@ -545,6 +547,8 @@ async fn a_token_revoked_during_its_handshake_opens_no_session() {
             token: "t".into(),
             role: String::new(),
             slot: None,
+            page: Default::default(),
+            watches: false,
             origin: ORIGIN.into(),
         };
         offer["ticket"] = served.wt.tickets.issue(claim, Instant::now()).into();

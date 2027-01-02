@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use super::lifecycle::{DisplayGraphs, Release, StopGrace};
 use super::registry::{
-    HELD_LINES_MAX, PeerRegistry, SessionAuthority, SignalingOptions, TokenPermissions,
+    HELD_LINES_MAX, PageClaim, PeerRegistry, SessionAuthority, SignalingOptions, TokenPermissions,
 };
 use super::socket::{Inbound, MESSAGE_MAX_BYTES, OUTBOX_MAX_BYTES, Outbound, PeerSocket, socket};
 use super::wire::{ClientType, HELLO_MAX_BYTES, SessionStart, hello_page_size};
@@ -782,6 +782,129 @@ async fn rooms_relay_between_members() {
 }
 
 // Who a page is
+
+/// An authority with a place for one controller and `viewers` viewers, which notes who left.
+struct OnePlace {
+    viewers: usize,
+    seated: Mutex<Vec<(String, ClientType)>>,
+    left: Mutex<Vec<bool>>,
+}
+
+impl OnePlace {
+    fn with(viewers: usize) -> Arc<OnePlace> {
+        Arc::new(OnePlace {
+            viewers,
+            seated: Mutex::default(),
+            left: Mutex::default(),
+        })
+    }
+}
+
+impl SessionAuthority for OnePlace {
+    fn master_token(&self) -> Option<String> {
+        None
+    }
+
+    fn lookup(&self, _token: &str) -> Option<TokenPermissions> {
+        None
+    }
+
+    fn seat(&self, page: &PageClaim<'_>) -> Result<ClientType, String> {
+        let mut seated = self.seated.lock().unwrap();
+        let count = |kind| seated.iter().filter(|(_, k)| *k == kind).count();
+        let full = count(ClientType::Controller) > 0;
+        let role = if full {
+            ClientType::Viewer
+        } else {
+            page.client_type
+        };
+        if role == ClientType::Viewer && count(ClientType::Viewer) >= self.viewers {
+            return Err("no place".to_owned());
+        }
+        seated.push((page.peer_id.to_owned(), role));
+        Ok(role)
+    }
+
+    fn unseat(&self, peer_id: &str, replaced: bool) {
+        self.seated.lock().unwrap().retain(|(id, _)| id != peer_id);
+        self.left.lock().unwrap().push(replaced);
+    }
+}
+
+/// A registry over `authority`, its server peer, and what its pages say.
+async fn with_places(authority: Arc<OnePlace>) -> (Arc<PeerRegistry>, Sock) {
+    let registry = PeerRegistry::new(SignalingOptions {
+        authority,
+        ..options(true)
+    });
+    let secret = json!({"server_token": registry.server_peer_secret()});
+    let server = Sock::join(&registry, None, &[&format!("HELLO server {secret}")]).await;
+    (registry, server)
+}
+
+#[tokio::test]
+async fn a_page_without_a_place_as_a_controller_signals_as_a_viewer_beside_the_others() {
+    let authority = OnePlace::with(2);
+    let (registry, server) = with_places(authority.clone()).await;
+    let mut pages = Vec::new();
+    for tab in ["a", "b", "c"] {
+        let hello = page("controller", None, tab, 1);
+        pages.push(Sock::join(&registry, None, &[&hello, "SESSION server"]).await);
+    }
+    assert!(
+        pages.iter().all(|page| !page.closed()),
+        "those that watch hold no player's slot to supersede one another by"
+    );
+    let info: Vec<_> = server
+        .started()
+        .iter()
+        .map(|id| registry.peer(id).unwrap())
+        .collect();
+    let kinds: Vec<_> = info.iter().map(|i| (i.client_type, i.limited)).collect();
+    let (controls, watches) = (Some(ClientType::Controller), Some(ClientType::Viewer));
+    assert_eq!(kinds, [(controls, false), (watches, true), (watches, true)]);
+    assert!(info.iter().all(|i| i.granted == controls));
+    let more = Sock::join(&registry, None, &[&page("controller", None, "d", 1)]).await;
+    assert_eq!(more.close_args(), Some((4000, "no place".to_owned())));
+    pages[0].close_frame().await;
+    assert_eq!(authority.left.lock().unwrap().clone(), [false]);
+}
+
+#[tokio::test]
+async fn a_page_refused_after_it_was_seated_keeps_no_place() {
+    let authority = OnePlace::with(2);
+    let (registry, _server) = with_places(authority.clone()).await;
+    let player = Sock::join(&registry, None, &[&page("controller", None, "a", 2)]).await;
+    assert_eq!(player.close_code(), Some(4000), "no such player here");
+    assert_eq!(authority.left.lock().unwrap().clone(), [true]);
+    let first = Sock::join(&registry, None, &[&page("controller", None, "a", 1)]).await;
+    assert!(!first.closed());
+    assert_eq!(
+        authority.seated.lock().unwrap()[0].1,
+        ClientType::Controller
+    );
+}
+
+/// The page learns that it watches once its session runs, and names either role as it resumes.
+#[tokio::test]
+async fn a_page_made_a_viewer_resumes_by_the_role_it_asked_for_and_the_one_it_has() {
+    let authority = OnePlace::with(2);
+    let (registry, _server) = with_places(authority.clone()).await;
+    let _first = Sock::join(&registry, None, &[&page("controller", None, "a", 1)]).await;
+    let key = "k".repeat(32);
+    let hello = resumable("controller", &key);
+    let mut watcher = Sock::join(&registry, None, &[&hello, "SESSION server"]).await;
+    for role in ["controller", "viewer"] {
+        watcher.cut().await;
+        watcher = Sock::join(&registry, None, &[&resumable(role, &key)]).await;
+        let resumed = watcher
+            .sent()
+            .iter()
+            .any(|line| line.starts_with("RESUMED "));
+        assert!(resumed, "as {role}");
+    }
+    assert!(authority.left.lock().unwrap().is_empty(), "it never left");
+}
 
 struct Tokens(HashMap<&'static str, ClientType>);
 

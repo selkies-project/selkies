@@ -41,19 +41,21 @@ use selkies_rtc::ice::{IceServer, IceTopology};
 use selkies_rtc::rtp::EncodedFrame;
 use selkies_rtc::rtp::clock;
 use selkies_rtc::signaling::{
-    ClientEvent, ClientType, OpenAuthority, PeerRegistry, RegistryConnector, SessionAuthority,
+    ClientEvent, ClientType, PageClaim, PeerRegistry, RegistryConnector, SessionAuthority,
     SessionStart, SignalingClient, SignalingOptions, TokenPermissions,
 };
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::core::Role;
 use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
 use crate::display::{
     Layouts, admit_display, admit_monitor, captured_monitor, display_limit, display_refusal,
     displays_without_monitor, realized_line, wayland_output_id,
 };
+use crate::places::{Page, Places, page_id};
 use crate::settings::{STREAM_SETTINGS, settings};
 use crate::stats::described_size;
 use crate::webrtc::channel::ChannelTx;
@@ -120,24 +122,54 @@ impl Policy {
     }
 }
 
-/// The token table as the signaling registry reads it per handshake.
-struct TokensAuthority(Arc<dyn crate::ws::host::Tokens>);
+/// The token table and the session's places, as the signaling registry asks them per handshake.
+struct TokensAuthority {
+    tokens: Arc<dyn crate::ws::host::Tokens>,
+    places: Arc<Places>,
+}
 
 impl SessionAuthority for TokensAuthority {
     fn master_token(&self) -> Option<String> {
-        self.0
+        self.tokens
             .is_secure()
             .then(|| settings().master_token().to_string())
     }
 
     fn lookup(&self, token: &str) -> Option<TokenPermissions> {
-        self.0.lookup(token).map(|entry| TokenPermissions {
+        self.tokens.lookup(token).map(|entry| TokenPermissions {
             role: if entry.role == "controller" {
                 ClientType::Controller
             } else {
                 ClientType::Viewer
             },
         })
+    }
+
+    fn seat(&self, claim: &PageClaim<'_>) -> Result<ClientType, String> {
+        let page = Page {
+            tab: page_id(claim.tab_id),
+            browser: page_id(claim.browser_id),
+            token: claim.token.map(str::to_owned),
+            display: claim.display_id.to_owned(),
+        };
+        let role = |client_type| match client_type {
+            ClientType::Controller => Role::Controller,
+            ClientType::Viewer => Role::Viewer,
+        };
+        let (asked, granted) = (role(claim.client_type), role(claim.granted));
+        let seat = self.places.take(claim.peer_id, page, asked, granted)?;
+        Ok(match seat.role {
+            Role::Controller => ClientType::Controller,
+            _ => ClientType::Viewer,
+        })
+    }
+
+    fn unseat(&self, peer_id: &str, replaced: bool) {
+        if replaced {
+            self.places.give_up(peer_id);
+        } else {
+            self.places.leave(peer_id);
+        }
     }
 }
 
@@ -353,6 +385,7 @@ impl WebRtcService {
     ) -> Result<Arc<WebRtcService>, String> {
         let engine = RtcEngine::new(
             deps.tokens.clone(),
+            deps.places.clone(),
             Arc::new(crate::webrtc::engine::NoHost),
             topology,
         )?;
@@ -551,11 +584,10 @@ impl WebRtcService {
             return registry.clone();
         }
         let s = settings();
-        let authority: Arc<dyn SessionAuthority> = if self.deps.tokens.is_secure() {
-            Arc::new(TokensAuthority(self.deps.tokens.clone()))
-        } else {
-            Arc::new(OpenAuthority)
-        };
+        let authority = Arc::new(TokensAuthority {
+            tokens: self.deps.tokens.clone(),
+            places: self.deps.places.clone(),
+        });
         let registry = PeerRegistry::new(SignalingOptions {
             enable_sharing: s.enable_sharing().on,
             enable_shared: s.enable_shared().on,
@@ -599,6 +631,7 @@ impl WebRtcService {
     /// # Errors
     /// A mux port could not be bound.
     pub async fn begin(&self) -> Result<(), String> {
+        self.deps.places.resume();
         {
             let mut st = self.st.lock();
             st.shutdown = false;
@@ -857,16 +890,16 @@ impl WebRtcService {
         Ok(())
     }
 
-    /// Whether the table still gives `token` the role a page signaled with; without a table, or a
-    /// token, its URL role stands.
-    fn token_stands(&self, token: Option<&str>, client_type: ClientType) -> bool {
+    /// Whether the table still gives `token` the role it `granted` a page as it signaled; without a
+    /// table, or a token, its URL role stands.
+    fn token_stands(&self, token: Option<&str>, granted: ClientType) -> bool {
         let Some(token) = token.filter(|t| !t.is_empty() && self.deps.tokens.is_secure()) else {
             return true;
         };
         self.deps
             .tokens
             .lookup(token)
-            .is_some_and(|e| client_type != ClientType::Controller || e.role == "controller")
+            .is_some_and(|e| (e.role == "controller") == (granted == ClientType::Controller))
     }
 
     /// Start an RTC connection for a joining peer, a viewer's on the display it is shown
@@ -897,9 +930,11 @@ impl WebRtcService {
         }
         let info = self.registry.read().as_ref().and_then(|r| r.peer(peer_id));
         let client_token = info.as_ref().map_or(token, |i| i.client_token.clone());
+        let granted = info.as_ref().and_then(|i| i.granted).unwrap_or(client_type);
+        let limited = info.as_ref().is_some_and(|i| i.limited);
         // A page may wait as long as it likes between its hello, where its token was looked up,
         // and this, and no reconciliation sees it before it has a peer.
-        if !self.token_stands(client_token.as_deref(), client_type) {
+        if !self.token_stands(client_token.as_deref(), granted) {
             info!(target: "webrtc", "Refusing a session to {peer_id}: its token was revoked before it began");
             self.close_peer_signaling(peer_id, 4002, "Token revoked");
             return;
@@ -977,6 +1012,8 @@ impl WebRtcService {
             .start_rtc_connection(PeerRequest {
                 peer_id: peer_id.to_string(),
                 client_type,
+                granted,
+                limited,
                 client_token: client_token.clone(),
                 display_id: display_id.to_string(),
                 client_slot,
@@ -986,7 +1023,7 @@ impl WebRtcService {
             })
             .await;
         // Nor does one while it starts, which takes as long as gathering its candidates does.
-        if !self.token_stands(client_token.as_deref(), client_type) {
+        if !self.token_stands(client_token.as_deref(), granted) {
             info!(target: "webrtc", "Disconnecting WebRTC peer {peer_id}: its token was revoked as it connected");
             self.close_peer_signaling(peer_id, 4002, "Token revoked");
             self.engine
@@ -1739,13 +1776,14 @@ impl WebRtcService {
                     id.clone(),
                     p.client_token.clone(),
                     p.client_type,
+                    p.granted,
                     p.client_slot.clone(),
                     p.channel.clone(),
                     p.conn,
                 )
             })
             .collect();
-        for (peer, token, client_type, slot, channel, conn) in peers {
+        for (peer, token, client_type, granted, slot, channel, conn) in peers {
             let Some(token) = token.filter(|t| !t.is_empty()) else {
                 // A token-less peer is governed by its URL role only.
                 continue;
@@ -1763,7 +1801,9 @@ impl WebRtcService {
                     "viewer"
                 }
             };
-            let same = entry.as_ref().is_some_and(|e| role_of(&e.role) == role_now);
+            let same = entry
+                .as_ref()
+                .is_some_and(|e| role_of(&e.role) == granted.as_str());
             let Some(entry) = entry.filter(|_| same) else {
                 let reason = if self.deps.tokens.lookup(&token).is_none() {
                     "Token revoked"
@@ -1771,20 +1811,21 @@ impl WebRtcService {
                     "Permissions changed significantly"
                 };
                 info!(target: "webrtc", "Disconnecting WebRTC peer {peer}: {reason}");
+                self.deps.places.give_up(&peer);
                 self.close_peer_signaling(&peer, 4002, reason);
                 self.engine.stop_rtc_connection(&peer, role_now).await;
                 continue;
             };
             if !self
                 .engine
-                .peer_holds_input_authority(client_type, Some(&token))
+                .peer_holds_input_authority(&peer, client_type, Some(&token))
                 && let Some(input) = self.input()
             {
                 input.release_midi_for_conn(conn);
             }
             if let Some(channel) = &channel {
                 self.engine
-                    .send_collab_state(channel, client_type, Some(&token));
+                    .send_collab_state(&peer, channel, client_type, Some(&token));
             }
             if entry.slot != slot {
                 let held = crate::gamepad::token_slots(&slot);
@@ -2058,6 +2099,7 @@ impl WebRtcService {
             }
             st.shutdown = true;
         }
+        self.deps.places.pause();
         self.cancel_primary_stop_grace();
         for task in self.tasks.lock().drain(..) {
             task.abort();
@@ -2185,6 +2227,7 @@ impl WebRtcService {
 type ReconciledPeer = (
     String,
     Option<String>,
+    ClientType,
     ClientType,
     Json,
     Option<ChannelTx>,
@@ -2322,25 +2365,28 @@ impl EngineHost for WebRtcService {
         }
         let Some(input) = self.input() else { return };
         input.release_gamepads_for_conn(entry.conn).await;
-        if !self
-            .engine
-            .peer_holds_input_authority(entry.client_type, entry.client_token.as_deref())
-        {
+        if !self.engine.peer_holds_input_authority(
+            peer,
+            entry.client_type,
+            entry.client_token.as_deref(),
+        ) {
             return;
         }
         if display != "primary" {
             // The departing peer is already out of the table: survivors only.
-            let survivors: Vec<(ClientType, Option<String>)> = self
+            let survivors: Vec<(String, ClientType, Option<String>)> = self
                 .engine
                 .peers
                 .lock()
                 .iter()
-                .map(|(_, p)| (p.client_type, p.client_token.clone()))
+                .map(|(id, p)| (id.clone(), p.client_type, p.client_token.clone()))
                 .collect();
-            if survivors
-                .iter()
-                .any(|(c, t)| self.engine.peer_holds_input_authority(*c, t.as_deref()))
-            {
+            let drives = |(id, client_type, token): &(String, ClientType, Option<String>)| {
+                let token = token.as_deref();
+                self.engine
+                    .peer_holds_input_authority(id, *client_type, token)
+            };
+            if survivors.iter().any(drives) {
                 return;
             }
         }

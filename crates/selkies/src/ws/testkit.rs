@@ -28,7 +28,7 @@ use crate::stats::StreamSource;
 use crate::webcam::demand::DemandTransport;
 use crate::ws::client::testing::Page;
 use crate::ws::client::{Client, ClientId, Frame, Liveness};
-use crate::ws::handler::Connection;
+use crate::ws::handler::{Connection, Handshake};
 use crate::ws::host::*;
 use crate::ws::server::{Timings, WsService};
 
@@ -766,7 +766,6 @@ pub struct Rig {
     pub tokens: Arc<FakeTokens>,
     pub input: Arc<FakeInput>,
     pub supervisor: Arc<FakeSupervisor>,
-    next: std::sync::atomic::AtomicU64,
 }
 
 /// One page connected to the rig's service.
@@ -848,6 +847,7 @@ impl Rig {
         let metrics = Arc::new(FakeMetrics::default());
         let supervisor = Arc::new(FakeSupervisor::default());
         let mut deps = WsDeps {
+            places: Default::default(),
             tokens: tokens.clone(),
             clipboard: Arc::new(FakeClipboard),
             display: display.clone(),
@@ -870,7 +870,6 @@ impl Rig {
             tokens,
             input,
             supervisor,
-            next: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -888,14 +887,23 @@ impl Rig {
         role: &str,
         slot: Option<&str>,
     ) -> Option<RigPage> {
-        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Every page its own address: the reconnect debounce is per address.
-        let _ = n;
+        let who = Handshake {
+            token: token.into(),
+            role: role.into(),
+            slot: slot.map(str::to_owned),
+            ..Handshake::default()
+        };
+        self.enter(page, who).await.ok()
+    }
+
+    /// `seat`, for a page that says more of itself; a page that is turned away comes back with what
+    /// it was told.
+    pub async fn enter(&self, page: Page, who: Handshake) -> Result<RigPage, Page> {
         let mut conn = Connection::new(self.service.clone(), page.client.clone());
-        if !conn.handshake(token, role, slot, false).await {
-            return None;
+        if !conn.handshake(who).await {
+            return Err(page);
         }
-        Some(RigPage { page, conn })
+        Ok(RigPage { page, conn })
     }
 
     /// A legacy controller whose frames go through the socket's own writer

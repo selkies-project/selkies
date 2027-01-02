@@ -74,6 +74,8 @@ pub struct HelloMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_tab_id: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_browser_id: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cc_start_kbps: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fullcolor_codecs: Option<Value>,
@@ -99,6 +101,8 @@ pub struct Hello {
     pub display_id: String,
     pub display_position: String,
     pub client_tab_id: Option<String>,
+    /// What the tabs of one browser share.
+    pub client_browser_id: Option<String>,
     pub cc_start_kbps: Option<Value>,
     pub fullcolor_codecs: Option<Vec<String>>,
     pub tenbit_codecs: Option<Vec<String>>,
@@ -260,12 +264,14 @@ pub fn parse_hello(text: &str) -> Result<Hello, Refusal> {
         {
             position.clone_into(&mut hello.display_position);
         }
-        hello.client_tab_id = meta
-            .client_tab_id
-            .as_ref()
-            .and_then(Value::as_str)
-            .filter(|tab| !tab.is_empty())
-            .map(|tab| tab.chars().take(64).collect());
+        let id = |said: &Option<Value>| -> Option<String> {
+            said.as_ref()
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| id.chars().take(64).collect())
+        };
+        hello.client_tab_id = id(&meta.client_tab_id);
+        hello.client_browser_id = id(&meta.client_browser_id);
         hello.cc_start_kbps.clone_from(&meta.cc_start_kbps);
         hello.fullcolor_codecs = codec_names(meta.fullcolor_codecs.as_ref());
         hello.tenbit_codecs = codec_names(meta.tenbit_codecs.as_ref());

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
 use parking_lot::RwLock;
@@ -348,6 +349,14 @@ pub struct ClientConfig {
     /// By which the server knows this client when it comes back; one is made where it is empty.
     #[serde(skip)]
     pub client_id: String,
+    /// What all the sessions of this device on the server share, by which it knows that several
+    /// displays are one person's; empty for none.
+    #[serde(skip)]
+    pub device_id: String,
+    /// Whether the server had no place for this client to control the session: it asks for no more
+    /// than to watch from then on, until its user connects anew.
+    #[serde(skip)]
+    pub only_watches: Arc<AtomicBool>,
     /// Has a server that streams over WebRTC go over to WebSockets, for every client, before it is
     /// connected to.
     #[serde(skip)]
@@ -439,6 +448,8 @@ impl ClientConfig {
             transport: TransportKind::WebSockets,
             transport_choice: TransportChoice::Automatic,
             client_id: String::new(),
+            device_id: String::new(),
+            only_watches: Arc::default(),
             leave_webrtc: false,
             auth: AuthConfig::None,
             cookie: String::new(),
@@ -733,6 +744,8 @@ pub enum TransportEvent {
     },
     /// Server reported the client's effective session role.
     RoleChanged(SessionRole),
+    /// Every place to control the session is taken, so this client watches.
+    OnlyWatches,
     /// Server updated this viewer's interactive input/gamepad grants.
     ViewerGrantsChanged(ViewerGrants),
     /// Server sent its `SETTINGS` policy and initial values JSON object.

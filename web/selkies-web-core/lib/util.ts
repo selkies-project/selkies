@@ -657,6 +657,24 @@ export function ownTabId(opened: Window): void {
   try { opened.sessionStorage.removeItem(TAB_ID_KEY); } catch (e) { /* it keeps none */ }
 }
 
+/** Where a browser keeps its id. */
+const BROWSER_ID_KEY = 'selkies_browser_id';
+
+/**
+ * This browser's id, which all its tabs on this origin share and no other
+ * browser knows: where the server limits how many people control the session
+ * (`max_controllers`), it tells by it that two displays are one person's.
+ * @returns Null where the browser keeps nothing.
+ */
+export function browserId(): string | null {
+  try {
+    if (!localStorage.getItem(BROWSER_ID_KEY)) localStorage.setItem(BROWSER_ID_KEY, randomId());
+    return outlastsPage('localStorage', BROWSER_ID_KEY) ? localStorage.getItem(BROWSER_ID_KEY) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 /** How long a remembered start rate stands: a path's capacity a day later is anyone's guess. */
 const CC_START_TTL_MS = 24 * 60 * 60 * 1000;
 

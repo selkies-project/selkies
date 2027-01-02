@@ -1094,6 +1094,9 @@ pub enum ServerControlAction {
         role: SessionRole,
         /// Optional gamepad grant inferred from a non-null `slot` field.
         pad_grant: Option<bool>,
+        /// Whether the client came to control the session and watches, every place for that being
+        /// taken.
+        limited: bool,
     },
     /// Server updated per-viewer input or gamepad grants (`MK_ACCESS`, `viewer_grants`).
     ViewerGrantsChanged {
@@ -1210,6 +1213,7 @@ pub fn parse_server_control(text: &str) -> ServerControlAction {
         return ServerControlAction::RoleChanged {
             role,
             pad_grant: None,
+            limited: false,
         };
     }
     if let Some(payload) = text.strip_prefix("viewer_grants,")
@@ -1258,7 +1262,11 @@ pub fn parse_server_control(text: &str) -> ServerControlAction {
                     .and_then(parse_role_str)
                 {
                     let pad_grant = slot_value_to_pad_grant(map.get("slot"));
-                    return ServerControlAction::RoleChanged { role, pad_grant };
+                    return ServerControlAction::RoleChanged {
+                        role,
+                        pad_grant,
+                        limited: false,
+                    };
                 }
             }
             "viewer_grants" => {
@@ -1340,7 +1348,12 @@ fn parse_role_verdict_json(payload: &str) -> Option<ServerControlAction> {
     };
     let role = map.get("role")?.as_str().and_then(parse_role_str)?;
     let pad_grant = slot_value_to_pad_grant(map.get("slot"));
-    Some(ServerControlAction::RoleChanged { role, pad_grant })
+    let limited = map.get("limited").and_then(Value::as_bool) == Some(true);
+    Some(ServerControlAction::RoleChanged {
+        role,
+        pad_grant,
+        limited,
+    })
 }
 
 fn parse_viewer_grants_map(map: &Map<String, Value>, fallback: &str) -> ServerControlAction {
@@ -1849,6 +1862,15 @@ mod tests {
             ServerControlAction::RoleChanged {
                 role: SessionRole::Viewer,
                 pad_grant: Some(true),
+                limited: false,
+            }
+        );
+        assert_eq!(
+            parse_server_control(r#"AUTH_SUCCESS,{"role":"viewer","slot":null,"limited":true}"#),
+            ServerControlAction::RoleChanged {
+                role: SessionRole::Viewer,
+                pad_grant: Some(false),
+                limited: true,
             }
         );
         assert_eq!(
@@ -1856,6 +1878,7 @@ mod tests {
             ServerControlAction::RoleChanged {
                 role: SessionRole::Collaborator,
                 pad_grant: Some(false),
+                limited: false,
             }
         );
         assert_eq!(
@@ -1863,6 +1886,7 @@ mod tests {
             ServerControlAction::RoleChanged {
                 role: SessionRole::Controller,
                 pad_grant: None,
+                limited: false,
             }
         );
 

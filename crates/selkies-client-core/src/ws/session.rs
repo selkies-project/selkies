@@ -450,6 +450,8 @@ struct SessionShared {
     /// Whether this is a viewer's, whose acknowledgements the server refuses one by one: a display is
     /// paced by its controller alone.
     watches: AtomicBool,
+    /// [`ClientConfig::only_watches`].
+    only_watches: Arc<AtomicBool>,
     frame_ack: Mutex<FrameAckState>,
     /// The still tile whose parts come.
     still_parts: Mutex<Joiner>,
@@ -576,6 +578,7 @@ impl WsTransport {
             telemetry: Mutex::new(TelemetryTracker::new()),
             viewer_grants: Mutex::new(ViewerGrants::default()),
             watches: AtomicBool::new(false),
+            only_watches: Arc::clone(&config.only_watches),
             frame_ack: Mutex::new(FrameAckState::default()),
             still_parts: Mutex::default(),
             room: Arc::new(Semaphore::new(MOST_HELD)),
@@ -833,6 +836,15 @@ pub(crate) async fn open_socket(
     }
 }
 
+/// `uri` with who this client is in its query ([`ClientConfig::introduction`]).
+fn introduced(uri: &str, config: &ClientConfig) -> String {
+    let Ok(mut url) = Url::parse(uri) else {
+        return uri.to_owned();
+    };
+    url.query_pairs_mut().extend_pairs(config.introduction());
+    url.into()
+}
+
 /// [`open_socket`] with `protocols` for the subprotocols, a session token none of its own accord.
 pub(crate) async fn open_socket_as(
     config: &ClientConfig,
@@ -840,7 +852,9 @@ pub(crate) async fn open_socket_as(
     protocols: &str,
 ) -> Result<(Socket, Arc<LastByte>)> {
     let mut normalized = normalize_ws_endpoint(&config.endpoint)?;
-    if route != SOCKET_ROUTE {
+    if route == SOCKET_ROUTE {
+        normalized.uri = introduced(&normalized.uri, config);
+    } else {
         normalized.uri = normalized.uri.replacen(SOCKET_ROUTE, route, 1);
     }
     let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
@@ -1482,7 +1496,14 @@ async fn handle_control_text(
                 .await
                 .is_ok()
         }
-        ServerControlAction::RoleChanged { role, pad_grant } => {
+        ServerControlAction::RoleChanged {
+            role,
+            pad_grant,
+            limited,
+        } => {
+            if limited && !shared.only_watches.swap(true, Ordering::Relaxed) {
+                let _ = event_tx.send(TransportEvent::OnlyWatches).await;
+            }
             let watches = role == SessionRole::Viewer;
             shared.watches.store(watches, Ordering::Relaxed);
             if event_tx
@@ -2893,7 +2914,7 @@ mod tests {
                         .and_then(|v| v.to_str().ok()),
                     Some("selkies, selkies.token.c2Vzc2lvbi1zZWNyZXQtdG9rZW4")
                 );
-                assert_eq!(req.uri().query(), None);
+                assert_eq!(req.uri().query(), Some("display=primary"));
                 let cookie = req.headers().get(COOKIE);
                 assert_eq!(cookie.and_then(|v| v.to_str().ok()), Some("proxy=lets-in"));
 

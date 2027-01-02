@@ -17,16 +17,17 @@ use serde_json::{Value as Json, json};
 use crate::audio::AudioDecodes;
 use crate::core::PRIMARY_DISPLAY;
 use crate::input::InputHost;
+use crate::places::{self, Limits, Places};
 use crate::session_screens::SessionScreens;
 #[cfg(target_os = "linux")]
 use crate::ws::app::PushAudioHost;
 use crate::ws::client::Frame;
 use crate::ws::client::testing::{FakeSocket, Page};
 use crate::ws::clock_tests::{advance, reset_clock};
+use crate::ws::handler::Handshake;
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
 use crate::ws::protocol::{gzip_frame, still_message};
 use crate::ws::relay::RelayHost;
-#[cfg(target_os = "linux")]
 use crate::ws::server::Timings;
 use crate::ws::steer::CongestionSteer;
 use crate::ws::testkit::*;
@@ -6152,7 +6153,7 @@ async fn a_reply_the_socket_cannot_take_holds_up_no_input() {
     });
     let socket = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
-    assert!(conn.handshake("", "", None, false).await);
+    assert!(conn.handshake(Default::default()).await);
     let _ = conn
         .handle_text(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
         .await;
@@ -6190,7 +6191,7 @@ async fn a_pointer_that_never_rests_does_not_pile_up_for_a_slow_page() {
     let liveness = crate::ws::client::Liveness::default();
     let slow = FakeSocket::new(rig.service.next_client_id(), 1024.0, 0, liveness);
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), slow.client.clone());
-    assert!(conn.handshake("", "", None, false).await);
+    assert!(conn.handshake(Default::default()).await);
     let fast = rig.viewer().await;
     let image = "x".repeat(4096);
     for n in 0..1000 {
@@ -6217,7 +6218,7 @@ async fn a_page_asking_faster_than_it_reads_is_dropped() {
         crate::ws::client::Liveness::default(),
     );
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
-    assert!(conn.handshake("", "", None, false).await);
+    assert!(conn.handshake(Default::default()).await);
     settle().await;
     // A key frame the far side takes a kilobyte a second of.
     socket
@@ -6256,7 +6257,7 @@ async fn a_broadcast_to_a_page_that_stopped_reading_holds_up_no_other_page() {
     let mut dead_conn =
         crate::ws::handler::Connection::new(rig.service.clone(), dead.client.clone());
     rig.service.st.lock().last_connections.clear();
-    assert!(dead_conn.handshake("", "", None, false).await);
+    assert!(dead_conn.handshake(Default::default()).await);
     // A key frame the far side never takes, ahead of everything queued after it.
     dead.client
         .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
@@ -6683,4 +6684,200 @@ async fn app_control_helpers_update_seeds_and_raise_congestion_ceiling() {
     let primary = st.displays.get(PRIMARY_DISPLAY).expect("primary display");
     assert_eq!(primary.video_crf, 24);
     assert_eq!(primary.rate_control_mode, "crf");
+}
+
+// The places of a session (`crate::places`).
+
+/// A service with room for `controllers` and `viewers`.
+fn limited_rig(controllers: usize, viewers: usize) -> Rig {
+    let limits = Limits {
+        controllers,
+        viewers,
+        may_watch: true,
+    };
+    Rig::with(
+        Timings::default(),
+        |deps| deps.places = Places::new(limits),
+        |_, input| input,
+    )
+}
+
+/// The page of `tab`, with `token` in secure mode, on `display`.
+fn from_tab(tab: &str, token: &str, display: &str) -> Handshake {
+    Handshake {
+        token: token.into(),
+        page: places::Page {
+            tab: Some(tab.into()),
+            browser: Some(format!("browser of {tab}")),
+            display: display.into(),
+            token: None,
+        },
+        ..Handshake::default()
+    }
+}
+
+/// The page `who` connects as, or the one that is turned away.
+async fn knocks(rig: &Rig, who: Handshake) -> Result<RigPage, Page> {
+    rig.service.st.lock().last_connections.clear();
+    let page = Page::new(rig.service.next_client_id(), "controller");
+    rig.enter(page, who).await
+}
+
+/// The page `who` connects as.
+async fn comes(rig: &Rig, who: Handshake) -> RigPage {
+    knocks(rig, who).await.ok().expect("a place")
+}
+
+#[tokio::test]
+async fn a_controller_over_the_limit_watches_and_says_so_ahead_of_the_mode() {
+    let rig = limited_rig(1, 0);
+    let mut first = comes(&rig, from_tab("a", "", "primary")).await;
+    let texts = first.texts().await;
+    assert_eq!(texts[0], "MODE websockets", "nothing is new to who drives");
+    assert!(!texts.iter().any(|t| t.starts_with("MK_ACCESS")));
+    let mut second = comes(&rig, from_tab("b", "", "primary")).await;
+    let texts = second.texts().await;
+    let verdict = r#"AUTH_SUCCESS,{"limited":true,"role":"viewer","slot":null}"#;
+    assert_eq!(texts[0], verdict);
+    assert_eq!(texts[1], "MODE websockets");
+    assert_eq!(texts[2], "MK_ACCESS,0");
+    second
+        .say(r#"SETTINGS,{"displayId":"primary","tabId":"b"}"#)
+        .await;
+    for verb in [
+        "kd,97",
+        "m,1,1,0,0",
+        "js,b,0,1,1",
+        "cmd,xterm",
+        "vb,2000",
+        "r,800x600",
+    ] {
+        second.say(verb).await;
+    }
+    assert!(rig.input.messages.lock().is_empty(), "nothing enters");
+    first.say("kd,97").await;
+    assert_eq!(rig.input.messages.lock().len(), 1);
+    let sessions = rig.service.sessions().await;
+    let roles: Vec<_> = sessions.iter().map(|s| s["role"].clone()).collect();
+    assert_eq!(roles, [json!("controller"), json!("viewer")]);
+}
+
+#[tokio::test]
+async fn a_page_without_a_place_to_watch_from_is_turned_away_in_words() {
+    let rig = limited_rig(1, 1);
+    let _first = comes(&rig, from_tab("a", "", "primary")).await;
+    let _second = comes(&rig, from_tab("b", "", "primary")).await;
+    let third = knocks(&rig, from_tab("c", "", "primary")).await;
+    let third = third.err().expect("no place at all");
+    settle().await;
+    assert_eq!(third.texts(), [format!("KILL {}", places::NO_PLACE)]);
+    assert_eq!(third.client.close_code(), Some(1008));
+    let shared = Handshake {
+        role: "viewer".into(),
+        ..from_tab("d", "", "primary")
+    };
+    let shared = knocks(&rig, shared).await.err().expect("one viewer more");
+    settle().await;
+    assert_eq!(
+        shared.texts(),
+        [format!("KILL {}", places::NO_VIEWER_PLACE)]
+    );
+    assert_eq!(rig.service.clients().len(), 2);
+}
+
+/// The reload's page may come before the server knows that its last connection ended.
+#[tokio::test]
+async fn a_reload_has_its_place_back_and_who_watches_gets_none_by_itself() {
+    let rig = limited_rig(1, 0);
+    let mut driver = comes(&rig, from_tab("a", "", "primary")).await;
+    driver
+        .say(r#"SETTINGS,{"displayId":"primary","tabId":"a"}"#)
+        .await;
+    let watcher = comes(&rig, from_tab("b", "", "primary")).await;
+    let mut back = comes(&rig, from_tab("a", "", "primary")).await;
+    assert!(!back.client().is_viewer(), "over its own ghost");
+    back.say(r#"SETTINGS,{"displayId":"primary","tabId":"a"}"#)
+        .await;
+    driver.conn.teardown().await;
+    back.conn.teardown().await;
+    let stranger = comes(&rig, from_tab("c", "", "primary")).await;
+    assert!(stranger.client().is_viewer(), "the place is kept");
+    assert!(watcher.client().is_viewer());
+    let back = comes(&rig, from_tab("a", "", "primary")).await;
+    assert!(!back.client().is_viewer());
+}
+
+#[tokio::test]
+async fn a_page_that_was_told_to_watch_asks_for_no_more_as_it_reconnects() {
+    let rig = limited_rig(1, 0);
+    let watches = Handshake {
+        watches: true,
+        ..from_tab("b", "", "primary")
+    };
+    let page = comes(&rig, watches).await;
+    assert!(page.client().is_viewer(), "with the place free");
+    assert_eq!(page.texts().await[0], "MODE websockets", "it knows");
+}
+
+#[tokio::test]
+async fn a_display_said_at_the_handshake_alone_opens_no_second_place() {
+    let rig = limited_rig(1, 0);
+    let _first = comes(&rig, from_tab("a", "", "primary")).await;
+    let mut who = from_tab("b", "", "display2");
+    who.page.browser = Some("browser of a".into());
+    let mut second = comes(&rig, who).await;
+    assert!(!second.client().is_viewer(), "one person's second display");
+    second.clear().await;
+    second
+        .say(r#"SETTINGS,{"displayId":"primary","tabId":"b"}"#)
+        .await;
+    let refusal = format!("KILL {}", places::NO_CONTROLLER_PLACE);
+    assert!(second.has(&refusal).await, "which it has to stay on");
+    assert_eq!(second.client().close_code(), Some(1008));
+}
+
+#[tokio::test]
+async fn the_table_says_who_types_under_a_limit() {
+    let rig = limited_rig(1, 0);
+    let table = |entries: &[(&str, &str)]| {
+        let entries = entries.iter();
+        Some(
+            entries
+                .map(|(t, role)| (t.to_string(), entry(role, Json::Null)))
+                .collect::<Vec<_>>(),
+        )
+    };
+    *rig.tokens.table.lock() = table(&[("one", "controller"), ("two", "controller")]);
+    let mut one = comes(&rig, from_tab("a", "one", "primary")).await;
+    let mut two = comes(&rig, from_tab("b", "two", "primary")).await;
+    let mut beside = comes(&rig, from_tab("c", "two", "primary")).await;
+    assert!(two.has("MK_ACCESS,0").await);
+    let verdict = r#"AUTH_SUCCESS,{"limited":true,"role":"viewer","slot":null}"#;
+    assert!(two.has(verdict).await);
+    two.say("kd,97").await;
+    assert!(rig.input.messages.lock().is_empty());
+
+    for page in [&one, &two, &beside] {
+        page.clear().await;
+    }
+    *rig.tokens.mk.lock() = Some("two".into());
+    rig.service.reconcile_clients().await;
+    for page in [&one, &two, &beside] {
+        assert_eq!(page.client().close_code(), None, "nobody has to reconnect");
+    }
+    assert!(one.has("MK_ACCESS,0").await);
+    assert!(two.has("MK_ACCESS,1").await);
+    assert!(beside.has("MK_ACCESS,0").await);
+    one.say("kd,97").await;
+    beside.say("kd,97").await;
+    assert!(rig.input.messages.lock().is_empty());
+    two.say("kd,97").await;
+    assert_eq!(rig.input.messages.lock().len(), 1, "one page types");
+    two.say("cmd,xterm").await;
+    assert_eq!(rig.input.messages.lock().len(), 1, "as a collaborator");
+
+    *rig.tokens.table.lock() = table(&[("one", "controller"), ("two", "viewer")]);
+    rig.service.reconcile_clients().await;
+    assert_eq!(two.client().close_code(), Some(4002), "its role changed");
+    assert_eq!(one.client().close_code(), None);
 }

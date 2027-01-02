@@ -236,7 +236,7 @@ The camera uplink and the virtual camera it is published as.
 
 ## Sharing
 
-Viewer and player links for a session without provisioned tokens.
+Viewer and player links for a session without provisioned tokens, and how many people may take part in any session.
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -246,6 +246,8 @@ Viewer and player links for a session without provisioned tokens.
 | `--enable-player2`<br>`SELKIES_ENABLE_PLAYER2` | `true`<br>bool | Enable sharing link for gamepad player 2. |
 | `--enable-player3`<br>`SELKIES_ENABLE_PLAYER3` | `true`<br>bool | Enable sharing link for gamepad player 3. |
 | `--enable-player4`<br>`SELKIES_ENABLE_PLAYER4` | `true`<br>bool | Enable sharing link for gamepad player 4. |
+| `--max-controllers`<br>`SELKIES_MAX_CONTROLLERS` | `0`<br>int, from 0 | How many people may control the session at once, 0 (the default) for any number. A page that comes as one more watches, and says so; with enable_sharing or enable_shared off it is refused instead, unless there is a master token. One person's pages on several displays count once: the pages of one browser are one person, or of one session token where there is a master token. A page that leaves keeps its place for 15 seconds, so a reload finds it, and a page that watches gets a free one by being reloaded. With a master token the token table still names every role, and this only limits it. |
+| `--max-viewers`<br>`SELKIES_MAX_VIEWERS` | `0`<br>int, from 0 | How many pages may watch the session at once, 0 (the default) for any number; one more is refused with a reason. Every page that does not control the session counts: view-only links and logins, gamepad players, and who watches because of max_controllers. To have nobody watch, turn enable_shared off. |
 
 ## Client interface
 

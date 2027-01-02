@@ -291,6 +291,7 @@
  "notifications.keyboardLockBlockedByShields": "Braves Shields blockieren die Tastatursperre, daher verlässt ein einzelnes Escape den Spielmodus. Erlauben Sie die Tastatur-API für diese Seite in den Fingerprinting-Einstellungen der Shields, um Escape stattdessen halten zu können.",
  "notifications.keyboardLockUnavailable": "Dieser Browser bietet keine Tastatursperre, daher verlässt ein einzelnes Escape den Spielmodus, statt die Sitzung zu erreichen.",
  "notifications.machineNoAgent": "In dieser virtuellen Maschine läuft kein Gastagent, daher kommen Kopiertes und Uploads dort nicht an. Melden Sie sich darin an oder installieren Sie dort spice-vdagent (unter Windows virtio-win-guest-tools).",
+ "notifications.onlyWatches": "Alle Plätze zum Steuern dieser Sitzung sind belegt, daher schauen Sie zu. Laden Sie neu oder verbinden Sie sich erneut, sobald jemand gegangen ist.",
  "notifications.poorConnection": "Schlechte Verbindung",
  "notifications.switchToWebsockets": "Zu WebSockets wechseln",
  "notifications.title": "Benachrichtigungen",
