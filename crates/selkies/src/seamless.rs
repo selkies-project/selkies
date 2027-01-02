@@ -651,6 +651,7 @@ mod tests {
                 workarea: Rect::new(0, 0, 1280, 690),
                 scale: 1.0,
                 primary: true,
+                agent: false,
             }],
             focus: windows.last().map(|w| w.info.id),
             windows,
@@ -863,6 +864,7 @@ mod tests {
             workarea: rect,
             scale: 1.0,
             primary,
+            agent: false,
         };
         let view = DesktopView {
             outputs: vec![

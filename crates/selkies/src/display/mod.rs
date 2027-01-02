@@ -280,8 +280,10 @@ pub fn active_agent_screen_rect(wayland: bool, host_monitors: bool, remote: bool
 pub(crate) fn set_agent_screen_rect(rect: Option<Rect>) {
     #[cfg(target_os = "linux")]
     pixelflux::x11::computer_use::set_agent_screen_rect(rect);
-    *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
-        rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
+    let wm_rect = rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
+    *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) = wm_rect;
+    #[cfg(target_os = "linux")]
+    let _ = crate::wm::notify_agent_screen(wm_rect);
 }
 
 /// One display's rectangle in an extended layout, as the transports keep it.

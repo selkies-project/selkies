@@ -241,6 +241,8 @@ pub struct OutputInfo {
     pub workarea: Rect,
     pub scale: f64,
     pub primary: bool,
+    /// Whether this output is a dedicated unstreamed agent workspace rather than a user display.
+    pub agent: bool,
 }
 
 /// The modifiers held with a key or a button.
@@ -370,6 +372,8 @@ pub enum Request {
     Below(bool),
     /// Shaded to its title bar, or unshaded.
     Shade(bool),
+    /// Move the window onto (`true`) or back off (`false`) the dedicated agent output.
+    AgentScreen(bool),
 }
 
 /// One pointer event in logical layout coordinates.
@@ -664,6 +668,8 @@ pub struct WindowView {
     pub desktop: Option<u32>,
     /// Whether a taskbar and the window switcher list the window.
     pub listed: bool,
+    /// Whether the window is currently placed on the dedicated agent output.
+    pub on_agent_screen: bool,
 }
 
 /// What kind of row a menu entry is.

@@ -122,6 +122,10 @@ pub enum Action {
     /// Quick-tile the window toward an edge of its output: a half, then a quarter, or back
     /// (`SnapToEdge` in labwc's spelling; the engine documents the transitions).
     SnapToEdge(ResizeEdge),
+    /// Move the window onto the dedicated headless agent screen (`Seat 1`).
+    SendToAgentScreen,
+    /// Bring a window from the dedicated headless agent screen back to the user desktop.
+    PullFromAgentScreen,
     /// Switch to a virtual desktop.
     GoToDesktop(DesktopTarget),
     /// Move the window to a virtual desktop, switching there too when `follow` is set.
@@ -971,6 +975,8 @@ impl Action {
             Action::SnapToEdge(ResizeEdge::Right) => tr("Tile the window to the right half").to_string(),
             Action::SnapToEdge(ResizeEdge::Top) => tr("Tile the window upward, or maximize it").to_string(),
             Action::SnapToEdge(_) => tr("Tile the window downward, or restore it").to_string(),
+            Action::SendToAgentScreen => tr("Send to Agent Screen").to_string(),
+            Action::PullFromAgentScreen => tr("Agent Screen").to_string(),
             Action::GoToDesktop(to) => {
                 desktop_description("Next desktop", "Previous desktop", "Desktop", *to)
             }
@@ -1168,6 +1174,8 @@ pub fn parse_action(node: &Node) -> Option<Action> {
         },
         "movetoedge" => Action::MoveToEdge(edge(node)?),
         "snaptoedge" => Action::SnapToEdge(edge(node)?),
+        "sendtoagentscreen" => Action::SendToAgentScreen,
+        "pullfromagentscreen" => Action::PullFromAgentScreen,
         "gotodesktop" => Action::GoToDesktop(desktop_target(node)?),
         "desktopnext" | "desktopright" => Action::GoToDesktop(DesktopTarget::Next),
         "desktopprevious" | "desktopleft" => Action::GoToDesktop(DesktopTarget::Previous),

@@ -108,6 +108,12 @@ x11rb::atom_manager! {
         _NET_WM_ICON,
         _NET_WM_ICON_GEOMETRY,
         _SELKIES_WM_TIMESTAMP,
+        _SELKIES_AGENT_SCREEN,
+        _SELKIES_AGENT_WINDOWS,
+        _SELKIES_AGENT_SEAT_STATE,
+        _SELKIES_AGENT_PINNED_WINDOW,
+        _SELKIES_MOVE_TO_AGENT,
+        screen_2,
     }
 }
 

@@ -1084,6 +1084,7 @@ pub fn outputs_changed(state: &mut AppState) {
             ),
             scale: node.output.current_scale().fractional_scale(),
             primary: node.id == 0,
+            agent: false,
         });
     }
     let same = state.wm.as_ref().is_some_and(|wm| wm.outputs == outputs);

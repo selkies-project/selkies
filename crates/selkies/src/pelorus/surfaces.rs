@@ -201,6 +201,7 @@ mod tests {
                 workarea: Rect::new(0, 0, 960, 540),
                 scale: 2.0,
                 primary: true,
+                agent: false,
             }],
             menus,
             ..DesktopView::default()

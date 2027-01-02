@@ -272,6 +272,7 @@ fn desktop_without(own: u32) -> Option<DesktopView> {
                 workarea: Rect::new(x, y, w, h),
                 scale: 1.0,
                 primary: display.primary,
+                agent: false,
             }
         })
         .collect();
