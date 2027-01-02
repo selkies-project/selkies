@@ -8,8 +8,8 @@
 //!
 //! `selkies <command>` reaches every tool from the one executable, where a packaging carries
 //! nothing else: `session` ([`session`]) starts a desktop session and Selkies streaming it,
-//! `resize` sets the X display's size, and `gpu-probe` reports the GPU a session renders and
-//! encodes on. The command sees the arguments after its name, under the name it was called
+//! `resize` sets the X display's size, `gpu-probe` reports the GPU a session renders and
+//! encodes on, and `mcp` ([`mcp`]) carries an agent's Model Context Protocol to a session. The command sees the arguments after its name, under the name it was called
 //! by (`selkies resize`), as a console script of its own would. `session` lives here; the two
 //! display tools are the display and stats modules', which hand them in through
 //! [`install_tool`] at startup, so a build that lacks one says so rather than guessing.
@@ -20,6 +20,7 @@
 pub mod bundle;
 #[cfg(target_os = "linux")]
 pub mod carried;
+pub mod mcp;
 #[cfg(all(windows, feature = "gamepad-driver"))]
 pub mod pads;
 #[cfg(target_os = "linux")]
@@ -92,6 +93,10 @@ pub const COMMANDS: &[Command] = &[
         name: "gpu-probe",
         summary: "report the GPU a session renders and encodes on",
     },
+    Command {
+        name: "mcp",
+        summary: "let an agent whose client speaks MCP over stdio work a session",
+    },
 ];
 
 /// A tool another module implements: `prog` is the name it was called by (`selkies resize`),
@@ -105,7 +110,7 @@ static TOOLS: Mutex<Option<HashMap<&'static str, ToolFn>>> = Mutex::new(None);
 pub fn install_tool(name: &'static str, tool: ToolFn) -> bool {
     let ours = cfg!(feature = "gamepad-driver") && name == "pads";
     if ours
-        || matches!(name, "session" | "qemu" | "service" | "printer")
+        || matches!(name, "session" | "qemu" | "service" | "printer" | "mcp")
         || !COMMANDS.iter().any(|c| c.name == name)
     {
         return false;
@@ -158,6 +163,9 @@ pub fn run(argv: &[String]) -> Option<i32> {
     #[cfg(windows)]
     if command.name == "printer" {
         return Some(printer::main(args, &prog));
+    }
+    if command.name == "mcp" {
+        return Some(mcp::main(args, &prog));
     }
     #[cfg(all(windows, feature = "gamepad-driver"))]
     if command.name == "pads" {

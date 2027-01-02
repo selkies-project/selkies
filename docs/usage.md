@@ -279,6 +279,23 @@ An agent that may act can ask the person at the desktop: for a yes before someth
 
 The answer tells the agent what you said. It does not hold an agent to a no that it does not want to keep: what it may do is what its key allows.
 
+### A client that speaks stdio
+
+`selkies mcp` is for a client that starts a program and speaks with it over its input and output. It runs where the client does, and carries each message to the session:
+
+```json
+{
+  "mcpServers": {
+    "desktop": {
+      "command": "selkies",
+      "args": ["mcp", "--key-file", "/home/me/.config/desktop-agent.key", "https://HOST/api/pelorus/mcp"]
+    }
+  }
+}
+```
+
+It reads the key from that file, or from `SELKIES_MCP_KEY` where no file is named, and takes none as an argument, which everyone on the computer could read. For a server whose certificate no authority signed, `--certificate FILE` names a copy of that certificate (PEM), the only one that is taken then.
+
 ## Microphone and Webcam
 
 Both send a local device into the session, are off by default, and need a secure context (HTTPS, or `localhost`) before the browser hands the device over. Each is toggled from the side menu while the session runs.

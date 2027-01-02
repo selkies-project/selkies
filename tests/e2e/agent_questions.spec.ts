@@ -16,10 +16,13 @@
 // Several steps go in one call, which ends at the first that fails.
 //
 // chromium, firefox: the dashboard over WebSockets. webrtc and webtransport:
-// the same over those. rust: the Rust interface.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+// the same over those. rust: the Rust interface. stdio: an agent whose client
+// speaks to `selkies mcp`.
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 
 import { test, type Page } from '@playwright/test';
 
@@ -28,11 +31,11 @@ import { Checks } from '../lib/checks.ts';
 import { named } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
-import { Agent } from '../lib/mcp.ts';
+import { Agent, outcomeOf, type Outcome } from '../lib/mcp.ts';
 import { launchClient, newPage } from '../lib/page.ts';
 import { layoutEnv, RUST, rustThere } from '../lib/rust-interface.ts';
 import { waitWrVideo, waitWsVideo } from '../lib/stream.ts';
-import { hasFields } from '../../web/selkies-web-core/lib/narrow.ts';
+import { fields, hasFields } from '../../web/selkies-web-core/lib/narrow.ts';
 
 /** The question where it shows, the dashboard's own or the element the Rust interface keeps for it. */
 const question = (page: Page) => page.locator('[data-agent-question], .selkies-ui-words [data-id="notice:agent-question"]');
@@ -169,6 +172,47 @@ async function round(host: Host, res: Checks, { mode, engine = 'chromium', rust 
     }
 }
 
+/** An agent whose client starts `selkies mcp` and speaks with it in lines. */
+async function stdio(host: Host, res: Checks): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), 'selkies-stdio-'));
+    try {
+        const { url } = await host.start({ label: 'stdio', env: serverEnv(dir) });
+        const api = `${url.replace(/\/$/, '')}/api/pelorus`;
+        const { page, browser } = await launchClient(url, { mode: 'websockets' });
+        const file = join(dir, 'key');
+        writeFileSync(file, `${(await letIn(api, 'Lines')).token}\n`, { mode: 0o600 });
+        const command = spawn(await host.serverBinary(), ['mcp', '--key-file', file, `${api}/mcp`], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const ended = new Promise<number | null>((resolve) => { command.on('exit', resolve); });
+        const answers = new Map<unknown, Outcome>();
+        createInterface({ input: command.stdout }).on('line', (line) => {
+            const message = fields(JSON.parse(line) as unknown);
+            answers.set(message.id, outcomeOf(fields(message.result)));
+        });
+        const say = (message: Record<string, unknown>): void => { command.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); };
+        const call = (id: number, name: string, args: Record<string, unknown>): void => { say({ id, method: 'tools/call', params: { name, arguments: args } }); };
+        try {
+            res.check('video flows', Boolean(await waitWsVideo(page, 60)));
+            say({ id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'selkies-tests', version: '1' } } });
+            res.check('a client that speaks lines is answered', await until(() => answers.has(0)));
+            say({ method: 'notifications/initialized' });
+            call(1, 'confirm', { question: 'Over lines?' });
+            res.check('its question shows', await shows(page, 'Over lines?'));
+            call(2, 'look', {});
+            res.check('another call is answered meanwhile', await until(() => answers.has(2)) && !answers.has(1), [...answers.keys()]);
+            await answer(page, 'Yes');
+            res.check('and the answer comes back', await until(() => answers.get(1)?.text.includes('said yes') ?? false), answers.get(1));
+            command.stdin.end();
+            res.check('it ends with its input', await Promise.race([ended, sleep(5000)]) === 0);
+        } finally {
+            command.kill();
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
 const ROUNDS: Record<string, Round> = {
     chromium: { mode: 'websockets' },
     firefox: { mode: 'websockets', engine: 'firefox' },
@@ -177,12 +221,12 @@ const ROUNDS: Record<string, Round> = {
     rust: { mode: 'websockets', rust: true },
 };
 
-for (const [name, options] of Object.entries(ROUNDS)) {
+for (const name of [...Object.keys(ROUNDS), 'stdio']) {
     test(name, async () => {
         const res = new Checks(`agent-questions-${name}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await round(host, res, options);
+            await (name in ROUNDS ? round(host, res, ROUNDS[name]) : stdio(host, res));
         } finally {
             await host.close();
         }

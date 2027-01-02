@@ -19,7 +19,7 @@ LIBEXEC="${HERE}/libexec/selkies"
 
 [ "$#" -gt 0 ] || exec "${SELKIES}"
 case "$1" in
-    session|qemu|resize|manual-size|start-framerate|gpu-probe) exec "${SELKIES}" "$@" ;;
+    session|qemu|resize|manual-size|start-framerate|gpu-probe|mcp) exec "${SELKIES}" "$@" ;;
 esac
 # A help or version query prints and exits, so it starts no display or sound server
 for arg in "$@"; do

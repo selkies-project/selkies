@@ -1121,7 +1121,14 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/agent_questions.spec.ts",
         tier: "e2e",
         timeout: 600,
-        selectors: &["chromium", "firefox", "webrtc", "webtransport", "rust"],
+        selectors: &[
+            "chromium",
+            "firefox",
+            "webrtc",
+            "webtransport",
+            "rust",
+            "stdio",
+        ],
         name: None,
     },
     Suite {
