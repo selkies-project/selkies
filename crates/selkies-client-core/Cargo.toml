@@ -50,6 +50,8 @@ openh264 = "0.9"
 yuv = { version = "0.8.9", features = ["fast_mode"] }
 zune-jpeg = "0.5"
 png = "0.18"
+# VP8's key frames, which a WebP is: the cameras of a room.
+image-webp = "0.2.5"
 opusic-sys = "0.7"
 xkeysym = "0.2"
 

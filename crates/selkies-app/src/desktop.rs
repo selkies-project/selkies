@@ -422,7 +422,7 @@ impl DesktopApp {
         if let Some(spec) = &launch.grab_shortcut {
             front.set_grab_shortcut_spec(spec);
         }
-        let audio = AudioEngine::new(front.ear.clone());
+        let audio = AudioEngine::new(front.ear.clone(), front.voices.clone());
         let waker = wake.clone();
         front.painter.wake_by(move || {
             let _ = waker.send_event(());
@@ -2256,7 +2256,8 @@ impl DesktopApp {
 
     /// Plays the session's sound on the devices there are, and says once where there is none.
     fn tend_sound(&mut self, now: Instant) {
-        let in_session = self.front.has_active_session();
+        // The people of a room are heard on while its stream is opened again.
+        let in_session = self.front.has_active_session() || self.front.is_in_room();
         let known = &mut self.front.ui.state.audio_devices;
         if self.audio.tend(in_session, known, now) {
             self.front.ui.mark_dirty();

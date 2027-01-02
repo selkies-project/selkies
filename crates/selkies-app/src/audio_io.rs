@@ -10,6 +10,8 @@
 //! there on its own thread, at its own rate and with the speakers it has, and no window's thread is
 //! in between. The microphone is converted to 48 kHz mono, encoded in 20 ms frames by
 //! [`OpusMicEncoder`], and forwarded as raw Opus [`Bytes`] packets over a non-blocking channel.
+//! The voices of a room around the session are mixed in behind its volume, and are heard whether the
+//! session is or not.
 //! If no OS audio device exists (such as in headless CI or sandboxed containers), [`AudioEngine`]
 //! degrades silently to a safe no-op without failing startup.
 
@@ -19,8 +21,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use selkies_client_core::audio::{
-    Ear, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS, OPUS_SAMPLE_RATE, OpusMicEncoder,
-    Order, Resampler, Speakers,
+    Chorus, Ear, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS, OPUS_SAMPLE_RATE,
+    OpusMicEncoder, Order, Resampler, Speakers, Voices,
 };
 use selkies_ui::state::AudioDevicesState;
 
@@ -84,6 +86,7 @@ impl Level {
 /// What a device plays, on its own thread.
 struct Render {
     ear: Ear,
+    chorus: Chorus,
     level: Arc<Level>,
     /// How loud it is by now.
     gain: f32,
@@ -92,26 +95,69 @@ struct Render {
     order: Order,
     /// For the channels the sound had last.
     fitted: Option<(usize, Speakers, Option<Resampler>)>,
+    /// The same for the voices, which have one channel.
+    voices_fitted: (Speakers, Option<Resampler>),
     sound: Vec<f32>,
     turned: Vec<f32>,
+    spread: Vec<f32>,
+}
+
+/// What the devices play: the session's sound at the level wanted of it, and the voices.
+#[derive(Clone)]
+struct Heard {
+    ear: Ear,
+    voices: Voices,
+    level: Arc<Level>,
 }
 
 impl Render {
-    fn new(ear: Ear, level: Arc<Level>, rate: u32, channels: usize, order: Order) -> Self {
+    fn new(heard: Heard, rate: u32, channels: usize, order: Order) -> Self {
+        let channels = channels.max(1);
+        let turn = (rate != OPUS_SAMPLE_RATE).then(|| Resampler::new(1, OPUS_SAMPLE_RATE, rate));
         Self {
-            ear,
-            gain: level.get(),
-            level,
+            ear: heard.ear,
+            chorus: Chorus::new(heard.voices),
+            gain: heard.level.get(),
+            level: heard.level,
             rate,
-            channels: channels.max(1),
+            channels,
             order,
             fitted: None,
+            voices_fitted: (Speakers::new(1, channels, order), turn),
             sound: Vec::new(),
             turned: Vec::new(),
+            spread: Vec::new(),
         }
     }
 
     fn play(&mut self, out: &mut [f32]) {
+        self.play_session(out);
+        if self.chorus.is_anybody_there() {
+            self.add_voices(out);
+        }
+    }
+
+    fn add_voices(&mut self, out: &mut [f32]) {
+        let frames = out.len() / self.channels;
+        let (speakers, turn) = &mut self.voices_fitted;
+        let needed = turn.as_ref().map_or(frames, |turn| turn.needs(frames));
+        self.sound.resize(needed, 0.0);
+        self.chorus.play(&mut self.sound);
+        let sound = if let Some(turn) = turn {
+            self.turned.resize(frames, 0.0);
+            turn.give(&self.sound, &mut self.turned);
+            &self.turned
+        } else {
+            &self.sound
+        };
+        self.spread.resize(frames * self.channels, 0.0);
+        speakers.play(sound, &mut self.spread);
+        for (to, sample) in out.iter_mut().zip(&self.spread) {
+            *to += sample;
+        }
+    }
+
+    fn play_session(&mut self, out: &mut [f32]) {
         let frames = out.len() / self.channels;
         let (sound, fitted) = (&mut self.sound, &mut self.fitted);
         let (rate, to, order) = (self.rate, self.channels, self.order);
@@ -153,8 +199,7 @@ impl Render {
 
 /// Plays a session's sound, and hears the microphone for it.
 pub struct AudioEngine {
-    ear: Ear,
-    level: Arc<Level>,
+    heard: Heard,
     is_played: bool,
     volume: f32,
     muted: bool,
@@ -204,7 +249,7 @@ pub enum Unheard {
 impl std::fmt::Debug for AudioEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioEngine")
-            .field("ear", &self.ear)
+            .field("ear", &self.heard.ear)
             .field("is_played", &self.is_played)
             .field("mic_enabled", &self.mic_enabled)
             .finish()
@@ -212,13 +257,14 @@ impl std::fmt::Debug for AudioEngine {
 }
 
 impl AudioEngine {
-    /// An engine that looks for devices to play what `ear` hears, and opens none before a session is there ([`Self::tend`]).
+    /// An engine that looks for devices to play what `ear` hears and the `voices` of a room, and opens
+    /// none before a session is there ([`Self::tend`]).
     /// Without one it takes the sound all the same, and [`Self::take_silence`] says why none is heard.
     #[must_use]
-    pub fn new(ear: Ear) -> Self {
+    pub fn new(ear: Ear, voices: Voices) -> Self {
+        let level = Arc::new(Level(AtomicU32::new(1.0f32.to_bits())));
         Self {
-            ear,
-            level: Arc::new(Level(AtomicU32::new(1.0f32.to_bits()))),
+            heard: Heard { ear, voices, level },
             is_played: true,
             volume: 1.0,
             muted: false,
@@ -274,7 +320,7 @@ impl AudioEngine {
 
     fn apply_volume(&self) {
         let heard = self.is_played && !self.muted;
-        self.level.set(if heard { self.volume } else { 0.0 });
+        self.heard.level.set(if heard { self.volume } else { 0.0 });
     }
 
     /// Enables or disables microphone capture, forwarding encoded 48 kHz mono Opus frames to
@@ -301,7 +347,7 @@ impl AudioEngine {
     /// Why the sound that comes is not heard, once for each time that an output was to open and none
     /// did.
     pub fn take_silence(&mut self) -> Option<String> {
-        if self.silence.is_some() && self.ear.came() {
+        if self.silence.is_some() && self.heard.ear.came() {
             self.silence.take()
         } else {
             None
@@ -342,8 +388,8 @@ impl AudioEngine {
         }
         #[cfg(target_os = "ios")]
         self.session.fit(self.mic_tx.is_some());
-        let channels = self.ear.channels().unwrap_or(self.channels);
-        let packet = self.ear.packet();
+        let channels = self.heard.ear.channels().unwrap_or(self.channels);
+        let packet = self.heard.ear.packet();
         if std::mem::replace(&mut self.channels, channels) != channels {
             self.output.close();
         }
@@ -353,7 +399,7 @@ impl AudioEngine {
             self.period_asked
         };
         #[cfg(target_os = "linux")]
-        let asked = if self.route.is_open() && !self.ear.is_picked() {
+        let asked = if self.route.is_open() && !self.heard.ear.is_picked() {
             asked.max(PIPEWIRE_PERIOD_MIN)
         } else {
             asked
@@ -367,19 +413,19 @@ impl AudioEngine {
         } else {
             self.period
         };
-        let (ear, level) = (self.ear.clone(), Arc::clone(&self.level));
+        let heard = self.heard.clone();
         // One that is picked and does not open is stood in for by the system's own.
         let output = &mut self.output;
         #[cfg(target_os = "linux")]
         let route = self.route.clone();
         let tried = output.tend(&known.outputs, &known.selected_output, now, move |id| {
             #[cfg(target_os = "linux")]
-            if let Some(opened) = own_output_of(id, channels, period, &ear, &level, &route) {
+            if let Some(opened) = own_output_of(id, channels, period, &heard, &route) {
                 return Ok(opened);
             }
-            let opened = output_of(id, channels, period, &ear, &level);
+            let opened = output_of(id, channels, period, &heard);
             if id.is_some() {
-                opened.or_else(|_| output_of(None, channels, period, &ear, &level))
+                opened.or_else(|_| output_of(None, channels, period, &heard))
             } else {
                 opened
             }
@@ -435,8 +481,7 @@ fn own_output_of(
     asked: Option<&str>,
     channels: usize,
     period: u32,
-    ear: &Ear,
-    level: &Arc<Level>,
+    heard: &Heard,
     route: &Route,
 ) -> Option<(Output, Alive)> {
     if !route.is_open() {
@@ -458,8 +503,7 @@ fn own_output_of(
     drop(lookup);
     let alive = Alive::by(route.clone());
     let (turns, ends) = (alive.clone(), alive.clone());
-    let (ear, level) = (ear.clone(), Arc::clone(level));
-    let mut render = Render::new(ear, level, OPUS_SAMPLE_RATE, count.into(), Order::Wave);
+    let mut render = Render::new(heard.clone(), OPUS_SAMPLE_RATE, count.into(), Order::Wave);
     let play = move |out: &mut [f32]| {
         turns.turn();
         render.play(out);
@@ -485,18 +529,12 @@ fn own_output_of(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn output_of(
-    asked: Option<&str>,
-    channels: usize,
-    period: u32,
-    ear: &Ear,
-    level: &Arc<Level>,
-) -> Opened<Output> {
+fn output_of(asked: Option<&str>, channels: usize, period: u32, heard: &Heard) -> Opened<Output> {
     let host = cpal::default_host();
     let candidates = output_candidates(&host, asked);
     let mut last_err = None;
     for device in candidates {
-        match open_output_device(&host, device, channels, period, ear, level) {
+        match open_output_device(&host, device, channels, period, heard) {
             Ok((stream, alive)) => return Ok((Box::new(stream), alive)),
             Err(err) => {
                 log::debug!(target: "audio", "audio output candidate failed: {err}");
@@ -513,8 +551,7 @@ fn open_output_device(
     device: Device,
     channels: usize,
     period: u32,
-    ear: &Ear,
-    level: &Arc<Level>,
+    heard: &Heard,
 ) -> Result<(Stream, Alive), String> {
     let config =
         output_config(host, &device, channels).map_err(|err| format!("{device}: {err}"))?;
@@ -527,7 +564,7 @@ fn open_output_device(
             buffer_size,
             ..config.into()
         };
-        let render = Render::new(ear.clone(), Arc::clone(level), rate, count.into(), order);
+        let render = Render::new(heard.clone(), rate, count.into(), order);
         let failed = alive.listener("sound output");
         match format {
             SampleFormat::F32 => {
@@ -832,6 +869,7 @@ mod tests {
     use std::f32::consts::TAU;
 
     use selkies_client_core::AudioPacket;
+    use selkies_client_core::audio::voices::Said;
 
     use super::*;
 
@@ -843,7 +881,7 @@ mod tests {
     #[test]
     fn a_session_plays_on_the_devices_terms() {
         let ear = Ear::default();
-        let mut engine = AudioEngine::new(ear.clone());
+        let mut engine = AudioEngine::new(ear.clone(), Voices::default());
         let samples: Vec<u8> = [0.5f32, -0.25]
             .repeat(960)
             .iter()
@@ -860,13 +898,7 @@ mod tests {
         let play = |engine: &AudioEngine, channels: usize| {
             ear.hear(&packet);
             ear.hear(&packet);
-            let mut render = Render::new(
-                ear.clone(),
-                Arc::clone(&engine.level),
-                48_000,
-                channels,
-                Order::Wave,
-            );
+            let mut render = Render::new(engine.heard.clone(), 48_000, channels, Order::Wave);
             let mut out = vec![9.0; 480 * channels];
             render.play(&mut out);
             out[out.len() - channels..].to_vec()
@@ -877,13 +909,7 @@ mod tests {
         assert_eq!(play(&engine, 2), [0.0, 0.0]);
         // One that plays gets quieter without a step.
         engine.set_playback_enabled(true);
-        let mut render = Render::new(
-            ear.clone(),
-            Arc::clone(&engine.level),
-            48_000,
-            1,
-            Order::Wave,
-        );
+        let mut render = Render::new(engine.heard.clone(), 48_000, 1, Order::Wave);
         engine.set_volume(0.0);
         ear.hear(&packet);
         ear.hear(&packet);
@@ -894,8 +920,33 @@ mod tests {
         assert_eq!(out[479], 0.0);
         ear.reset();
         let mut out = vec![9.0; 16];
-        Render::new(ear, Arc::clone(&engine.level), 44_100, 2, Order::Wave).play(&mut out);
+        Render::new(engine.heard.clone(), 44_100, 2, Order::Wave).play(&mut out);
         assert_eq!(out, [0.0; 16], "without a session");
+    }
+
+    #[test]
+    fn the_people_of_a_room_are_heard_while_the_session_is_muted() {
+        let voices = Voices::default();
+        let mut engine = AudioEngine::new(Ear::default(), voices.clone());
+        engine.set_muted(true);
+        voices.keep(std::collections::BTreeSet::from([7]));
+        let mut coder = OpusMicEncoder::new_48k_mono(64_000).expect("an encoder");
+        let sound = tone(48_000, 440.0, 0, 960 * 5);
+        for part in sound.chunks(960) {
+            let packet = coder.encode_f32_to_bytes(part).expect("a packet");
+            voices.hear(7, Said::Opus(&packet), Instant::now());
+        }
+        for (rate, channels) in [(48_000, 2), (44_100, 6)] {
+            let mut render = Render::new(engine.heard.clone(), rate, channels, Order::Wave);
+            let mut out = vec![0.0; 960 * channels];
+            render.play(&mut out);
+            let loudest = |channel: usize| {
+                let samples = out.iter().skip(channel).step_by(channels);
+                samples.fold(0.0f32, |most, sample| most.max(sample.abs()))
+            };
+            assert!(loudest(0) > 0.2 && loudest(0) == loudest(1), "{rate}");
+            assert!((2..channels).all(|c| c == 2 || loudest(c) == 0.0), "{rate}");
+        }
     }
 
     #[test]
@@ -907,7 +958,7 @@ mod tests {
     #[test]
     fn a_missing_output_is_told_once_and_only_where_there_is_sound() {
         let ear = Ear::default();
-        let mut engine = AudioEngine::new(ear.clone());
+        let mut engine = AudioEngine::new(ear.clone(), Voices::default());
         engine.silence = Some("no device".to_owned());
         assert_eq!(engine.take_silence(), None);
         ear.told(
@@ -991,8 +1042,8 @@ mod tests {
             outputs.len(),
             inputs.len()
         );
-        let level = Arc::new(Level(AtomicU32::new(0.0f32.to_bits())));
-        let (_stream, alive) = output_of(None, 2, LINUX_PERIOD_MAX, &Ear::default(), &level)
+        let heard = AudioEngine::new(Ear::default(), Voices::default()).heard;
+        let (_stream, alive) = output_of(None, 2, LINUX_PERIOD_MAX, &heard)
             .expect("default audio output should open on PipeWire/PulseAudio/ALSA");
         std::thread::sleep(std::time::Duration::from_millis(120));
         assert!(
@@ -1032,7 +1083,7 @@ mod tests {
         };
         let left = |what: &str| std::fs::read_dir(what).expect("its own").count();
         for goes_the_usual_way in [false, true] {
-            let mut engine = AudioEngine::new(Ear::default());
+            let mut engine = AudioEngine::new(Ear::default(), Voices::default());
             let mut known = AudioDevicesState::default();
             if goes_the_usual_way {
                 engine.route.leave("the test says so");

@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::player::SoundPath;
 
-/// The words of a ring: a third of a second of eight channels, and several of the longest packets.
-const WORDS: usize = 1 << 17;
+/// The words of a session's ring: a third of a second of eight channels, and several of the longest
+/// packets.
+pub const SESSION: usize = 1 << 17;
+/// Those of one voice's: a third of a second.
+pub const VOICE: usize = 1 << 14;
 /// What of a head is a number, which comes above what it is of.
 const KIND_BITS: u32 = 4;
 const PATH_BITS: u32 = 2;
@@ -79,28 +82,26 @@ pub struct Ring {
     written: AtomicUsize,
 }
 
-impl Default for Ring {
-    fn default() -> Self {
+impl Ring {
+    /// A ring of so many words, a power of two so that the counts may run over.
+    pub fn new(words: usize) -> Self {
+        let words = std::iter::repeat_with(AtomicU32::default).take(words.next_power_of_two());
         Self {
-            words: std::iter::repeat_with(AtomicU32::default)
-                .take(WORDS)
-                .collect(),
+            words: words.collect(),
             taken: AtomicUsize::new(0),
             written: AtomicUsize::new(0),
         }
     }
-}
 
-impl Ring {
     fn at(&self, word: usize) -> &AtomicU32 {
-        &self.words[word % WORDS]
+        &self.words[word % self.words.len()]
     }
 
     /// Writes `word` and the samples that come with it; whether there was room for all of it.
     pub fn write(&self, word: Word, samples: &[f32]) -> bool {
         let written = self.written.load(Ordering::Relaxed);
         let used = written.wrapping_sub(self.taken.load(Ordering::Acquire));
-        if used + 1 + samples.len() > WORDS {
+        if used + 1 + samples.len() > self.words.len() {
             return false;
         }
         let head = word.head(samples.len());
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn every_word_comes_out_as_it_went_in() {
-        let ring = Ring::default();
+        let ring = Ring::new(SESSION);
         let words = [
             (Word::Begin(8), &[][..]),
             (Word::Begin(0), &[]),
@@ -162,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_full_ring_takes_no_part_of_a_packet() {
-        let ring = Ring::default();
+        let ring = Ring::new(SESSION);
         let packet = [0.5; 46_080];
         let word = Word::Packet(SoundPath::Wide, false);
         assert!(ring.write(word, &packet) && ring.write(word, &packet));
@@ -180,7 +181,7 @@ mod tests {
     #[test]
     fn two_threads_lose_nothing_and_mix_nothing_up() {
         const PACKETS: usize = 20_000;
-        let ring = Ring::default();
+        let ring = Ring::new(SESSION);
         let word = Word::Packet(SoundPath::Wide, false);
         std::thread::scope(|scope| {
             scope.spawn(|| {

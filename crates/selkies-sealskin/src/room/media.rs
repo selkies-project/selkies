@@ -37,6 +37,13 @@ impl PublicId {
     }
 }
 
+impl From<PublicId> for u64 {
+    /// The id as a number, for who keeps things by it.
+    fn from(id: PublicId) -> Self {
+        Self::from_be_bytes(id.0)
+    }
+}
+
 /// What a packet holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

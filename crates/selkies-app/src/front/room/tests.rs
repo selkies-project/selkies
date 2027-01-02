@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use selkies_client_core::ClientConfig;
+use selkies_client_core::audio::{Chorus, OpusMicEncoder};
+use selkies_sealskin::room::{Kind, Packet, PublicId};
 use selkies_ui::contract::{ClientCapabilities, RoomAsk, UiCommand};
 use selkies_ui::input::ViewportPreset;
 use selkies_ui::room::{NAME, RoomRole};
@@ -28,6 +30,10 @@ use crate::vault::ClientVault;
 
 const ROOM: &str = "0b1e6a52-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
 
+/// By which the packets of the room's two name their senders.
+const HOST: &str = "a1b2c3d4";
+const ANN: &str = "e5f6a7b8";
+
 /// What the stand-in heard: the path of a request to the door, or what came over the socket.
 #[derive(Debug, PartialEq)]
 enum Came {
@@ -40,7 +46,7 @@ enum Came {
 struct Stand {
     port: u16,
     came: std_mpsc::Receiver<Came>,
-    says: mpsc::UnboundedSender<Option<String>>,
+    says: mpsc::UnboundedSender<Option<Message>>,
     _runtime: Runtime,
 }
 
@@ -82,7 +88,7 @@ impl Stand {
             .build()
             .expect("a runtime");
         let (tells, came) = std_mpsc::channel();
-        let (says, said) = mpsc::unbounded_channel::<Option<String>>();
+        let (says, said) = mpsc::unbounded_channel::<Option<Message>>();
         let said = std::sync::Arc::new(tokio::sync::Mutex::new(said));
         let listener = runtime
             .block_on(TcpListener::bind("127.0.0.1:0"))
@@ -107,14 +113,27 @@ impl Stand {
     }
 
     fn say(&self, what: &Value) {
-        self.says.send(Some(what.to_string())).expect("it runs");
+        let text = Message::text(what.to_string());
+        self.says.send(Some(text)).expect("it runs");
+    }
+
+    /// Sends a packet of whoever has this id.
+    fn send(&self, id: &str, kind: Kind, payload: &[u8]) {
+        let from = PublicId::read(id).expect("an id");
+        let packet = Packet {
+            from,
+            kind,
+            payload,
+        };
+        let packet = Message::binary(packet.to_bytes());
+        self.says.send(Some(packet)).expect("it runs");
     }
 }
 
 async fn serve(
     mut stream: TcpStream,
     tells: std_mpsc::Sender<Came>,
-    said: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<String>>>>,
+    said: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<Message>>>>,
 ) {
     let mut head = vec![0; 8192];
     let Ok(read) = stream.peek(&mut head).await else {
@@ -140,7 +159,7 @@ async fn serve(
     loop {
         tokio::select! {
             what = said.recv() => match what.flatten() {
-                Some(text) => drop(socket.send(Message::text(text)).await),
+                Some(message) => drop(socket.send(message).await),
                 None => {
                     let _ = socket.send(Message::close(Some(CloseCode::NORMAL_CLOSURE), "")).await;
                     return;
@@ -181,7 +200,7 @@ impl Stage {
     }
 
     /// Turns the window's loop until `is` so.
-    fn until(&mut self, what: &str, is: impl Fn(&FrontController) -> bool) {
+    fn until(&mut self, what: &str, mut is: impl FnMut(&FrontController) -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             self.front.poll_session_events();
@@ -261,10 +280,11 @@ impl Stage {
 
 fn state(own: &str) -> Value {
     let person = |token: &str, name: &str, permission: &str| {
+        let is_host = permission == "controller";
         json!({
             "token": token, "username": name, "online": true, "permission": permission,
-            "has_mk": permission == "controller", "publicId": "a1b2c3d4", "slot": null,
-            "camera": false, "mic": false,
+            "has_mk": is_host, "publicId": if is_host { HOST } else { ANN }, "slot": null,
+            "camera": is_host, "mic": is_host,
         })
     };
     let host = if own == "host" { "host" } else { "p-1" };
@@ -471,6 +491,64 @@ fn a_room_outlasts_its_stream_and_ends_when_it_is_joined_elsewhere() {
     let why = stage.front.ui.state.translator().t("room.elsewhere");
     assert!(notices(&stage.front).contains(&why));
     assert!(stage.front.ui.state.room.is_none() && !stage.front.has_active_session());
+}
+
+#[test]
+fn others_are_heard_and_seen_until_their_user_does_not_want_to() {
+    let mut stage = Stage::guest("room-media");
+    let mut coder = OpusMicEncoder::new_48k_mono(32_000).expect("an encoder");
+    let tone = |n: usize| (n as f32 * 0.06).sin() * 0.3;
+    let sound: Vec<f32> = (0..960).map(tone).collect();
+    let mut speak = |stage: &Stage| {
+        for _ in 0..3 {
+            let packet = coder.encode_f32_to_bytes(&sound).expect("a packet");
+            stage.stand.send(HOST, Kind::Opus, &packet);
+        }
+    };
+    let host = |front: &FrontController| {
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.person("p-1").expect("the host").clone()
+    };
+    speak(&stage);
+    stage.until("the host is lit", |front| host(front).speaks);
+    let mut chorus = Chorus::new(stage.front.voices.clone());
+    assert!(chorus.is_anybody_there());
+    stage.until("the host is heard", |_| {
+        let mut heard = [0.0; 1920];
+        chorus.play(&mut heard);
+        heard.iter().any(|sample| sample.abs() > 0.1)
+    });
+    stage.until("the light goes out", |front| !host(front).speaks);
+
+    let picture = include_bytes!("../../../../selkies-client-core/src/decode/samples/vp8.bin");
+    stage.stand.send(HOST, Kind::Picture { key: true }, picture);
+    stage.until("the host is seen", |front| host(front).face.is_some());
+    let room = stage.front.ui.state.room.as_ref().expect("a room");
+    assert!(room.sees(room.person("p-1").expect("the host")));
+
+    for control in ["room:mute:p-1", "room:hide:p-1"] {
+        let commands = selkies_ui::act::named(control, [0.0; 4], &mut stage.front.ui.state);
+        for command in commands {
+            stage.front.execute_ui_command(command);
+        }
+    }
+    assert!(!chorus.is_anybody_there(), "nothing of them is decoded");
+    speak(&stage);
+    stage.stand.say(&json!({
+        "type": "chat_message", "messageId": "9", "sender": "Controller", "message": "?",
+        "timestamp": 1, "replyTo": null,
+    }));
+    stage.until("what came after it is read", |front| {
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.line("9").is_some()
+    });
+    assert!(!host(&stage.front).speaks && !chorus.is_anybody_there());
+    stage.front.disconnect();
+    assert!(!stage.front.voices.hear(
+        PublicId::read(HOST).expect("an id").into(),
+        selkies_client_core::audio::voices::Said::Opus(&[0xFC]),
+        Instant::now(),
+    ));
 }
 
 #[test]

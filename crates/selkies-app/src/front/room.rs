@@ -12,15 +12,22 @@
 //! as it does while its host starts another application, it is opened again for as long as the room
 //! stands. What others say there is theirs to say: it reaches the interface as text, and only as much
 //! of it as is shown.
+//!
+//! The others' voices go from the room's socket to the device that plays the session
+//! ([`Voices`](selkies_client_core::audio::Voices)), and their cameras to a thread that decodes them
+//! ([`Faces`]). This thread has to do with neither: it says whom to hear and to look at, and is told
+//! who speaks and that there are pictures.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use selkies_client_core::audio::voices::Said;
+use selkies_client_core::faces::Faces;
 use selkies_client_core::{AuthConfig, ClientConfig, TlsPolicy};
 use selkies_sealskin::room::{
-    self, Ask, DoorError, Heard, Permission, Person, PersonSize, RoomHandle, RoomLink, RoomSays,
-    RoomState, Ticket,
+    self, Ask, DoorError, Heard, Kind, Packet, Permission, Person, PersonSize, RoomHandle,
+    RoomLink, RoomSays, RoomState, Ticket,
 };
 use selkies_ui::contract::{ConnectionStatus, RoomAsk};
 use selkies_ui::room::{
@@ -28,7 +35,7 @@ use selkies_ui::room::{
 };
 use selkies_ui::state::ToastLevel;
 use selkies_ui::tree::clean_to;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::tells::{self, Tells};
 use super::{CertificateQuestion, FrontController, FrontMode, Waiting};
@@ -39,6 +46,8 @@ use crate::painter::Painter;
 const AGAIN: Duration = Duration::from_secs(3);
 /// How often the room is told of another size of the window at most.
 const SIZED: Duration = Duration::from_millis(500);
+/// How often it is looked whether those who speak still do.
+const SPEAKS: Duration = Duration::from_millis(60);
 /// How long a line of the chat is shown over the stream, and how much of it.
 const PEEKS: u32 = 8_000;
 const PEEK: usize = 140;
@@ -53,6 +62,10 @@ enum Told {
     /// What came of going in by a link.
     Door(RoomLink, Box<Result<Ticket, DoorError>>),
     Says(RoomSays),
+    /// Who speaks now, by the ids of their packets.
+    Speaks(BTreeSet<u64>),
+    /// There are pictures of somebody's camera.
+    Faces,
     /// The stream is to be opened again.
     Again,
 }
@@ -79,6 +92,9 @@ struct Inside {
     /// The name this user has there, where it was theirs to give.
     name: Option<String>,
     state: RoomState,
+    faces: Faces,
+    /// Whether the cameras could be seen when it was last said whom to look at.
+    sees: bool,
     sizes: BTreeMap<String, PersonSize>,
     /// The size of the window the room was told, and when.
     sized: Option<((u32, u32, f32), Instant)>,
@@ -283,17 +299,46 @@ impl FrontController {
     fn enter_room(&mut self, ticket: Ticket, name: Option<String>) {
         let (says, mut said) = mpsc::channel(256);
         let (tells, visit) = (self.rooms.tells.clone(), self.rooms.visit);
-        let handle = room::open(
-            self.runtime.handle(),
-            ticket.clone(),
-            None,
-            says,
-            Arc::new(|_| {}),
-        );
+        let pictures = tells.clone();
+        let faces = Faces::open(move || drop(pictures.blocking_send((visit, Told::Faces))));
+        let (lens, voices) = (faces.lens(), self.voices.clone());
+        let lit = Arc::new(Notify::new());
+        let lights = Arc::clone(&lit);
+        let takes = move |packet: Packet<'_>| {
+            let who = packet.from.into();
+            let said = match packet.kind {
+                Kind::Picture { key } => return lens.put(who, key, packet.payload),
+                Kind::Opus => Said::Opus(packet.payload),
+                Kind::Samples => Said::Samples(packet.payload),
+            };
+            if voices.hear(who, said, Instant::now()) {
+                lights.notify_one();
+            }
+        };
+        let runtime = self.runtime.handle();
+        let handle = room::open(runtime, ticket.clone(), None, says, Arc::new(takes));
+        let voices = self.voices.clone();
+        // It ends with the task of the socket.
         self.runtime.spawn(async move {
-            while let Some(says) = said.recv().await {
-                if tells.send((visit, Told::Says(says))).await.is_err() {
-                    break;
+            let mut speaks = BTreeSet::new();
+            loop {
+                tokio::select! {
+                    says = said.recv() => {
+                        let Some(says) = says else {
+                            return;
+                        };
+                        if tells.send((visit, Told::Says(says))).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = lit.notified(), if speaks.is_empty() => {}
+                    () = tokio::time::sleep(SPEAKS), if !speaks.is_empty() => {}
+                }
+                let now = voices.speaking(Instant::now());
+                if now != speaks {
+                    speaks = now;
+                    let _ = tells.send((visit, Told::Speaks(speaks.clone()))).await;
                 }
             }
         });
@@ -303,6 +348,8 @@ impl FrontController {
             role: role_of(ticket.permission),
             can: RoomCan {
                 chat: rules.chat,
+                cameras: rules.webcams,
+                microphones: rules.microphones,
                 apps: rules.app_switcher,
                 pads: rules.gamepads,
                 input: rules.input_handoff,
@@ -323,6 +370,8 @@ impl FrontController {
             ticket,
             name,
             state: RoomState::default(),
+            faces,
+            sees: false,
             sizes: BTreeMap::new(),
             sized: None,
             waits: false,
@@ -372,6 +421,7 @@ impl FrontController {
         self.rooms.visit += 1;
         (self.rooms.door, self.rooms.unnamed) = (None, None);
         if self.rooms.inside.take().is_some() {
+            self.voices.keep(BTreeSet::new());
             self.ui.state.leave_room();
         }
     }
@@ -396,6 +446,8 @@ impl FrontController {
                     self.at_door(*ticket);
                 }
                 Told::Says(says) => self.hear_room(says),
+                Told::Speaks(who) => self.light_room(&who),
+                Told::Faces => self.show_faces(),
                 Told::Again => {
                     if self
                         .rooms
@@ -413,10 +465,74 @@ impl FrontController {
             }
         }
         self.tell_size(false);
+        let sees = self.sees_faces();
+        if self.rooms.inside.as_ref().is_some_and(|i| i.sees != sees) {
+            self.attend();
+        }
         if changed {
             self.ui.mark_dirty();
         }
         changed
+    }
+
+    /// Whether cameras can be seen now: in the room's view, or over the stream.
+    fn sees_faces(&self) -> bool {
+        let state = &self.ui.state;
+        let room = state.room.as_ref();
+        state.dashboard_open || room.is_some_and(|room| !room.faces_hidden)
+    }
+
+    /// Hears and looks at those its user wants to, of the others who are there.
+    fn attend(&mut self) {
+        let sees = self.sees_faces();
+        let (Some(inside), Some(room)) = (&mut self.rooms.inside, &self.ui.state.room) else {
+            return;
+        };
+        let others = |off: &BTreeSet<String>| -> BTreeSet<u64> {
+            let people = inside.state.people.iter();
+            let people = people.filter(|p| p.token != room.me && !off.contains(&p.token));
+            people
+                .filter_map(|person| Some(person.id?.into()))
+                .collect()
+        };
+        self.voices.keep(others(&room.muted));
+        let seen = if sees {
+            others(&room.hidden)
+        } else {
+            BTreeSet::new()
+        };
+        inside.faces.watch(seen);
+        inside.sees = sees;
+    }
+
+    /// Lights those who speak.
+    fn light_room(&mut self, who: &BTreeSet<u64>) {
+        let (Some(inside), Some(room)) = (&self.rooms.inside, &mut self.ui.state.room) else {
+            return;
+        };
+        for person in &mut room.people {
+            let id = inside
+                .state
+                .person(&person.token)
+                .and_then(|known| known.id);
+            person.speaks = id.is_some_and(|id| who.contains(&id.into()));
+        }
+    }
+
+    /// Shows the pictures there are of the cameras.
+    fn show_faces(&mut self) {
+        let Some(inside) = &self.rooms.inside else {
+            return;
+        };
+        let faces = inside.faces.take();
+        for person in &inside.state.people {
+            let face = person.id.and_then(|id| faces.get(&id.into()));
+            if let Some(face) = face.filter(|_| person.camera) {
+                let pixels = face.pixels.clone();
+                let (who, size) = (&person.token, (face.width, face.height));
+                self.ui.state.set_room_face(who, size.0, size.1, pixels);
+            }
+        }
     }
 
     /// Ends the room with a word on why.
@@ -559,6 +675,7 @@ impl FrontController {
             room.hidden.retain(is_there);
         }
         inside.state = state;
+        self.attend();
     }
 
     fn take_chat(&mut self, line: room::ChatLine) {
@@ -659,12 +776,12 @@ impl FrontController {
                 }
                 return;
             }
-            RoomAsk::Camera(_)
-            | RoomAsk::Microphone(_)
-            | RoomAsk::Mute { .. }
-            | RoomAsk::Hide { .. }
-            | RoomAsk::ShowFaces(_)
-            | RoomAsk::KeepSize(_) => return,
+            RoomAsk::Mute { .. } | RoomAsk::Hide { .. } | RoomAsk::ShowFaces(_) => {
+                self.attend();
+                return;
+            }
+            // The interface has these where the room's user may do them, which nobody may yet.
+            RoomAsk::Camera(_) | RoomAsk::Microphone(_) | RoomAsk::KeepSize(_) => return,
         };
         let taken = self
             .rooms

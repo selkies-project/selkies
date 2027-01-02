@@ -11,7 +11,8 @@
 //! [`carrier`] that follows the server between them, TLS trust by the system's roots or by the
 //! user's own word ([`tls`]), cross-platform hardware and
 //! software video decoding + still-screen compositing ([`decode`]), Opus audio playback and
-//! microphone encoding ([`audio`]), the pictures of a camera ([`camera`]),
+//! microphone encoding ([`audio`]), the pictures of a camera ([`camera`]) and those of the people in a
+//! room ([`faces`]),
 //! input/grab/gamepad/clipboard state machines ([`input`]), the displays of a session
 //! ([`monitors`]) and the connection of each beside the primary ([`display`]), and authenticated Selkies REST APIs ([`http`]).
 
@@ -22,6 +23,7 @@ pub mod carrier;
 pub mod chop;
 pub mod decode;
 pub mod display;
+pub mod faces;
 pub mod http;
 pub mod input;
 pub mod link;

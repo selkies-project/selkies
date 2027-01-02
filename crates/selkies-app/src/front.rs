@@ -30,7 +30,7 @@ use png::{
     ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
     Transformations as PngTransformations,
 };
-use selkies_client_core::audio::Ear;
+use selkies_client_core::audio::{Ear, Voices};
 use selkies_client_core::carrier::{self, Carrier};
 use selkies_client_core::decode::{Abilities, DecodedFrame, StillOverlayCompositor, StreamFormat};
 use selkies_client_core::display::RemoteDisplay;
@@ -752,6 +752,8 @@ pub struct FrontController {
     pub painter: Arc<Painter>,
     /// What takes the sound of the session.
     pub ear: Ear,
+    /// What takes the voices of the room around it.
+    pub voices: Voices,
     /// Whether the interface was open when it was last told of the session.
     interface_open: bool,
     /// The page of the server's assistant, where it has one a browser can open.
@@ -1127,6 +1129,7 @@ impl FrontController {
             next_session_id: 1,
             painter,
             ear: Ear::default(),
+            voices: Voices::default(),
             settling: None,
             saves: BTreeMap::new(),
             picking: BTreeSet::new(),

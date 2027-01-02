@@ -5,15 +5,18 @@
  */
 
 //! The sound of a session: its decoding, what is held of it against a path that is not even, the
-//! speakers it is laid on, the conversion to a device's rate, and the microphone's encoding.
+//! speakers it is laid on, the conversion to a device's rate, and the microphone's encoding; and the
+//! voices of the people in a room beside it.
 
 pub mod ear;
 pub mod opus;
+mod pipe;
 pub mod player;
 pub mod resample;
 mod ring;
 pub mod speakers;
 pub mod speaking;
+pub mod voices;
 
 pub use ear::Ear;
 pub use opus::{
@@ -25,3 +28,4 @@ pub use player::{Player, PlayerStats, SoundPath};
 pub use resample::Resampler;
 pub use speakers::{Order, Speakers};
 pub use speaking::Speaking;
+pub use voices::{Chorus, Voices};
