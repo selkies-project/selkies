@@ -222,7 +222,12 @@ impl Shared {
                         .0;
                 }
                 if latest.number == sent {
-                    continue;
+                    drop(latest);
+                    // Without a picture to write, nothing else tells that the library is gone.
+                    if library.is_open() {
+                        continue;
+                    }
+                    break;
                 }
                 sent = latest.number;
                 message.clone_from(&latest.message);

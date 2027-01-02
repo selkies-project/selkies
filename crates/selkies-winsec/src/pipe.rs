@@ -33,7 +33,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, SetNamedPipeHandleState,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PeekNamedPipe,
+    SetNamedPipeHandleState,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::HSTRING;
@@ -145,6 +146,14 @@ impl Connection {
         // SAFETY: the pipe is this value's, and the call writes the one number.
         unsafe { GetNamedPipeClientProcessId(self.raw(), &mut process) }.map_err(os_error)?;
         Ok(process)
+    }
+
+    /// Whether the other end still has the pipe open, which a read or a write alone would tell
+    /// otherwise.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        // SAFETY: the pipe is this value's, and the call is asked for nothing it would write.
+        unsafe { PeekNamedPipe(self.raw(), None, 0, None, None, None) }.is_ok()
     }
 
     /// Write `message` whole until `by`.
@@ -395,6 +404,26 @@ mod tests {
         let server = std::thread::spawn(move || listener.serve_one(|c| c.client()).unwrap());
         let _client = connect(&name, &[], soon()).unwrap();
         assert_eq!(server.join().unwrap().unwrap().unwrap(), std::process::id());
+    }
+
+    #[test]
+    fn a_client_that_went_without_a_word_is_known_to_be_gone() {
+        let name = named("gone");
+        let listener = Listener::bind(&name, &acl::current_user().unwrap()).unwrap();
+        let (says, hears) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let looked = listener.serve_one(|client| {
+                says.send(client.is_open()).unwrap();
+                while client.is_open() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            looked.unwrap()
+        });
+        let client = connect(&name, &[], soon()).unwrap();
+        assert!(hears.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]

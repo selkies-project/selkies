@@ -239,6 +239,26 @@ fn a_picture_of_the_server_reaches_the_application_in_each_format() {
 }
 
 #[test]
+fn a_camera_that_was_closed_before_any_picture_came_is_not_read() {
+    if !ready() {
+        return;
+    }
+    let (camera, activate) = camera(Size::new(64, 48).unwrap());
+    let started = start(&activate, Format::Nv12);
+    let by = Instant::now() + PATIENCE;
+    while !camera.is_read() {
+        assert!(Instant::now() < by, "nobody reads");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // SAFETY: a call on an object of this test.
+    unsafe { started.source.Shutdown().unwrap() };
+    while camera.is_read() {
+        assert!(Instant::now() < by, "a closed camera still counts as read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn a_stopped_source_starts_again_and_one_shut_down_does_not() {
     if !ready() {
         return;
