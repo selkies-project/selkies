@@ -9,6 +9,7 @@
 //! voices of the people in a room beside it.
 
 pub mod ear;
+pub mod gate;
 pub mod opus;
 mod pipe;
 pub mod player;
@@ -19,6 +20,7 @@ pub mod speaking;
 pub mod voices;
 
 pub use ear::Ear;
+pub use gate::Gate;
 pub use opus::{
     OPUS_BITRATE_MAX, OPUS_BITRATE_MIN, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS,
     OPUS_MAX_FRAME_SAMPLES, OPUS_MAX_PACKET_BYTES, OPUS_SAMPLE_RATE, OpusAudioDecoder,
