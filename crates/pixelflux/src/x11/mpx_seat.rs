@@ -40,22 +40,27 @@ pub(crate) const CORE_MASTER_POINTER_ID: u16 = 2;
 /// any X11 server alike (with no custom X server extension dependency), and disabled when no
 /// agent screen is active (unless `PIXELFLUX_MPX_SEAT=on` explicitly opts in, or
 /// `PIXELFLUX_MPX_SEAT=off` forces core XTEST). Note: Chromium / Electron `< 160`
-/// (`crbug.com/573208179`, fixed in `chromium@daacc04550`, `160.0.8157.0`) overwrites
-/// `virtual_core_keyboard_device_` with the last `MasterKeyboard` in `XIQueryDevice`
-/// (`TouchFactory::UpdateDeviceList()`), dropping Seat 0 keystrokes unless the X server orders
-/// `"Agent keyboard"` last when `ClientPointer` is not `"Agent pointer"`.
+/// (`crbug.com/573208179`, fixed in `chromium@daacc04550`, `160.0.8157.0`) keeps only the last
+/// `MasterKeyboard` of `XIQueryDevice` (`TouchFactory::UpdateDeviceList()`) and drops the keys of
+/// every other one, the user's, from the time the seat exists.
 pub(crate) const MPX_ADD_SETTLE: Duration = Duration::from_millis(30);
 
-pub(crate) static AGENT_SCREEN_RECT_OVERRIDE: Mutex<Option<(i32, i32, i32, i32)>> =
-    Mutex::new(None);
+/// What the process that hosts Computer Use says of its agent screen: the outer `None` until it
+/// says anything, the inner one where it has no agent screen.
+pub(crate) type HostAgentScreen = Option<Option<(i32, i32, i32, i32)>>;
 
-/// Set (or clear with `None`) an in-process agent screen rectangle `[x, y, w, h]`,
-/// overriding `_SELKIES_AGENT_SCREEN` on the root window when provided by a trusted
-/// in-process window manager.
+static HOST_AGENT_SCREEN: Mutex<HostAgentScreen> = Mutex::new(None);
+
+/// The agent screen `(x, y, w, h)` of the process that hosts Computer Use, or that it has none.
+/// From then on `_SELKIES_AGENT_SCREEN` on the root window, which any program of the display can
+/// write, is not read.
 pub fn set_agent_screen_rect(rect: Option<(i32, i32, i32, i32)>) {
-    *AGENT_SCREEN_RECT_OVERRIDE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = rect;
+    *HOST_AGENT_SCREEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(rect);
+}
+
+/// The word of [`set_agent_screen_rect`].
+pub(crate) fn host_agent_screen() -> HostAgentScreen {
+    *HOST_AGENT_SCREEN.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,12 +79,18 @@ pub(crate) enum SeatTarget {
     Core,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// A keyboard's keymap and modifier map as the server tells them: keysyms per keycode, keysyms,
+/// and modifier keycodes.
+type Keymap = (u8, Vec<u32>, Vec<u8>);
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct InProcessSeatState {
     pub(crate) last_acting_seat: SeatTarget,
     pub(crate) pressed_seat: SeatTarget,
     pub(crate) held_buttons: u8,
     pub(crate) orphaned_seat_checked: bool,
+    /// The keymaps of both keyboards after the last copy, the user's first.
+    copied_keymaps: Option<(Keymap, Keymap)>,
 }
 
 static IN_PROCESS_SEAT_STATE: Mutex<Vec<(Option<String>, InProcessSeatState)>> =
@@ -222,13 +233,35 @@ pub(crate) fn rect_on_agent_screen(
     inter_area.saturating_mul(2) >= win_area
 }
 
+/// Whether `win` belongs to the window manager's own connection: a menu, a switcher, or a frame.
+/// With `ClientPointer` set to `"Agent pointer"`, a manager that focuses with core
+/// `XSetInputFocus` would give every window the user clicks to `"Agent keyboard"`.
+fn is_window_manager_window(conn: &RustConnection, root: u32, win: u32) -> bool {
+    let check = conn
+        .intern_atom(true, b"_NET_SUPPORTING_WM_CHECK")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|a| a.atom != x11rb::NONE)
+        .and_then(|a| {
+            conn.get_property(false, root, a.atom, AtomEnum::WINDOW, 0, 1)
+                .ok()?
+                .reply()
+                .ok()
+        })
+        .and_then(|r| r.value32()?.next());
+    let client = !conn.setup().resource_id_mask;
+    check.is_some_and(|w| w & client == win & client)
+}
+
+/// Whether `"Agent keyboard"` may have `win` and its program `"Agent pointer"`: a viewable window
+/// of a program, not of the window manager, on the agent screen.
 pub(crate) fn is_valid_agent_focus_window(
     conn: &RustConnection,
     root: u32,
     win: u32,
     agent_rect: Option<(i32, i32, i32, i32)>,
 ) -> bool {
-    if win <= 1 || win == root {
+    if win <= 1 || win == root || is_window_manager_window(conn, root, win) {
         return false;
     }
     let Some(attrs) = conn
@@ -396,24 +429,19 @@ pub(crate) fn find_mpx_devices_in_list(
     })
 }
 
+/// The agent screen within the root window: the one `host` names, or the root window's property
+/// where no host said anything.
 pub(crate) fn read_agent_screen_rect(
+    host: HostAgentScreen,
     conn: &RustConnection,
     root: u32,
     root_w: u16,
     root_h: u16,
 ) -> Option<(i32, i32, i32, i32)> {
-    if let Some((x, y, w, h)) = *AGENT_SCREEN_RECT_OVERRIDE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-    {
-        if x >= 0 && y >= 0 && w > 0 && h > 0 {
-            return validate_agent_screen_rect(
-                [x as u32, y as u32, w as u32, h as u32],
-                root_w,
-                root_h,
-            );
-        }
-        return None;
+    if let Some(said) = host {
+        let (x, y, w, h) = said?;
+        let raw = [x, y, w, h].map(|v| u32::try_from(v).ok());
+        return validate_agent_screen_rect([raw[0]?, raw[1]?, raw[2]?, raw[3]?], root_w, root_h);
     }
     let atom = conn
         .intern_atom(true, AGENT_SCREEN_ATOM)
@@ -568,36 +596,51 @@ pub(crate) fn probe_existing_mpx_seat(conn: &RustConnection, seat: &str) -> Opti
     find_mpx_devices_in_list(&infos, seat)
 }
 
-fn copy_core_keymap_to_mpx_keyboard(conn: &RustConnection, master_ptr_id: u16) {
+/// Give `"Agent keyboard"` the keymap and the modifier map of `Virtual core keyboard`, unless both
+/// keyboards are as the last copy left them: every change is announced to all programs on the
+/// display, and they read their keymap again. The two maps are not compared with each other, as the
+/// server tells a layout of several levels differently once it was written back.
+fn copy_core_keymap_to_mpx_keyboard(
+    conn: &RustConnection,
+    display: Option<&str>,
+    master_ptr_id: u16,
+) {
     let setup = conn.setup();
     let (lo, hi) = (setup.min_keycode, setup.max_keycode);
     let count = hi - lo + 1;
-    let _ = conn
-        .xinput_xi_set_client_pointer(x11rb::NONE, CORE_MASTER_POINTER_ID)
-        .map(|c| c.ignore_error());
-    let Ok(Ok(kbd_reply)) = conn.get_keyboard_mapping(lo, count).map(|c| c.reply()) else {
-        return;
-    };
-    let mod_reply = conn
-        .get_modifier_mapping()
-        .ok()
-        .and_then(|c| c.reply().ok());
-    let _ = conn
-        .xinput_xi_set_client_pointer(x11rb::NONE, master_ptr_id)
-        .map(|c| c.ignore_error());
-    if kbd_reply.keysyms_per_keycode > 0 && !kbd_reply.keysyms.is_empty() {
+    let select = |pointer: u16| {
         let _ = conn
-            .change_keyboard_mapping(count, lo, kbd_reply.keysyms_per_keycode, &kbd_reply.keysyms)
+            .xinput_xi_set_client_pointer(x11rb::NONE, pointer)
             .map(|c| c.ignore_error());
+    };
+    let keymap = |pointer: u16| -> Option<Keymap> {
+        select(pointer);
+        let keys = conn.get_keyboard_mapping(lo, count).ok()?;
+        let modifiers = conn.get_modifier_mapping().ok()?;
+        let (keys, modifiers) = (keys.reply().ok()?, modifiers.reply().ok()?);
+        (keys.keysyms_per_keycode > 0).then_some((
+            keys.keysyms_per_keycode,
+            keys.keysyms,
+            modifiers.keycodes,
+        ))
+    };
+    let copied = with_in_process_seat_state(display, |s| s.copied_keymaps.take());
+    if let Some(core) = keymap(CORE_MASTER_POINTER_ID) {
+        let now = keymap(master_ptr_id).map(|agent| (core.clone(), agent));
+        let left = if now.is_none() || now != copied {
+            let _ = conn
+                .change_keyboard_mapping(count, lo, core.0, &core.1)
+                .map(|c| c.ignore_error());
+            let _ = conn
+                .set_modifier_mapping(&core.2)
+                .map(|c| c.discard_reply_and_errors());
+            keymap(master_ptr_id).map(|agent| (core, agent))
+        } else {
+            now
+        };
+        with_in_process_seat_state(display, |s| s.copied_keymaps = left);
     }
-    if let Some(mod_map) = mod_reply {
-        let _ = conn
-            .set_modifier_mapping(&mod_map.keycodes)
-            .map(|c| c.discard_reply_and_errors());
-    }
-    let _ = conn
-        .xinput_xi_set_client_pointer(x11rb::NONE, CORE_MASTER_POINTER_ID)
-        .map(|c| c.ignore_error());
+    select(CORE_MASTER_POINTER_ID);
 }
 
 /// Lazily locate/adopt or create the persistent `"Agent"` MPX master pair (`Agent pointer` +
@@ -616,6 +659,7 @@ fn copy_core_keymap_to_mpx_keyboard(conn: &RustConnection, master_ptr_id: u16) {
 /// right after `AddMaster` can still warp `Virtual core pointer` on Xorg/XLibre.
 pub(crate) fn negotiate_mpx_seat(
     conn: &RustConnection,
+    display: Option<&str>,
     root: u32,
     seat: &str,
     agent_rect: Option<(i32, i32, i32, i32)>,
@@ -636,7 +680,7 @@ pub(crate) fn negotiate_mpx_seat(
     let infos = query_all()?;
     if let Some(found) = find_mpx_devices_in_list(&infos, seat) {
         if let Some(master_ptr_id) = found.master_ptr_id {
-            copy_core_keymap_to_mpx_keyboard(conn, master_ptr_id);
+            copy_core_keymap_to_mpx_keyboard(conn, display, master_ptr_id);
         }
         return Some((found, false));
     }
@@ -648,7 +692,7 @@ pub(crate) fn negotiate_mpx_seat(
         let infos = query_all()?;
         if let Some(found) = find_mpx_devices_in_list(&infos, seat) {
             if let Some(master_ptr_id) = found.master_ptr_id {
-                copy_core_keymap_to_mpx_keyboard(conn, master_ptr_id);
+                copy_core_keymap_to_mpx_keyboard(conn, display, master_ptr_id);
             }
             (found, true)
         } else {
@@ -671,7 +715,7 @@ pub(crate) fn negotiate_mpx_seat(
             let infos = query_all()?;
             let created = find_mpx_devices_in_list(&infos, seat)?;
             if let Some(master_ptr_id) = created.master_ptr_id {
-                copy_core_keymap_to_mpx_keyboard(conn, master_ptr_id);
+                copy_core_keymap_to_mpx_keyboard(conn, display, master_ptr_id);
             }
             (created, false)
         }

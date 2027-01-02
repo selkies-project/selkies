@@ -42,10 +42,11 @@ use x11rb::rust_connection::RustConnection;
 pub use super::mpx_seat::set_agent_screen_rect;
 use super::mpx_seat::{
     CORE_MASTER_POINTER_ID, DEFAULT_MPX_SEAT_NAME, MpxSeatDevices, SeatTarget, ServerGrabGuard,
-    clamp_i16, client_window_under_pointer, is_same_or_descendant, is_valid_agent_focus_window,
-    negotiate_mpx_seat, point_in_rect, probe_existing_mpx_seat, read_agent_screen_rect,
-    read_validated_agent_seat_state, reconcile_in_process_seat_state, resolve_mpx_seat_switch,
-    select_mpx_seat_name, warp_mpx_pointer, with_in_process_seat_state, write_agent_seat_state,
+    clamp_i16, client_window_under_pointer, host_agent_screen, is_same_or_descendant,
+    is_valid_agent_focus_window, negotiate_mpx_seat, point_in_rect, probe_existing_mpx_seat,
+    read_agent_screen_rect, read_validated_agent_seat_state, reconcile_in_process_seat_state,
+    resolve_mpx_seat_switch, select_mpx_seat_name, warp_mpx_pointer, with_in_process_seat_state,
+    write_agent_seat_state,
 };
 use crate::computer_use::{CuBackend, CuButton, encode_png_rgba};
 
@@ -239,7 +240,8 @@ impl CuX11Backend {
             .and_then(|c| c.reply().ok())
             .is_some();
         reconcile_in_process_seat_state(&conn, root, display_name.as_deref());
-        let agent_rect = read_agent_screen_rect(&conn, root, root_size.0, root_size.1);
+        let agent_rect =
+            read_agent_screen_rect(host_agent_screen(), &conn, root, root_size.0, root_size.1);
         let switch = resolve_mpx_seat_switch(env_seat);
         let mpx_seat_name =
             select_mpx_seat_name(switch, agent_rect.is_some()).map(ToOwned::to_owned);
@@ -369,9 +371,14 @@ impl CuX11Backend {
             self.seat_target.set(SeatTarget::Core);
             return current;
         };
-        let Some((mpx, created)) =
-            negotiate_mpx_seat(&self.conn, self.root, seat, self.agent_rect, self.root_size)
-        else {
+        let Some((mpx, created)) = negotiate_mpx_seat(
+            &self.conn,
+            self.display_name.as_deref(),
+            self.root,
+            seat,
+            self.agent_rect,
+            self.root_size,
+        ) else {
             eprintln!(
                 "[ComputerUse] MPX seat {seat:?} negotiation failed; falling back to core XTEST"
             );
@@ -820,9 +827,6 @@ impl Drop for CuX11Backend {
     /// acted, also writes Seat 1's `[focus_win, ptr_x, ptr_y]` to `_SELKIES_AGENT_SEAT_STATE`
     /// for external/WM coordination.
     fn drop(&mut self) {
-        if let Ok(cookie) = self.conn.get_input_focus() {
-            let _ = cookie.reply();
-        }
         let mpx = self.mpx_devices.get();
         if mpx.master_ptr_id.is_some() && self.seat_target.get() == SeatTarget::Agent {
             let saved = read_validated_agent_seat_state(
@@ -839,6 +843,9 @@ impl Drop for CuX11Backend {
                 self.agent_rect,
                 self.root_size,
             );
+        }
+        if let Ok(cookie) = self.conn.get_input_focus() {
+            let _ = cookie.reply();
         }
     }
 }
@@ -1125,9 +1132,7 @@ mod tests {
         trim_device_name, with_in_process_seat_state,
     };
     use super::*;
-    use std::path::Path;
     use std::process::{Child, Command, Stdio};
-    use std::time::Instant;
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{CreateWindowAux, EventMask, InputFocus, PropMode, WindowClass};
 
@@ -1135,98 +1140,42 @@ mod tests {
     use x11rb::protocol::xproto::AtomEnum;
     use x11rb::wrapper::ConnectionExt as _;
 
-    struct XvfbGuard {
-        child: Child,
-        display_num: u32,
-    }
+    /// A throwaway X server, ended with SIGTERM so that it takes its socket and its lock along.
+    struct Xvfb(Child);
 
-    impl Drop for XvfbGuard {
+    impl Drop for Xvfb {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_file(format!("/tmp/.X{}-lock", self.display_num));
-            let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.display_num));
+            // SAFETY: the process is a child not waited for yet, so the number is still its own.
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            let _ = self.0.wait();
         }
     }
 
-    fn clear_stale_x_lock(display_num: u32) -> bool {
-        let lock_path = format!("/tmp/.X{display_num}-lock");
-        let lock = Path::new(&lock_path);
-        if !lock.exists() {
-            return true;
-        }
-        if let Ok(raw) = std::fs::read_to_string(lock)
-            && let Ok(pid) = raw.trim().parse::<i32>()
-            && pid > 0
-            // SAFETY: libc::kill(pid, 0) sends no signal and only probes whether the PID
-            // recorded in the X lockfile is still alive.
-            && unsafe { libc::kill(pid, 0) } == 0
-        {
-            return false;
-        }
-        let _ = std::fs::remove_file(lock);
-        let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display_num}"));
-        true
-    }
-
-    fn find_xvfb_binary() -> Option<String> {
-        if let Ok(custom) = std::env::var("XVFB_BIN")
-            && Path::new(&custom).is_file()
-        {
-            return Some(custom);
-        }
-        ["/usr/bin/Xvfb", "/usr/local/bin/Xvfb"]
-            .into_iter()
-            .find(|candidate| Path::new(candidate).is_file())
-            .map(ToOwned::to_owned)
-    }
-
-    fn spawn_test_xvfb(xvfb_bin: &str, screen_spec: &str) -> (XvfbGuard, String) {
-        static NEXT_DISPLAY: Mutex<u32> = Mutex::new(95);
-        let mut next = NEXT_DISPLAY.lock().unwrap_or_else(|p| p.into_inner());
-        let start = *next;
-        let display_num = (start..=120)
-            .chain(95..start)
-            .find(|&n| clear_stale_x_lock(n))
-            .expect("no free Xvfb display number in :95..=:120");
-        *next = if display_num >= 120 {
-            95
-        } else {
-            display_num + 1
-        };
-        let test_display = format!(":{display_num}");
-        let child = Command::new(xvfb_bin)
-            .args([
-                test_display.as_str(),
-                "-screen",
-                "0",
-                screen_spec,
-                "-nolisten",
-                "tcp",
-                "-noreset",
-            ])
+    /// `Xvfb` on PATH, on the free display number it finds itself, and its display name.
+    fn spawn_test_xvfb(screen_spec: &str) -> (Xvfb, String) {
+        let mut child = Command::new("Xvfb")
+            .args(["-displayfd", "1", "-screen", "0", screen_spec])
+            .args(["-nolisten", "tcp", "-noreset"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap_or_else(|e| panic!("failed to spawn {xvfb_bin} on {test_display}: {e}"));
-        let guard = XvfbGuard { child, display_num };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while x11rb::connect(Some(&test_display)).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for Xvfb {test_display}"
-            );
-            thread::sleep(Duration::from_millis(40));
-        }
-        (guard, test_display)
+            .expect("Xvfb on PATH");
+        let mut number = String::new();
+        let out = child.stdout.take().expect("the server's output");
+        let server = Xvfb(child);
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut number)
+            .expect("the server's display number");
+        assert!(!number.trim().is_empty(), "Xvfb ended before it listened");
+        let display = format!(":{}", number.trim());
+        // An earlier test's server may have had the number.
+        with_in_process_seat_state(Some(&display), |s| *s = Default::default());
+        (server, display)
     }
 
     #[test]
     fn mpx_agent_seat_injects_clicks_and_keys_without_moving_core_pointer_or_focus() {
-        let xvfb_bin = find_xvfb_binary()
-            .expect("Xvfb binary must be installed (set XVFB_BIN or install /usr/bin/Xvfb)");
-        let (_xvfb, test_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+        let (_xvfb, test_display) = spawn_test_xvfb("4096x2400x24");
         let (obs, screen_num) = x11rb::connect(Some(&test_display)).unwrap();
         let root = obs.setup().roots[screen_num].root;
 
@@ -1476,7 +1425,7 @@ mod tests {
         be_followup.key(kc_a, false);
         drop(be_followup);
 
-        let (_xvfb_forged, forged_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+        let (_xvfb_forged, forged_display) = spawn_test_xvfb("4096x2400x24");
         let (f_obs, f_screen) = x11rb::connect(Some(&forged_display)).unwrap();
         let f_root = f_obs.setup().roots[f_screen].root;
         let f_agent_atom = f_obs
@@ -1548,7 +1497,7 @@ mod tests {
         );
         drop(be_forged);
 
-        let (_xvfb_restored, restored_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+        let (_xvfb_restored, restored_display) = spawn_test_xvfb("4096x2400x24");
         let (r_obs, r_screen) = x11rb::connect(Some(&restored_display)).unwrap();
         let r_root = r_obs.setup().roots[r_screen].root;
         let r_agent_atom = r_obs
@@ -1875,9 +1824,7 @@ mod tests {
 
     #[test]
     fn fresh_in_process_state_defaults_coordinate_less_action_to_agent() {
-        let xvfb_bin = find_xvfb_binary()
-            .expect("Xvfb binary must be installed (set XVFB_BIN or install /usr/bin/Xvfb)");
-        let (_xvfb, test_display) = spawn_test_xvfb(&xvfb_bin, "1920x1080x24");
+        let (_xvfb, test_display) = spawn_test_xvfb("1920x1080x24");
         let (obs, screen_num) = x11rb::connect(Some(&test_display)).unwrap();
         let root = obs.setup().roots[screen_num].root;
         let agent_atom = obs
@@ -1911,9 +1858,7 @@ mod tests {
 
     #[test]
     fn startup_without_agent_screen_logs_once_and_leaves_orphaned_agent_seat_untouched() {
-        let xvfb_bin = find_xvfb_binary()
-            .expect("Xvfb binary must be installed (set XVFB_BIN or install /usr/bin/Xvfb)");
-        let (_xvfb, test_display) = spawn_test_xvfb(&xvfb_bin, "1920x1080x24");
+        let (_xvfb, test_display) = spawn_test_xvfb("1920x1080x24");
         let (obs, screen_num) = x11rb::connect(Some(&test_display)).unwrap();
         let root = obs.setup().roots[screen_num].root;
         let agent_atom = obs
@@ -1983,10 +1928,8 @@ mod tests {
     }
 
     #[test]
-    fn dual_screen_simultaneous_gtk3_menus_isolate_grabs_focus_and_input() {
-        let xvfb_bin = find_xvfb_binary()
-            .expect("Xvfb binary must be installed (set XVFB_BIN or install /usr/bin/Xvfb)");
-        let (_xvfb, test_display) = spawn_test_xvfb(&xvfb_bin, "4096x2400x24");
+    fn menus_grabbed_on_both_screens_keep_their_own_pointer_and_keyboard() {
+        let (_xvfb, test_display) = spawn_test_xvfb("4096x2400x24");
         let (user_client, screen_num) = x11rb::connect(Some(&test_display)).unwrap();
         let (agent_client, _) = x11rb::connect(Some(&test_display)).unwrap();
         let root = user_client.setup().roots[screen_num].root;
@@ -2258,5 +2201,133 @@ mod tests {
         let _ = agent_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, agent_kbd);
         let _ = user_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, CORE_MASTER_POINTER_ID);
         let _ = user_client.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, 3u16);
+    }
+
+    /// A display with the agent screen on its root, and a client on it.
+    fn display_with_agent_screen() -> (Xvfb, String, RustConnection, u32) {
+        let (server, display) = spawn_test_xvfb("4096x2400x24");
+        let (conn, screen) = x11rb::connect(Some(&display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let atom = conn.intern_atom(false, AGENT_SCREEN_ATOM).unwrap();
+        let atom = atom.reply().unwrap().atom;
+        let rect = [1928, 1088, 1920, 1080];
+        conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &rect)
+            .unwrap()
+            .check()
+            .unwrap();
+        (server, display, conn, root)
+    }
+
+    /// A mapped window of `conn` that takes button presses.
+    fn clickable(conn: &RustConnection, root: u32, x: i16, y: i16) -> u32 {
+        let window = conn.generate_id().unwrap();
+        let aux = CreateWindowAux::new()
+            .event_mask(EventMask::BUTTON_PRESS)
+            .override_redirect(1);
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            x,
+            y,
+            200,
+            150,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &aux,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(window).unwrap().check().unwrap();
+        window
+    }
+
+    #[test]
+    fn a_click_on_the_window_managers_menu_leaves_the_manager_the_users_pointer() {
+        let (_server, display, manager, root) = display_with_agent_screen();
+        let (program, _) = x11rb::connect(Some(&display)).unwrap();
+        let check = clickable(&manager, root, 0, 0);
+        let atom = manager
+            .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
+            .unwrap();
+        let atom = atom.reply().unwrap().atom;
+        manager
+            .change_property32(PropMode::REPLACE, root, atom, AtomEnum::WINDOW, &[check])
+            .unwrap()
+            .check()
+            .unwrap();
+        let menu = clickable(&manager, root, 2000, 1200);
+        let window = clickable(&program, root, 2400, 1200);
+
+        let agent = CuX11Backend::connect_with_env(Some(&display), None).unwrap();
+        for (x, y) in [(2450.0, 1250.0), (2050.0, 1250.0)] {
+            agent.mouse_move(x, y);
+            agent.button(CuButton::Left, true);
+            agent.button(CuButton::Left, false);
+        }
+        agent.sync().unwrap();
+        let mpx = agent.mpx_devices.get();
+        let pointer_of = |w: u32| {
+            let cookie = manager.xinput_xi_get_client_pointer(w).unwrap();
+            cookie.reply().unwrap().deviceid
+        };
+        assert_eq!(pointer_of(window), mpx.master_ptr_id.unwrap());
+        assert_eq!(pointer_of(menu), CORE_MASTER_POINTER_ID);
+        let focus = manager
+            .xinput_xi_get_focus(mpx.master_kbd_id.unwrap())
+            .unwrap();
+        assert_eq!(focus.reply().unwrap().focus, window);
+        manager.get_input_focus().unwrap().reply().unwrap();
+        let clicked = std::iter::from_fn(|| manager.poll_for_event().unwrap())
+            .any(|e| matches!(e, Event::ButtonPress(e) if e.event == menu));
+        assert!(clicked, "the menu gets the click");
+    }
+
+    #[test]
+    fn the_keymap_is_written_to_the_agents_keyboard_only_where_it_differs() {
+        let (_server, display, listener, _root) = display_with_agent_screen();
+        let act = || {
+            let agent = CuX11Backend::connect_with_env(Some(&display), None).unwrap();
+            agent.mouse_move(2000.0, 1200.0);
+            agent.mpx_devices.get().master_ptr_id.unwrap()
+        };
+        let pointer = act();
+        listener
+            .xinput_xi_set_client_pointer(x11rb::NONE, pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        let told = || {
+            listener.get_input_focus().unwrap().reply().unwrap();
+            std::iter::from_fn(|| listener.poll_for_event().unwrap())
+                .filter(|e| matches!(e, Event::MappingNotify(_)))
+                .count()
+        };
+        told();
+        act();
+        assert_eq!(told(), 0, "the same keymap once more");
+        let french = Command::new("setxkbmap")
+            .args(["-display", &display, "fr"])
+            .status()
+            .expect("setxkbmap on PATH");
+        assert!(french.success());
+        told();
+        act();
+        assert_ne!(told(), 0, "the user's new layout");
+        act();
+        assert_eq!(told(), 0, "and the same one once more");
+    }
+
+    #[test]
+    fn the_hosts_word_on_the_agent_screen_goes_before_the_root_windows_property() {
+        let (_server, _display, conn, root) = display_with_agent_screen();
+        let read = |host| read_agent_screen_rect(host, &conn, root, 4096, 2400);
+        assert_eq!(read(None), Some((1928, 1088, 1920, 1080)));
+        assert_eq!(read(Some(None)), None);
+        let own = (2000, 1100, 1280, 800);
+        assert_eq!(read(Some(Some(own))), Some(own));
+        assert_eq!(read(Some(Some((-1, 0, 1280, 800)))), None);
     }
 }

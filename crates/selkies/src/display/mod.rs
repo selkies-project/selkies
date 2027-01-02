@@ -274,9 +274,12 @@ pub fn active_agent_screen_rect(wayland: bool, host_monitors: bool, remote: bool
     agent_screen_rect().map(|r| (r.x, r.y, r.w, r.h))
 }
 
-/// Update the in-process active agent screen rectangle.
+/// Update the in-process active agent screen rectangle, also the one Computer Use acts on in place of
+/// the root window's property.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn set_agent_screen_rect(rect: Option<Rect>) {
+    #[cfg(target_os = "linux")]
+    pixelflux::x11::computer_use::set_agent_screen_rect(rect);
     *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
         rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
 }

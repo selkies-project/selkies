@@ -268,6 +268,7 @@ pub async fn retire_displays() {
 /// on X11 startup so the output and `_SELKIES_AGENT_SCREEN` exist before any browser resize.
 pub async fn setup_agent_screen() {
     x11::mark_server_agent_screen_authoritative();
+    super::set_agent_screen_rect(None);
     let dims = crate::settings::try_settings().as_deref().and_then(|s| {
         let raw = s.agent_screen().trim();
         let parsed = super::geometry::parse_agent_screen_dims(raw);
