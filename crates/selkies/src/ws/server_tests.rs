@@ -6971,3 +6971,45 @@ async fn a_page_seated_during_the_shutdown_leaves_nothing_behind() {
     assert!(!rig.captures.any_runs());
     assert_eq!(*rig.display.calls.lock(), Vec::<String>::new());
 }
+
+/// A second display stops with a viewer on it that takes nothing: no start or stop of another
+/// capture waits for that viewer.
+#[tokio::test]
+async fn a_viewer_that_stopped_reading_holds_no_capture_back() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    rig.service.st.lock().last_connections.clear();
+    let socket = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, Default::default());
+    let mut viewer =
+        crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
+    let who = crate::ws::handler::Handshake {
+        role: "viewer".into(),
+        ..Default::default()
+    };
+    assert!(viewer.handshake(who).await);
+    let _ = viewer
+        .handle_text(r#"SETTINGS,{"displayId":"display2"}"#)
+        .await;
+    settle().await;
+    let id = socket.client.id;
+    assert_eq!(rig.service.reg.lock().shown_to(id), "display2");
+    socket
+        .client
+        .fire(Frame::Binary(Bytes::from(vec![0u8; 100_000])));
+    settle().await;
+    let hides = tokio::spawn(async move {
+        second.say("STOP_VIDEO").await;
+        second
+    });
+    settle().await;
+    // Under the lock of every start and stop; no display has this name.
+    let other = rig.service.stop_capture_for_display("none");
+    let other = tokio::time::timeout(Duration::from_secs(2), other).await;
+    assert!(other.is_ok(), "a start or stop of a capture waited");
+    let second = hides.await.unwrap();
+    let told = "PIPELINE_RESETTING display2";
+    assert!(second.page.texts().iter().any(|text| text == told));
+}

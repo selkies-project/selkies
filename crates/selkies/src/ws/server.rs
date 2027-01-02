@@ -63,7 +63,7 @@ use crate::stats::{StreamWatch, described_size};
 use crate::webcam::demand::DemandTransport;
 use crate::ws::audio::AudioTargets;
 use crate::ws::client::{
-    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, Liveness, PathKnown, RoundTrip, SendError,
+    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, Liveness, PathKnown, RoundTrip,
     broadcast as broadcast_text,
 };
 use crate::ws::host::{CaptureHandle, DroppedDisplay, Input, KeyFrameCause, WsDeps};
@@ -4053,7 +4053,9 @@ impl WsService {
     /// Reset a display's frame-id state and send `PIPELINE_RESETTING` to every client shown it, its
     /// owner and the viewers that decode the same stream; the primary's to every client but the
     /// viewers shown another display, which take any reset for their own. A stale stamp matched by
-    /// a new id of the same value would manufacture a giant round trip.
+    /// a new id of the same value would manufacture a giant round trip. The message is in each
+    /// page's queue as this returns, ahead of every frame numbered anew, and no page is waited for:
+    /// the caller may hold the lock of every start and stop of a capture.
     pub(crate) async fn reset_frame_ids_and_notify(&self, display_id: &str) {
         let Some(link) = self.link(display_id) else {
             return;
@@ -4077,22 +4079,7 @@ impl WsService {
                 }
             }
         }
-        if display_id == PRIMARY_DISPLAY {
-            self.tell(&clients, &message).await;
-            return;
-        }
-        for client in clients {
-            match client
-                .send_live(Frame::text(message.clone()), "Pipeline reset")
-                .await
-            {
-                Err(SendError::Stalled) => self.discard(&[client.id]),
-                Err(_) => {
-                    warn!(target: "ws", "Could not notify client for '{display_id}' of reset; connection closed.")
-                }
-                Ok(()) => {}
-            }
-        }
+        self.tell(&clients, &message).await;
     }
 
     /// Offer one batch to every target relay, one message per stripe. Runs on the display's own
