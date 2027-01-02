@@ -142,9 +142,10 @@ dbus-daemon, and the `selkies` executable needs only the host's C library and
 ## Coder
 
 A [module](https://github.com/selkies-project/selkies/tree/main/addons/coder)
-adds a desktop app to any workspace that has a desktop installed, with the
-variables of Coder's KasmVNC module, so a template swaps one for the other or
-offers both:
+adds a desktop app to any workspace that has a desktop installed. Its variables
+(`agent_id`, `desktop_environment`, `port`, `order`, `group`, `subdomain`, and
+`share`) have the names they have in the VNC desktop module of Coder's registry,
+so a template swaps one for the other or offers both:
 
 ```tf
 module "selkies" {
@@ -157,10 +158,10 @@ module "selkies" {
 
 Where the workspace has no `selkies session` or no Xvfb, the module installs
 the release's native package, which carries its own Xvfb and PulseAudio and
-takes `sudo` without a password, as the KasmVNC module does; `selkies_version`
-picks the release. Selkies listens on the workspace's loopback addresses without a login
-or TLS of its own, and Coder authenticates and proxies the app, on a subdomain or a
-path (`subdomain = false`). `wayland = true` streams the Wayland backend.
+takes `sudo` without a password; `selkies_version` picks the release. Selkies
+listens on the workspace's loopback addresses without a login or TLS of its own,
+and Coder authenticates and proxies the app, on a subdomain or a path
+(`subdomain = false`). `wayland = true` streams the Wayland backend.
 `coder port-forward <workspace> --tcp 8080:8080` reaches the same session at
 `http://localhost:8080`, which browsers treat as a secure context for the
 clipboard, gamepads, and the microphone.

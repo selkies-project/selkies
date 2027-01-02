@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Install what the workspace lacks of Selkies and an X server, as the KasmVNC
-# module does with passwordless sudo, then leave a desktop session running
-# behind the app's port. Coder authenticates the app and terminates TLS, so
-# Selkies runs on the loopback addresses without a login or TLS of its own.
+# Install what the workspace lacks of Selkies and an X server, with sudo that
+# asks no password, then leave a desktop session running behind the app's port.
+# Coder authenticates the app and terminates TLS, so Selkies runs on the
+# loopback addresses without a login or TLS of its own.
 set -euo pipefail
 
 port=${PORT}

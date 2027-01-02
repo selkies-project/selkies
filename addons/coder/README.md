@@ -9,8 +9,10 @@ tags: [desktop, selkies, webrtc, websocket]
 
 Add a desktop app to a workspace that has a desktop installed: the module starts
 [Selkies](https://github.com/selkies-project/selkies) with the workspace's own
-desktop session, and Coder authenticates and proxies it. Its variables are the
-KasmVNC module's, so a template swaps one for the other or offers both.
+desktop session, and Coder authenticates and proxies it. Its variables
+(`agent_id`, `desktop_environment`, `port`, `order`, `group`, `subdomain`, and
+`share`) have the names they have in the VNC desktop module of Coder's registry,
+so a template swaps one for the other or offers both.
 
 ```tf
 module "selkies" {

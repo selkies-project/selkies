@@ -1,6 +1,7 @@
 # A Coder module: Selkies in any workspace with a desktop installed, as a
-# workspace app Coder authenticates and proxies. Its variables match the
-# KasmVNC module's, so a template swaps one for the other or runs both.
+# workspace app Coder authenticates and proxies. Its variables have the names
+# they have in the VNC desktop module of Coder's registry, so a template swaps
+# one for the other or runs both.
 terraform {
   required_version = ">= 1.0"
   required_providers {
