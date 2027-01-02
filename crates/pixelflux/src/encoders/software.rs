@@ -4497,11 +4497,44 @@ mod qp_bound_sweep {
     #[cfg(feature = "gpl")]
     const DRAG_SCREEN: (usize, usize) = (1920, 1080);
 
-    /// Hand `code` each frame of a screen over which a 960x648 window of text is dragged fast,
-    /// its direction changing every frame, with the blocks that changed, and add up the bytes it
-    /// codes them in, all but the first.
+    /// A drag of up to 96 pixels a frame each way, its direction changing every frame.
     #[cfg(feature = "gpl")]
-    fn dragged_window(mut code: impl FnMut(&[u8], &[Rectangle<i32, Physical>]) -> usize) -> usize {
+    const FAST_DRAG: &[(isize, isize)] = &[
+        (92, 28),
+        (-60, -88),
+        (-96, 20),
+        (30, 92),
+        (94, -24),
+        (-26, -94),
+        (-92, 40),
+        (64, 82),
+        (88, -50),
+        (-90, -34),
+    ];
+
+    /// The same at up to 122 pixels a frame.
+    #[cfg(x264_slice_motion)]
+    const FASTER_DRAG: &[(isize, isize)] = &[
+        (120, 40),
+        (-120, -40),
+        (-110, 60),
+        (110, -60),
+        (122, -30),
+        (-122, 30),
+        (120, -40),
+        (-120, 40),
+        (-110, -60),
+        (110, 60),
+    ];
+
+    /// Hand `code` each frame of a screen over which a 960x648 window of text is dragged by
+    /// `moves`, with the blocks that changed, and add up the bytes it codes them in, all but the
+    /// first.
+    #[cfg(feature = "gpl")]
+    fn dragged_window(
+        moves: &[(isize, isize)],
+        mut code: impl FnMut(&[u8], &[Rectangle<i32, Physical>]) -> usize,
+    ) -> usize {
         use crate::fixtures::{Canvas, changed_blocks, paint_video};
         let (w, h) = DRAG_SCREEN;
         let (window_w, window_h) = (960usize, 648usize);
@@ -4511,19 +4544,7 @@ mod qp_bound_sweep {
         let (mut left, mut top) = (480usize, 216usize);
         let (mut frame, mut previous) = (desktop.clone(), vec![0; w * h * 4]);
         let mut bytes = 0;
-        for (dx, dy) in [
-            (0isize, 0isize),
-            (92, 28),
-            (-60, -88),
-            (-96, 20),
-            (30, 92),
-            (94, -24),
-            (-26, -94),
-            (-92, 40),
-            (64, 82),
-            (88, -50),
-            (-90, -34),
-        ] {
+        for &(dx, dy) in std::iter::once(&(0, 0)).chain(moves) {
             left = left.checked_add_signed(dx).unwrap();
             top = top.checked_add_signed(dy).unwrap();
             frame.copy_from_slice(&desktop);
@@ -4564,7 +4585,7 @@ mod qp_bound_sweep {
                 video_crf: 25,
                 ..Default::default()
             });
-            dragged_window(|frame, changed| {
+            dragged_window(FAST_DRAG, |frame, changed| {
                 pipeline
                     .process_reported(frame, w * 4, changed)
                     .iter()
@@ -4587,14 +4608,14 @@ mod qp_bound_sweep {
     fn x264_finds_a_window_dragged_fast_in_eight_slices_as_in_four() {
         use crate::encoders::session::Planes;
         let (w, h) = DRAG_SCREEN;
-        let coded = |threads: i32| -> usize {
+        let coded = |moves: &[(isize, isize)], threads: i32| -> usize {
             let mut enc = H264EncoderWrapper::new(
                 w as i32, h as i32, 25, false, 60.0, threads, false, 0, 0, 0, 0,
             )
             .expect("x264 init");
             let mut planes = Planes::new(w, h, false, 8);
             let mut id = 0;
-            dragged_window(|frame, _| {
+            dragged_window(moves, |frame, _| {
                 planes
                     .convert(frame, w * 4, false, false, false, 1)
                     .expect("convert");
@@ -4615,11 +4636,14 @@ mod qp_bound_sweep {
                 out.len()
             })
         };
-        let (four, eight) = (coded(4), coded(8));
-        assert!(
-            eight < four,
-            "{eight} bytes in eight slices and {four} in four"
-        );
+        for moves in [FAST_DRAG, FASTER_DRAG] {
+            let (four, eight) = (coded(moves, 4), coded(moves, 8));
+            assert!(
+                eight < four,
+                "{eight} bytes in eight slices and {four} in four, moved by {:?} and on",
+                moves[0]
+            );
+        }
     }
 
     /// A scroll at a constant quality takes the quantizers in eight slices that it takes in four:

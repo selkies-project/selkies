@@ -11,8 +11,8 @@ wedge under the top of each slice is coded as new pixels, and more slices have m
 
 With analyse.b_slice_motion a slice keeps the vector most of its moving macroblocks took so far,
 by majority vote, and offers it to the search of the next ones. While no vector leads by four
-votes, up to four macroblocks a slice that match poorly try every vector within 100 pixels,
-0.2 ms each: about one a frame on a scroll at 5120x2880, and all four of each slice on a moving
+votes, up to four macroblocks a slice that match poorly try every vector within 128 pixels,
+0.3 ms each: about one a frame on a scroll at 5120x2880, and all four of each slice on a moving
 picture that covers the screen.
 
 It is off by default, and a stream then comes out bit for bit the same. At 5120x2880 and CRF 25
@@ -78,7 +78,7 @@ index 96f0f35..b344368 100644
 + * macroblock where those match best. The motion of a window dragged fast that turns is near neither
 + * the last frame's vectors nor the lookahead's, and the hexagon grid steps over the one place its
 + * text matches. */
-+#define SLICE_SEARCH_RANGE 100
++#define SLICE_SEARCH_RANGE 128
 +#define SLICE_SEARCHES 4
 +#define SLICE_SEARCH_GAP 16
 +static NOINLINE void mb_search_slice_motion( x264_t *h, x264_me_t *m, int *p_halfpel_thresh )
