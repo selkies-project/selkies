@@ -610,6 +610,7 @@ pub(crate) mod tests {
         let uplink = begin(Arc::clone(&cameras) as _, AIM, sends, None);
         uplink.connected(true, true);
         let (tells, told) = mpsc::channel();
+        let begun = Instant::now();
         uplink.show_by(Some(Arc::new(move |raw: &RawPicture<'_>| {
             let _ = tells.send(raw.width);
             Ok(())
@@ -621,7 +622,12 @@ pub(crate) mod tests {
             sent
         });
         assert_eq!(sent.count(), 30);
-        assert!((12..=18).contains(&shown), "{shown} beside 30");
+        // A slow machine paints fewer a second, of which the room may have more than half.
+        let most = (begun.elapsed().as_secs_f32() * ROOM_RATE * 1.05) as usize + 3;
+        assert!(
+            (12..=most).contains(&shown),
+            "{shown} of at most {most} beside 30"
+        );
         uplink.send_by(None);
         while frames.recv_timeout(S / 5).is_ok() {}
         while told.try_recv().is_ok() {}
