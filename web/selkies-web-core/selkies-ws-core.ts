@@ -164,7 +164,7 @@ import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
 import { nameStream, titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, isEncoderBackends, codesFullColor, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
@@ -4336,20 +4336,13 @@ let encoderAllowed: string[] | null = null;
 let encoderBackends: EncoderBackends | null = null;
 
 /**
- * Whether a full-color session on `codec` streams 4:4:4 from this server: the `fullcolor` of
- * its backend on the side in effect, the engine's unless `use_cpu` or it has none, and the
- * software encoder's where a VA-API engine lacks the 4:4:4, which it refuses rather than
- * streaming 4:2:0; `null` while the server has not said.
+ * Whether a full-color session on `codec` streams 4:4:4 from this server with
+ * the settings in effect (`codesFullColor`); `null` while the server has not said.
  * @param codec The codec name.
  * @returns
  */
 function serverFullColor(codec: string): boolean | null {
-    const entry = encoderBackends && encoderBackends[codec];
-    if (!entry || !entry.fullcolor) return null;
-    const software = use_cpu || !entry.hardware
-        || (entry.hardware === 'vaapi' && entry.fullcolor.hardware === false && entry.fullcolor.software === true);
-    const answer = entry.fullcolor[software ? 'software' : 'hardware'];
-    return typeof answer === 'boolean' ? answer : null;
+    return codesFullColor(encoderBackends?.[codec], use_cpu);
 }
 /** The codecs this engine refused in this session. */
 const refusedCodecs = new Set();

@@ -117,11 +117,26 @@ export function softwareChoiceAvailable(encoder: string, encoderBackends: Encode
 }
 
 /**
- * Whether a session on an encoder streams 4:4:4, as the server answers it
- * (`Settings::encoder_fullcolor`): full color is on, the codec has a 4:4:4,
- * and the side the session runs on codes it. VA-API and Media Foundation hand
- * a 4:4:4 they lack to the software encoder, where another engine streams
- * 4:2:0. What the backend table does not say reads as 4:4:4.
+ * Whether the server codes a codec's full-color session in 4:4:4, by its own
+ * rule (`Settings::encoder_fullcolor`): what the side the session runs on
+ * answers, the engine's unless software is forced or there is none. VA-API and
+ * Media Foundation hand a 4:4:4 they lack to the software encoder, where
+ * another engine streams 4:2:0.
+ * @param backends The codec's entry of the server's `encoder_backends`.
+ * @param useCpu Whether software encoding is forced.
+ * @returns `null` where the server has not said.
+ */
+export function codesFullColor(backends: CodecBackends | undefined, useCpu: boolean): boolean | null {
+    if (!backends?.fullcolor) return null;
+    const handsOver = (backends.hardware === "vaapi" || backends.hardware === "mediafoundation")
+        && backends.fullcolor.hardware === false && backends.fullcolor.software === true;
+    return backends.fullcolor[useCpu || !backends.hardware || handsOver ? "software" : "hardware"] ?? null;
+}
+
+/**
+ * Whether a session on an encoder streams 4:4:4: full color is on, the codec
+ * has a 4:4:4, and the server codes it (`codesFullColor`). What the backend
+ * table does not say reads as 4:4:4.
  * @param encoder Encoder wire value.
  * @param encoderBackends The server's `encoder_backends` payload entry, keyed by codec name.
  * @param useCpu Whether software encoding is forced.
@@ -129,12 +144,7 @@ export function softwareChoiceAvailable(encoder: string, encoderBackends: Encode
  */
 export function streamsFullColor(encoder: string, encoderBackends: EncoderBackends | undefined, useCpu: boolean, fullColor: boolean): boolean {
     const codec = codecOfEncoder(encoder);
-    if (!fullColor || !codecCarriesFullColor(codec)) return false;
-    const backends = encoderBackends?.[codec];
-    if (!backends?.fullcolor) return true;
-    const handsOver = (backends.hardware === "vaapi" || backends.hardware === "mediafoundation")
-        && backends.fullcolor.hardware === false && backends.fullcolor.software === true;
-    return backends.fullcolor[useCpu || !backends.hardware || handsOver ? "software" : "hardware"] !== false;
+    return fullColor && codecCarriesFullColor(codec) && codesFullColor(encoderBackends?.[codec], useCpu) !== false;
 }
 
 /** The 10-bit stream an encoder would run as. */
