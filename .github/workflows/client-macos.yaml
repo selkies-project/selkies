@@ -12,6 +12,9 @@ name: Native client on macOS
 # job out of time counts as cancelled.
 on:
   workflow_call:
+    secrets:
+      SECURITY_API_TOKEN:
+        required: false
     inputs:
       programs:
         description: Build and start the programs, in place of the lint and the tests

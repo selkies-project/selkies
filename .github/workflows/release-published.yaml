@@ -37,6 +37,12 @@ jobs:
       latest: ${{ steps.release.outputs.latest }}
       pypi: ${{ steps.release.outputs.pypi }}
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Read its tag, kind, and the run's line
         id: release
         env:
@@ -74,6 +80,12 @@ jobs:
       actions: write
     runs-on: ubuntu-latest
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Put the badge where the run decided
         # A pre-release holds no badge, whatever its notes say
         if: needs.read.outputs.prerelease != 'true'
@@ -108,6 +120,13 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts/ci
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -161,6 +180,12 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Take the wheels and the sdist off the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,6 +206,12 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Take the pixelflux wheels off the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -201,6 +232,12 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Take the pcmflux wheels off the release
         env:
           GH_TOKEN: ${{ github.token }}
