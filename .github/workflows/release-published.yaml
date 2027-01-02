@@ -4,8 +4,11 @@ name: Release published
 # a release published with a run's token sends no `release` event; one a
 # maintainer publishes starts it too. The run's `latest` decision rides in the
 # release's notes, as their first line; this applies it, whatever the release
-# was published with, then rebuilds the docs site, which lists the release and
-# aliases `latest` to the release holding the badge. The run's `pypi` decision
+# was published with, to the badge and to the images' `latest` tags, then
+# rebuilds the docs site, which lists the release and aliases `latest` to the
+# release holding the badge. The images move here and not where they are built:
+# whatever keeps a release from being published then leaves `latest` on the last
+# one that was. The run's `pypi` decision
 # rides beside it, and publishes the Selkies wheel and sdist and both native
 # wheel families through trusted publishers registered on each PyPI project for
 # this workflow file and the `pypi` environment.
@@ -91,6 +94,60 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run docs.yaml --repo "${GITHUB_REPOSITORY}" --ref "${{ github.event.repository.default_branch }}"
+
+  images:
+    name: Move the images' latest tags
+    needs: read
+    if: github.repository == 'selkies-project/selkies' && needs.read.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Point the latest tags at the release's images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.read.outputs.tag }}
+          LATEST: ${{ needs.read.outputs.latest }}
+          REGISTRY_NAMESPACE: ghcr.io/selkies-project/selkies
+          # Those of images.yaml
+          FLAVORS: ubuntu26.04 debiantrixie
+          PUSH_RETRY_DELAY: "60"
+        run: |
+          set -e
+          # A release without the run's line follows the badge GitHub gave it
+          if [ -z "${LATEST}" ] && [ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" = "${TAG}" ]; then
+            LATEST=true
+          fi
+          if [ "${LATEST}" != true ]; then
+            echo "the images' latest tags stay where they are"
+            exit 0
+          fi
+          # Each name of the release's, without its version
+          names=("coturn:" "turn-rest:")
+          for image in base desktop; do
+            names+=("${image}:")
+            for flavor in ${FLAVORS}; do names+=("${image}:-${flavor}"); done
+          done
+          # All of them are there before the first tag moves
+          for name in "${names[@]}"; do
+            scripts/ci/retry.sh 3 "${PUSH_RETRY_DELAY}" \
+              docker buildx imagetools inspect "${REGISTRY_NAMESPACE}/${name/:/:${TAG}}" > /dev/null
+          done
+          for name in "${names[@]}"; do
+            scripts/ci/retry.sh 3 "${PUSH_RETRY_DELAY}" docker buildx imagetools create \
+              -t "${REGISTRY_NAMESPACE}/${name/:/:latest}" "${REGISTRY_NAMESPACE}/${name/:/:${TAG}}"
+          done
 
   pypi:
     name: Publish the wheel to PyPI

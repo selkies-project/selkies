@@ -15,12 +15,14 @@ name: Images
 
 # The tags of `base` and `desktop`, each flavor's and, without a suffix, the
 # default flavor's (DEFAULT_FLAVOR below); `coturn` and `turn-rest` have the
-# names without a suffix alone. The Release workflow's `latest` input decides
-# on `latest`: this is its `auto`; `always` and `never` force either.
+# names without a suffix alone.
 #
-#   push to main                 main-<flavor>, main
-#   newest release               <version>-<flavor>, <version>, latest-<flavor>, latest
-#   older release, pre-release   <version>-<flavor>, <version>
+#   push to main   main-<flavor>, main
+#   release        <version>-<flavor>, <version>
+#
+# A release's images get `latest-<flavor>` and `latest` from
+# release-published.yaml once the release is published, where its run's `latest`
+# input says so; a dispatch moves them here where it asks to.
 
 on:
   workflow_dispatch:

@@ -1193,9 +1193,8 @@ fn an_image_has_its_flavors_names_and_the_default_flavor_the_short_ones_too() {
     };
     for (what, prefix, floating, names) in [
         ("a push to main", "main", "true", &["main"][..]),
-        ("the latest release", "2.4.0", "true", &["2.4.0", "latest"]),
-        ("an older release made again", "2.3.1", "false", &["2.3.1"]),
-        ("a pre-release", "2.4.0rc1", "false", &["2.4.0rc1"]),
+        ("a release", "2.4.0", "false", &["2.4.0"]),
+        ("a dispatch for both", "2.4.0", "true", &["2.4.0", "latest"]),
     ] {
         for (flavor, short) in [(default, true), ("another", false)] {
             assert_eq!(
@@ -1208,6 +1207,91 @@ fn an_image_has_its_flavors_names_and_the_default_flavor_the_short_ones_too() {
     assert!(
         images.contains(&format!("flavor: [{default}, ")),
         "the default flavor is one that is published"
+    );
+}
+
+/// What the step that moves the images' `latest` tags has docker do for a published release, with the
+/// run's decision as the notes carry it, the badge GitHub gives, and the one image that is missing.
+fn moved(latest: &str, badge: &str, missing: &str) -> (bool, Vec<String>) {
+    let script = step_script(
+        &workflow("release-published.yaml"),
+        "- name: Point the latest tags at the release's images",
+    )
+    .expect("the step that moves the tags");
+    let work = scratch("moved");
+    std::fs::create_dir_all(work.join("bin")).expect("the scratch directory");
+    for (name, body) in [
+        ("gh", "echo \"$BADGE\""),
+        (
+            "docker",
+            "case \"$*\" in *inspect\\ r/$MISSING) exit 1 ;; *create*) echo \"$*\" >> \"$CALLS\" ;; esac",
+        ),
+    ] {
+        let program = work.join("bin").join(name);
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).expect("a stand-in");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).expect("its mode");
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    let calls = work.join("calls");
+    std::fs::write(&calls, "").expect("the calls");
+    let flavors = workflow("release-published.yaml")
+        .lines()
+        .find_map(|ln| ln.strip_prefix("          FLAVORS: ").map(str::to_owned))
+        .expect("the flavors");
+    let ran = Command::new("bash")
+        .args(["-c", &script])
+        .current_dir(repo())
+        .env("PATH", format!("{}:{path}", work.join("bin").display()))
+        .env("PUSH_RETRY_DELAY", "0")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("REGISTRY_NAMESPACE", "r")
+        .env("FLAVORS", flavors)
+        .env("TAG", "2.4.0")
+        .env("LATEST", latest)
+        .env("BADGE", badge)
+        .env("MISSING", missing)
+        .env("CALLS", &calls)
+        .output()
+        .expect("bash");
+    let calls = std::fs::read_to_string(&calls).expect("the calls");
+    let _ = std::fs::remove_dir_all(&work);
+    let pairs = calls.lines().map(|call| {
+        call.trim_start_matches("buildx imagetools create -t ")
+            .to_owned()
+    });
+    (ran.status.success(), pairs.collect())
+}
+
+/// A release that is not published, for whatever reason, leaves `latest` on the last one that is.
+#[test]
+fn the_images_latest_tags_move_once_the_release_is_published() {
+    assert!(
+        job(&workflow("release.yaml"), "images").contains("\n      floating_tags: false\n"),
+        "a release's own run moves none"
+    );
+    let all = [
+        "r/coturn:latest r/coturn:2.4.0",
+        "r/turn-rest:latest r/turn-rest:2.4.0",
+        "r/base:latest r/base:2.4.0",
+        "r/base:latest-ubuntu26.04 r/base:2.4.0-ubuntu26.04",
+        "r/base:latest-debiantrixie r/base:2.4.0-debiantrixie",
+        "r/desktop:latest r/desktop:2.4.0",
+        "r/desktop:latest-ubuntu26.04 r/desktop:2.4.0-ubuntu26.04",
+        "r/desktop:latest-debiantrixie r/desktop:2.4.0-debiantrixie",
+    ];
+    let all: Vec<String> = all.map(str::to_owned).to_vec();
+    let built = workflow("images.yaml");
+    assert!(built.contains("flavor: [ubuntu26.04, debiantrixie]"));
+    assert_eq!(moved("true", "2.3.1", "none"), (true, all.clone()));
+    assert_eq!(moved("false", "2.4.0", "none"), (true, Vec::new()));
+    assert_eq!(moved("", "2.4.0", "none"), (true, all), "the badge's");
+    assert_eq!(moved("", "2.5.0", "none"), (true, Vec::new()));
+    let missing = "desktop:2.4.0-debiantrixie";
+    assert_eq!(
+        moved("true", "", missing),
+        (false, Vec::new()),
+        "none moves"
     );
 }
 
@@ -1424,7 +1508,14 @@ fn release_jobs_run_where_and_in_the_order_they_should() {
     }
 
     let published = workflow("release-published.yaml");
-    for name in ["read", "latest", "pypi-pcmflux", "pypi-pixelflux", "pypi"] {
+    for name in [
+        "read",
+        "latest",
+        "images",
+        "pypi-pcmflux",
+        "pypi-pixelflux",
+        "pypi",
+    ] {
         checks.check(
             &format!("published {name} is restricted to canonical Selkies"),
             job(&published, name).contains(&restricted),

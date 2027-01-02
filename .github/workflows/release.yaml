@@ -21,8 +21,8 @@ name: Release
 # artifacts, its notes taken from release-notes/<version>.md.
 #
 # The `latest` input decides whether the release is designated as the latest
-# everywhere at once: the floating `latest` image tags and the "Latest" badge of
-# the published release. The newest release is by default, an older one and a
+# everywhere at once: the floating `latest` image tags and the "Latest" badge,
+# neither of which moves before the release is published. The newest release is by default, an older one and a
 # pre-release are not, and a run can force either way. GitHub gives the badge to no release marked as a
 # pre-release, so a designated pre-release is marked as a release. The run's
 # decision is written into the release's notes as a marker, and
@@ -333,7 +333,8 @@ jobs:
     with:
       release: true
       tag_prefix: ${{ needs.check.outputs.version }}
-      floating_tags: ${{ needs.check.outputs.latest == 'true' }}
+      # release-published.yaml moves `latest`, once there is a release it can name
+      floating_tags: false
 
   reference:
     name: Build the Developer Reference
