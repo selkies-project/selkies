@@ -425,11 +425,10 @@ pub fn start(is_wayland: bool) {
             error!(target: "wm", "window manager not started: no DISPLAY");
             return;
         };
-        match selkies_wm::x11::spawn(&display, env.clone(), control.clone()) {
+        let seat_off = pixelflux::x11::computer_use::agent_seat_off();
+        let agent_screen = agent_screen_with_seat(initial_agent_rect, seat_off);
+        match selkies_wm::x11::spawn_hosted(&display, env.clone(), control.clone(), agent_screen) {
             Ok(handle) => {
-                let seat_off = pixelflux::x11::computer_use::agent_seat_off();
-                let rect = agent_screen_with_seat(initial_agent_rect, seat_off);
-                let _ = handle.remote().set_agent_screen(rect);
                 info!(target: "wm", "window manager on {display}{}", mode_words(&control));
                 let known = env.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 publish_session_env(&known);

@@ -1156,6 +1156,20 @@ fn two_seat_mpx_isolation_and_handover_work_on_xvfb() {
 
 /// The manager on `display`, running.
 fn spawn_manager(display: &str, client: &TestClient) -> selkies_wm::x11::ManagerHandle {
+    started(display, client, |env, control| {
+        selkies_wm::x11::spawn(display, env, control)
+    })
+}
+
+/// The manager `spawn` makes for `display`, once it runs.
+fn started(
+    display: &str,
+    client: &TestClient,
+    spawn: impl FnOnce(
+        Arc<Mutex<SessionEnv>>,
+        Arc<SessionControl>,
+    ) -> Result<selkies_wm::x11::ManagerHandle, String>,
+) -> selkies_wm::x11::ManagerHandle {
     let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(display))));
     let control = SessionControl::new(SessionPolicy {
         desktop: false,
@@ -1167,7 +1181,7 @@ fn spawn_manager(display: &str, client: &TestClient) -> selkies_wm::x11::Manager
         shell: String::new(),
         wm: Policy::default(),
     });
-    let manager = selkies_wm::x11::spawn(display, env, control).expect("spawn wm");
+    let manager = spawn(env, control).expect("spawn wm");
     assert!(
         client.until(Duration::from_secs(5), |c| {
             c.conn
@@ -1710,22 +1724,26 @@ fn a_key_bind_the_agent_presses_leaves_the_users_window() {
     let (user_win, agent_client, agent_win) = two_windows(&client, &display, agent_kbd);
     let agent = AgentInput::new(&display, &client, agent_ptr);
     let (ax, ay, _, _) = client.root_origin(agent_win);
-    agent.motion(ax + 100, ay + 100);
     let _ = client.pump();
     let alt = client.keycode_for_keysym(0xffe9);
     let f4 = client.keycode_for_keysym(0xffc1);
-    agent.key(alt, true);
-    agent.key(f4, true);
-    agent.key(f4, false);
-    agent.key(alt, false);
-    client.settle();
-    let _ = agent_client.pump();
-    let list = client.client_list();
-    assert!(
-        list.contains(&user_win),
-        "the agent's Alt+F4 closed the user's window (agent's there: {})",
-        list.contains(&agent_win)
-    );
+    client.user_input(xproto::MOTION_NOTIFY_EVENT, 0, 900, 1400);
+    // On its own screen, then where a drag that ends on the user's screen leaves its pointer.
+    for (x, y) in [(ax + 100, ay + 100), (700, 1500)] {
+        agent.motion(x, y);
+        agent.key(alt, true);
+        agent.key(f4, true);
+        agent.key(f4, false);
+        agent.key(alt, false);
+        client.settle();
+        let _ = agent_client.pump();
+        let list = client.client_list();
+        assert!(
+            list.contains(&user_win),
+            "the agent's Alt+F4 at {x},{y} closed the user's window (agent's there: {})",
+            list.contains(&agent_win)
+        );
+    }
     manager.stop();
 }
 
@@ -1922,5 +1940,31 @@ fn a_seat_left_behind_gives_its_programs_back_where_there_is_no_agent_screen() {
     assert!(client.until(Duration::from_secs(3), |c| {
         c.client_list().contains(&left) && c.client_pointer(left) == Some((true, 2))
     }));
+    manager.stop();
+}
+
+/// A server that has none, or that turned the seat off, says so before the manager looks.
+#[test]
+fn a_host_without_an_agent_screen_is_heard_before_the_root_windows_property() {
+    let Some((_server, display)) = start_xvfb() else {
+        panic!("Xvfb is needed for this test");
+    };
+    let client = TestClient::connect(&display);
+    let rect = [1928u32, 1088, 1920, 1080];
+    let atom = client.atoms._SELKIES_AGENT_SCREEN;
+    client
+        .conn
+        .change_property32(PropMode::REPLACE, client.root, atom, AtomEnum::CARDINAL, &rect)
+        .unwrap()
+        .check()
+        .unwrap();
+    let manager = started(&display, &client, |env, control| {
+        selkies_wm::x11::spawn_hosted(&display, env, control, None)
+    });
+    let window = client.create_window("There", Some((2100, 1200)), 400, 300, Some(1001), None);
+    client.map_window(window);
+    assert!(client.until(Duration::from_secs(3), |c| c.active_window() == Some(window)));
+    assert!(client.agent_windows().is_empty());
+    assert!(client.mpx_devices().agent_ptr.is_none(), "a seat was made");
     manager.stop();
 }

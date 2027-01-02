@@ -534,7 +534,19 @@ pub fn spawn(
     env: Arc<Mutex<SessionEnv>>,
     control: Arc<SessionControl>,
 ) -> Result<ManagerHandle, String> {
-    spawn_inner(display, env, control, None)
+    spawn_inner(display, env, control, None, None)
+}
+
+/// [`spawn`] for a server that makes the agent screen itself: `agent_screen` is its pixel
+/// rectangle, or none, and the root window's property, which any program can write and which
+/// stands also while the agent's seat is turned off, is never read.
+pub fn spawn_hosted(
+    display: &str,
+    env: Arc<Mutex<SessionEnv>>,
+    control: Arc<SessionControl>,
+    agent_screen: Option<Rect>,
+) -> Result<ManagerHandle, String> {
+    spawn_inner(display, env, control, None, Some(agent_screen))
 }
 
 /// Start the manager on `display` with an explicit configuration (isolated from host config files).
@@ -544,7 +556,7 @@ pub fn spawn_with_config(
     control: Arc<SessionControl>,
     config: crate::config::Config,
 ) -> Result<ManagerHandle, String> {
-    spawn_inner(display, env, control, Some(config))
+    spawn_inner(display, env, control, Some(config), None)
 }
 
 fn spawn_inner(
@@ -552,11 +564,15 @@ fn spawn_inner(
     env: Arc<Mutex<SessionEnv>>,
     control: Arc<SessionControl>,
     config: Option<crate::config::Config>,
+    hosted: Option<Option<Rect>>,
 ) -> Result<ManagerHandle, String> {
     let running = Arc::new(AtomicBool::new(true));
     let mut manager =
         Manager::connect_with_config(display, env.clone(), control.clone(), running.clone(), config)?;
     manager.shell = Some(ShellSupervisor::new(env, control));
+    if let Some(rect) = hosted {
+        manager.in_process_agent_screen = Some(manager.within_root(rect));
+    }
     let (sender, receiver) = mpsc::channel();
     let (wake, woken) = UnixStream::pair().map_err(|e| e.to_string())?;
     woken.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -1187,12 +1203,16 @@ impl Manager {
         )
     }
 
+    /// An agent screen's rectangle, none where the root window does not hold it.
+    fn within_root(&self, rect: Option<Rect>) -> Option<Rect> {
+        let (root_w, root_h) = self.root_pixel_size();
+        rect.and_then(|r| validate_agent_screen_rect(r, root_w, root_h))
+    }
+
     /// Accept an in-process agent-screen pixel rectangle update from `selkies` (`None` disables
     /// the agent screen and prevents untrusted root `_SELKIES_AGENT_SCREEN` spoofing).
     fn set_in_process_agent_screen(&mut self, rect: Option<Rect>) {
-        let (root_w, root_h) = self.root_pixel_size();
-        let validated = rect.and_then(|r| validate_agent_screen_rect(r, root_w, root_h));
-        self.in_process_agent_screen = Some(validated);
+        self.in_process_agent_screen = Some(self.within_root(rect));
         let prev = self.agent_screen_px;
         self.refresh_agent_screen();
         if prev != self.agent_screen_px {
@@ -1692,12 +1712,24 @@ impl Manager {
         (seat, agent_win, under)
     }
 
-    /// Whether a key event is from the agent's keyboard.
+    /// Whether a key event is from the agent's keyboard: one pressed with the pointer on its screen,
+    /// or where the agent's pointer is and the user's is not, as after a drag of the agent that
+    /// ended on the user's screen. Only the key binds come here, so the question is rare.
     fn is_agent_key(&self, e: &xproto::KeyPressEvent) -> bool {
-        self.agent_master_kbd.is_some()
-            && self
-                .agent_screen_px
-                .is_some_and(|r| r.contains(i32::from(e.root_x), i32::from(e.root_y)))
+        let (Some(screen), Some(agent_ptr), Some(_)) =
+            (self.agent_screen_px, self.agent_master_ptr, self.agent_master_kbd)
+        else {
+            return false;
+        };
+        let at = (i32::from(e.root_x), i32::from(e.root_y));
+        let is_there = |pointer: u16| {
+            self.conn
+                .xinput_xi_query_pointer(self.root, pointer)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|p| (p.root_x >> 16, p.root_y >> 16) == at)
+        };
+        screen.contains(at.0, at.1) || (is_there(agent_ptr) && !is_there(self.core_master_ptr))
     }
 
     fn dispatch_for_seat(
