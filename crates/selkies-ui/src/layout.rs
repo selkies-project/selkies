@@ -331,6 +331,10 @@ pub(crate) fn listed(text: &str, size: f32, width: f32) -> impl Iterator<Item = 
     })
 }
 
+/// How many lines of what somebody wrote are shown at most: as many as the longest one takes in a
+/// narrow window.
+pub const MOST_SAID: usize = 40;
+
 /// Places nodes of one look.
 pub struct Flow<'a> {
     /// The look they are placed in.
@@ -991,6 +995,8 @@ impl<'a> Flow<'a> {
                     look.px(if look.touch { 60.0 } else { 48.0 })
                 }
             }
+            What::Said { from, answers, .. } => self.said(&node.name, from, answers, width),
+            What::Face { .. } => width * 0.75,
             What::Status { .. } => {
                 let below = node.children.iter().filter(|child| !is_beside(child));
                 let below: Vec<Node> = below.cloned().collect();
@@ -1014,6 +1020,19 @@ impl<'a> Flow<'a> {
             }
             What::Code { .. } => width.min(look.px(240.0)),
         }
+    }
+
+    /// How tall a line somebody wrote is: its author, the line it answers, and its words.
+    fn said(&self, text: &str, from: &str, answers: &str, width: f32) -> f32 {
+        let (look, body, small) = (self.look, self.look.body(), self.look.small());
+        if from.is_empty() {
+            let own = lines(Face::Regular, small, text, width, 3).len();
+            return own as f32 * small * 1.4 + look.px(4.0);
+        }
+        let inner = width - look.px(20.0);
+        let own = lines(Face::Regular, body, text, inner, MOST_SAID).len() as f32 * body * 1.4;
+        let over = if answers.is_empty() { 1.0 } else { 2.0 };
+        own + over * small * 1.5 + look.px(15.0)
     }
 
     /// How wide the words of a notice are, beside what stands at the end of its first line.

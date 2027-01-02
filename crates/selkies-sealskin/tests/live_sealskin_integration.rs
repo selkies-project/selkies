@@ -27,6 +27,7 @@ use selkies_client_core::transport::NativeTransport as _;
 use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{MemoryPinStore, TlsPinStore as _, TlsPolicy, TransportEvent};
 use selkies_sealskin::homes::{Home, own_home};
+use selkies_sealskin::room::{Permission, RoomLink, enter};
 use selkies_sealskin::{
     ApplicationKey, LaunchFileRequest, LaunchRequest, LaunchSimpleRequest, ParsedKeyFile,
     SealSkinClient, SealSkinError, ServerProfile,
@@ -281,9 +282,12 @@ async fn live_sealskin_room_among_the_sessions_shows_its_picture() {
     for room in rooms {
         let handoff = client.session_handoff(room, None);
         let config = client.prepare_session_config(&handoff).await;
-        let mut config = config.expect("where it is");
-        config.read_address();
-        let stream = WsTransport::connect(config).await;
+        let config = config.expect("where it is");
+        let link = RoomLink::parse(&config.endpoint).expect("the link of a room");
+        let ticket = enter(&link, &config.tls_policy, config.reach).await;
+        let ticket = ticket.expect("its owner is let in");
+        assert_eq!(ticket.permission, Permission::Controller);
+        let stream = WsTransport::connect(ticket.stream()).await;
         let stream = stream.expect("the stream of the room");
         let picture = async {
             while let Some(event) = stream.recv_event().await {

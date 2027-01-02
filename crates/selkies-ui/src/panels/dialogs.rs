@@ -11,6 +11,7 @@ use serde_json::json;
 use super::{Make, View};
 use crate::contract::UiCommand;
 use crate::icons::ui as icon;
+use crate::room::NAME;
 use crate::state::{
     AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, LinkAsk, ModalKind, UiState,
 };
@@ -267,6 +268,9 @@ fn link(make: &Make<'_>, asked: &LinkAsk) -> Dialog {
             value: json!(word),
         })
     };
+    if asked.room {
+        return door(make, asked, answer);
+    }
     let mut body = vec![
         Node::text("link:address", clean(&asked.address), Prose::Heading),
         Node::text("link:says", make.t.t("link.says"), Prose::Body),
@@ -303,6 +307,46 @@ fn link(make: &Make<'_>, asked: &LinkAsk) -> Dialog {
             .with_tone(Tone::Primary)
             .sharing(120.0),
             Node::button("link:open", make.words("hub.connect"), answer("open")).sharing(180.0),
+        ],
+    }
+}
+
+/// Whether to go into a room, and under what name.
+fn door(make: &Make<'_>, asked: &LinkAsk, answer: impl Fn(&str) -> Act) -> Dialog {
+    let asks = make.t.t("room.name");
+    let name = make.s.text(NAME);
+    let named = !name.trim().is_empty();
+    // A key that is pressed in the field is meant for it.
+    let enter = if named { answer("open") } else { Act::None };
+    let mut body = vec![Node::text(
+        "link:address",
+        clean(&asked.address),
+        Prose::Heading,
+    )];
+    if !asked.typed {
+        body.push(Node::text("link:says", make.t.t("link.says"), Prose::Body));
+    }
+    body.extend([
+        Node::text("link:room", make.t.t("room.joinSays"), Prose::Body),
+        Node::field(NAME, asks, name, enter),
+    ]);
+    Dialog {
+        title: make.words("room.joinTitle"),
+        size: [480.0, 480.0],
+        fill_height: false,
+        head: Vec::new(),
+        body,
+        foot: vec![
+            Node::button(
+                "link:cancel",
+                make.words("fileDialog.cancel"),
+                answer("cancel"),
+            )
+            .sharing(120.0),
+            Node::button("link:open", make.words("room.join"), answer("open"))
+                .with_tone(Tone::Primary)
+                .disabled_if(!named)
+                .sharing(180.0),
         ],
     }
 }

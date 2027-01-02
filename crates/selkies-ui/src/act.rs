@@ -14,6 +14,7 @@ use crate::contract::{
 };
 use crate::field::CLIPBOARD_BOX;
 use crate::panels::hub::typed_host;
+use crate::room::{LINE, NAME};
 use crate::state::{HubTab, LaunchProgress, ModalKind, StatsOverlayMode, UiState};
 use crate::tree::{Act, Node, What};
 
@@ -186,6 +187,38 @@ pub fn open_interface(state: &mut UiState, open: bool) -> Vec<UiCommand> {
     };
     state.snapshot.input_ownership = owner;
     vec![UiCommand::SetInputOwnership(owner)]
+}
+
+/// Opens the interface on the room, whose lines are read by that.
+pub fn open_room(state: &mut UiState) -> Vec<UiCommand> {
+    if state.room.is_none() {
+        return Vec::new();
+    }
+    state.active_tab = crate::panels::View::Room.place();
+    if state.active_shell == UiShellId::Classic {
+        state.open_sections.insert("room".to_owned());
+        state.motion.set_section_target("room", true);
+    }
+    open_interface(state, true)
+}
+
+/// Uses one of the controls of the room.
+fn in_room(name: &str, state: &mut UiState) -> Vec<UiCommand> {
+    if name == "open" {
+        return open_room(state);
+    }
+    let (line, own) = (state.text(LINE).to_owned(), state.text(NAME).to_owned());
+    let Some(room) = state.room.as_deref_mut() else {
+        return Vec::new();
+    };
+    let (ask, written) = room.act(name, &line, &own);
+    if let Some(field) = written {
+        state.set_text(field, "");
+    }
+    if name.starts_with("answer:") && name != "answer:none" {
+        state.edit(LINE);
+    }
+    ask.map(UiCommand::Room).into_iter().collect()
 }
 
 /// Closes every dialog, list, and question.
@@ -666,6 +699,9 @@ fn named_with(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand>
         };
         state.motion.set_section_target(section, now_open);
         return Vec::new();
+    }
+    if let Some(rest) = after("room:") {
+        return in_room(rest, state);
     }
     if let Some(at) = after("tab:").and_then(|at| at.parse().ok()) {
         state.active_tab = at;

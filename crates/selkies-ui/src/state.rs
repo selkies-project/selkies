@@ -27,6 +27,7 @@ use crate::field::CLIPBOARD_BOX;
 use crate::i18n::{Locale, Translator};
 use crate::playable::Playable;
 use crate::presets::PresetCatalog;
+use crate::room::{Room, RoomPerson};
 use crate::settings::{ServerSettingState, SettingsStore};
 
 /// Fixed ring-buffer sample capacity (10 minutes at 1 Hz) for [`TelemetryHistory`].
@@ -1027,6 +1028,10 @@ pub struct LinkAsk {
     pub starts: Option<String>,
     /// The page it has that application open, or the one its user picks where it names none.
     pub opens: Option<String>,
+    /// Whether it leads into a room, which its user gives a name to be known by there.
+    pub room: bool,
+    /// Whether its user gave the address, rather than another program.
+    pub typed: bool,
 }
 
 /// Text an input method has not finished, over the session's field it is written in.
@@ -2298,6 +2303,9 @@ pub struct UiState {
     /// The stream's figures as a page has them, or `None` in a native program, which has its own.
     #[serde(default)]
     pub told: Option<PageFigures>,
+    /// The room around the session, where there is one.
+    #[serde(skip)]
+    pub room: Option<Box<Room>>,
     /// Position and drag tracking for the shell activator handle.
     #[serde(default)]
     pub activator: ActivatorState,
@@ -2449,6 +2457,7 @@ impl UiState {
             covered: false,
             more_contrast: false,
             less_glass: false,
+            room: None,
             activator: ActivatorState::default(),
             stats_overlay: StatsOverlayState::default(),
             stream_info: StreamPipelineInfo::default(),
@@ -2707,6 +2716,77 @@ impl UiState {
             self.hub_images.pending_uploads.push(tex_id);
         }
         tex_id
+    }
+
+    /// Shows a picture of straight RGBA `pixels` for the camera of `who` in the room, in the texture
+    /// of the one before.
+    pub fn set_room_face(&mut self, who: &str, width: u32, height: u32, pixels: Vec<u8>) {
+        let images = &mut self.hub_images;
+        let Some(room) = self.room.as_deref_mut() else {
+            return;
+        };
+        let Some(person) = room.people.iter_mut().find(|person| person.token == who) else {
+            return;
+        };
+        let texture = person.face.map_or_else(
+            || {
+                let assigned = images.next_tex_id.max(HUB_IMAGE_TEX_ID_BASE);
+                images.next_tex_id = assigned.saturating_add(1);
+                assigned
+            },
+            |(texture, _)| texture,
+        );
+        person.face = Some((texture, [width, height]));
+        images.textures.insert(
+            texture,
+            UploadedIcon {
+                width,
+                height,
+                rgba: pixels,
+                uploaded_epoch: 0,
+            },
+        );
+        if !images.pending_uploads.contains(&texture) {
+            images.pending_uploads.push(texture);
+        }
+    }
+
+    /// Takes the people of the room as they are now; whose camera is off or who is gone has no picture
+    /// any more.
+    pub fn set_room_people(&mut self, people: Vec<RoomPerson>) {
+        let Some(room) = self.room.as_deref_mut() else {
+            return;
+        };
+        let before = std::mem::replace(&mut room.people, people);
+        for old in before {
+            let now = room
+                .people
+                .iter_mut()
+                .find(|person| person.token == old.token);
+            match (now, old.face) {
+                (Some(now), face) if now.camera => (now.face, now.speaks) = (face, old.speaks),
+                (now, face) => {
+                    if let Some(now) = now {
+                        now.speaks = old.speaks && now.mic;
+                    }
+                    let Some((texture, _)) = face else {
+                        continue;
+                    };
+                    self.hub_images.textures.remove(&texture);
+                    self.hub_images.pending_uploads.retain(|&id| id != texture);
+                    self.hub_images.pending_releases.push(texture);
+                }
+            }
+        }
+    }
+
+    /// Forgets the room, with the pictures of everybody in it.
+    pub fn leave_room(&mut self) {
+        self.set_room_people(Vec::new());
+        self.room = None;
+        for field in [crate::room::LINE, crate::room::NAME] {
+            self.set_text(field, "");
+        }
     }
 
     /// Removes the cached desktop preview texture for `session_id` and schedules GPU release.

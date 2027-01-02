@@ -683,6 +683,69 @@ pub enum UiCommand {
     WindowStartDrag,
     /// Triggers a manual refresh of the SealSkin catalog, running sessions, and screenshots.
     HubRefresh,
+    /// Does something in the room around the session.
+    Room(RoomAsk),
+}
+
+/// What is asked of a room. Who is meant is named by the token the room knows them by.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomAsk {
+    /// Shows the room.
+    Show,
+    /// Gives the user another name there.
+    Name(String),
+    /// Says something in the chat.
+    Say {
+        /// What.
+        text: String,
+        /// The line it answers.
+        answers: Option<String>,
+    },
+    /// Turns the user's camera on or off for the room.
+    Camera(bool),
+    /// Turns the user's microphone on or off for the room.
+    Microphone(bool),
+    /// Has somebody not be heard here, or be heard again.
+    Mute {
+        /// Whom.
+        who: String,
+        /// Whether they are off.
+        off: bool,
+    },
+    /// Has somebody's camera not be seen here, or be seen again.
+    Hide {
+        /// Whose.
+        who: String,
+        /// Whether it is off.
+        off: bool,
+    },
+    /// Shows or hides the cameras over the stream.
+    ShowFaces(bool),
+    /// Gives somebody a gamepad, or takes it back from whoever has it.
+    Pad {
+        /// Which, from 1 on.
+        pad: u8,
+        /// To whom.
+        to: Option<String>,
+    },
+    /// Gives somebody the mouse and the keyboard, or takes them back.
+    GiveInput(Option<String>),
+    /// Has the room hear one person alone, or everybody.
+    Speaker(Option<String>),
+    /// Keeps the stream at the size of this window, whoever holds the input.
+    KeepSize(bool),
+    /// Puts a link to the room on this device's clipboard.
+    CopyInvite {
+        /// Whether who comes by it takes part, or watches.
+        takes_part: bool,
+    },
+    /// Has the room see another application.
+    SwitchApp(String),
+    /// Stops one the room does not see.
+    StopApp(String),
+    /// Starts one anew.
+    RestartApp(String),
 }
 
 /// Signed integer rectangle in logical remote-desktop coordinates.
@@ -948,6 +1011,12 @@ mod tests {
             UiCommand::WindowClose,
             UiCommand::WindowStartDrag,
             UiCommand::HubRefresh,
+            UiCommand::Room(RoomAsk::Show),
+            UiCommand::Room(RoomAsk::Say {
+                text: "hello".to_string(),
+                answers: None,
+            }),
+            UiCommand::Room(RoomAsk::GiveInput(Some("p-1".to_string()))),
         ];
         for cmd in commands {
             let json = serde_json::to_string(&cmd).expect("serialize command");

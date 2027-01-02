@@ -26,5 +26,6 @@ pub use door::{DoorError, RoomLink, Ticket, enter};
 pub use media::{Kind, Packet, PublicId};
 pub use wire::{Outbox, RoomHandle, RoomSays, open};
 pub use words::{
-    Ask, ChatLine, Heard, Permission, Person, PersonSize, RoomApp, RoomState, Rules, SLOTS,
+    Ask, ChatLine, Heard, LONGEST_NAME, Permission, Person, PersonSize, RoomApp, RoomState, Rules,
+    SLOTS,
 };

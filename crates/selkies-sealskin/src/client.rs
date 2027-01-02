@@ -49,6 +49,7 @@ use crate::e2ee::{
     MemoryE2eePinStore, PendingHandshake,
 };
 use crate::error::{Result, SealSkinError};
+use crate::room::RoomLink;
 use crate::session_origin::{SessionHandoff, session_host};
 
 /// Header carrying the active E2EE v2 session identifier on Key-File API requests.
@@ -573,23 +574,22 @@ impl SealSkinClient {
     /// SealSkin's reverse proxy routes requests carrying `?access_token=...` to the initial-auth
     /// redirect handler (which sets `sealskin_session_<id>=<token>` via `Set-Cookie`), whereas
     /// subsequent HTTP/WebSocket traffic under `/<session_id>/...` authenticates via that cookie.
+    ///
+    /// A session that is a room is handed over as the room's link, by which [`crate::room::enter`] goes in.
     pub async fn prepare_session_config(
         &self,
         handoff: &SessionHandoff,
     ) -> Result<selkies_client_core::ClientConfig> {
         let mut cfg = handoff.to_client_config()?;
         cfg.reach = Reach::of(*self.answered_from.lock());
+        if let Some(room) = RoomLink::parse(&cfg.endpoint) {
+            // What signs in to its stream is had at its door.
+            cfg.endpoint = room.to_url();
+            return Ok(cfg);
+        }
         let Ok(mut parsed) = Url::parse(&cfg.endpoint) else {
             return Ok(cfg);
         };
-        if let Some((session, token)) = room_of(&parsed) {
-            cfg.cookie = format!("collab_token_{session}={token}");
-            parsed.set_path(&format!("/{session}/"));
-            parsed.set_query(None);
-            cfg.endpoint = parsed.into();
-            cfg.auth = selkies_client_core::AuthConfig::Token { token };
-            return Ok(cfg);
-        }
         let has_access_token = parsed.query_pairs().any(|(k, _)| k == "access_token");
         if !has_access_token {
             return Ok(cfg);
@@ -1592,21 +1592,6 @@ fn decode_screenshot_payload(raw: Bytes) -> Result<Bytes> {
     Ok(Bytes::from(decoded))
 }
 
-/// The session and the token of an address that is a room's (`/room/<session>?token=...`), which is what
-/// SealSkin names where others take part in a session. The page at that address is for a browser. The
-/// stream is where any session has its own, and two ask for that token there: SealSkin's proxy, in a
-/// cookie, and the session's server behind it.
-fn room_of(url: &Url) -> Option<(String, String)> {
-    let session = url.path().strip_prefix("/room/")?.trim_end_matches('/');
-    let token = url.query_pairs().find(|(name, _)| name == "token")?.1;
-    let fits = |text: &str, also: &[u8]| {
-        let is = |b: u8| b.is_ascii_alphanumeric() || also.contains(&b);
-        !text.is_empty() && text.bytes().all(is)
-    };
-    (fits(session, b"-") && fits(&token, b"-_"))
-        .then(|| (session.to_ascii_lowercase(), token.into_owned()))
-}
-
 /// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
 fn body_snippet(body: &[u8]) -> String {
     let slice = &body[..body.len().min(256)];
@@ -1685,42 +1670,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_room_is_handed_over_as_the_stream_it_is_around() {
+    async fn a_room_is_handed_over_as_its_link() {
         let profile = ServerProfile::new("seal", "https://seal.example:8443");
         let client = SealSkinClient::new(profile).expect("a client");
         let room = "0c000000-0000-4000-8000-00000000000a";
-        let mut info = SessionInfo {
+        let link = format!("/room/{room}?token=the-hosts_0wn");
+        let info = SessionInfo {
             session_id: room.to_owned(),
-            url: Some(format!("/room/{room}?token=the-hosts_0wn")),
+            url: Some(link.clone()),
             ..SessionInfo::default()
         };
         let handoff = client.session_handoff(&info, None);
         let config = client.prepare_session_config(&handoff).await;
         let config = config.expect("where it is");
-        assert_eq!(
-            config.endpoint,
-            format!("https://seal.example:8443/{room}/")
-        );
-        let token = "the-hosts_0wn".to_owned();
-        assert_eq!(config.cookies(), format!("collab_token_{room}={token}"));
-        assert_eq!(
-            config.auth,
-            selkies_client_core::AuthConfig::Token { token }
-        );
-
-        for other in [
-            format!("/room/{room}"),
-            format!("/room/{room}?token=a;b=c"),
-            format!("/room/{room}/x?token=abc"),
-            format!("/{room}/?token=abc"),
-        ] {
-            info.url = Some(other.clone());
-            let handoff = client.session_handoff(&info, None);
-            let config = client.prepare_session_config(&handoff).await;
-            let config = config.expect("where it is");
-            assert!(config.cookies().is_empty(), "{other}");
-            assert!(config.endpoint.ends_with(&other), "{}", config.endpoint);
-        }
+        assert_eq!(config.endpoint, format!("https://seal.example:8443{link}"));
     }
 
     #[test]

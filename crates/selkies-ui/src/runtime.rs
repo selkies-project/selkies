@@ -222,6 +222,7 @@ impl SelkiesUi {
     /// which layer has the focus.
     pub fn rebuild(&mut self) {
         self.state.show_size();
+        self.read_the_room();
         self.look = Look::new(&self.state, &self.metrics);
         font::set_base_direction(self.state.locale.is_rtl());
         let scrolls = &self.scrolls;
@@ -247,6 +248,20 @@ impl SelkiesUi {
             self.state.open_list.clear();
         }
         self.settle_layers();
+    }
+
+    /// Counts the lines of the room's chat as read while they are on the screen.
+    fn read_the_room(&mut self) {
+        let state = &mut self.state;
+        let shown = state.dashboard_open
+            && if state.active_shell == UiShellId::Classic {
+                state.open_sections.contains("room")
+            } else {
+                View::current(state) == View::Room
+            };
+        if let Some(room) = state.room.as_deref_mut().filter(|_| shown) {
+            room.unread = 0;
+        }
     }
 
     /// The name of the layer in front, or an empty one where nothing covers the interface.
@@ -329,6 +344,14 @@ impl SelkiesUi {
         } else if front.starts_with("certificate:") {
             // What a key pressed for something else may do is to leave it untrusted.
             first(&|item: &Placed| item.node.id == "certificate:cancel")
+        } else if front.starts_with("link:")
+            && self
+                .state
+                .link
+                .as_ref()
+                .is_some_and(|link| link.room && link.typed)
+        {
+            first(&field).or_else(|| first(&body))
         } else if front.starts_with("link:") {
             // The same goes for a link nobody here asked for.
             first(&|item: &Placed| item.node.id == "link:cancel")

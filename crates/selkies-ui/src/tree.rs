@@ -24,18 +24,23 @@ pub const LONGEST_TEXT: usize = 400;
 /// A server's text as it may be shown: one line, without control characters or the marks that
 /// reorder the text around them, and no longer than [`LONGEST_TEXT`].
 pub fn clean(text: &str) -> String {
+    clean_to(text, LONGEST_TEXT)
+}
+
+/// [`clean`] for a text that may be `longest` characters long.
+pub fn clean_to(text: &str, longest: usize) -> String {
     let mut out: String = text
         .chars()
         // Where nothing of it shows, no more is looked through with every frame.
-        .take(LONGEST_TEXT * 4)
+        .take(longest * 4)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .filter(|&c| {
             !c.is_control()
                 && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-        .take(LONGEST_TEXT + 1)
+        .take(longest + 1)
         .collect();
-    if out.chars().count() > LONGEST_TEXT {
+    if out.chars().count() > longest {
         out.pop();
         out.pop();
         out.push('\u{2026}');
@@ -318,6 +323,24 @@ pub enum What {
         /// Whether it is laid out as a card with the picture above rather than as a row.
         tile: bool,
     },
+    /// A line that somebody wrote, by its name; its children, if any, stand under it.
+    Said {
+        /// Who wrote it, or nothing for what nobody did.
+        from: String,
+        /// The line it answers, in short.
+        answers: String,
+        /// Whether its user wrote it.
+        own: bool,
+    },
+    /// Somebody, by their name: the picture of their camera, or the first letter of the name.
+    Face {
+        /// The picture.
+        picture: Picture,
+        /// Glyphs of [`crate::icons::ui`] for what they have or have not.
+        marks: Vec<&'static str>,
+        /// Whether they speak.
+        speaks: bool,
+    },
     /// Something that happened; its children are what can be done about it.
     Status {
         /// Good, bad, or neither.
@@ -592,7 +615,10 @@ impl Node {
                 | What::Tab { .. }
                 | What::Handle { .. }
                 | What::Field { .. }
-        ) || (matches!(self.what, What::Item { .. }) && self.act != Act::None)
+        ) || (matches!(
+            self.what,
+            What::Item { .. } | What::Said { .. } | What::Face { .. }
+        ) && self.act != Act::None)
     }
 
     /// The first node of the tree with this id.

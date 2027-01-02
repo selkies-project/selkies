@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use selkies_ui::batch::UiCmd;
 use selkies_ui::contract::{
-    ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, StreamKind, UiCommand,
-    UiShellId,
+    ClientCapabilities, ConnectionStatus, InputOwnership, RoomAsk, SessionRole, StreamKind,
+    UiCommand, UiShellId,
 };
 use selkies_ui::font::{Face, measure_text};
 use selkies_ui::i18n::{Locale, Translator};
@@ -23,6 +23,7 @@ use selkies_ui::layout::{Flow, Ground, Placed, lines};
 use selkies_ui::look::Look;
 use selkies_ui::paint::whole_parts;
 use selkies_ui::panels::View;
+use selkies_ui::room::{LINE, NAME, Room, RoomAppEntry, RoomCan, RoomLine, RoomPerson, RoomRole};
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
@@ -48,6 +49,9 @@ fn open(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
 /// The same with one of its views in front.
 fn open_at(look: UiShellId, metrics: DisplayMetrics, view: usize) -> SelkiesUi {
     let mut ui = open(look, metrics);
+    if View::ALL.get(view) == Some(&View::Room) {
+        enter_room(&mut ui, RoomRole::Host);
+    }
     ui.state.active_tab = view;
     ui.state.drawer_open = true;
     if look == UiShellId::Classic {
@@ -62,6 +66,7 @@ fn open_at(look: UiShellId, metrics: DisplayMetrics, view: usize) -> SelkiesUi {
             }
             Some(View::Session) => &["media", "clipboard", "files", "printing", "sharing"],
             Some(View::Stats) => &["stats"],
+            Some(View::Room) => &["room"],
             None => &[],
         };
         for &sec in sections {
@@ -70,6 +75,83 @@ fn open_at(look: UiShellId, metrics: DisplayMetrics, view: usize) -> SelkiesUi {
     }
     ui.rebuild();
     ui
+}
+
+/// Puts a room around the session, in which its user is `role`, with strangers of all kinds.
+fn enter_room(ui: &mut SelkiesUi, role: RoomRole) {
+    let person = |token: &str, name: &str, role| RoomPerson {
+        token: token.to_owned(),
+        name: name.to_owned(),
+        role,
+        online: true,
+        camera: role != RoomRole::Viewer,
+        mic: true,
+        ..RoomPerson::default()
+    };
+    let mut people = vec![
+        person("host", "Controller", RoomRole::Host),
+        person("ann", "Ann", RoomRole::Participant),
+        person("bob", "W".repeat(25).as_str(), RoomRole::Participant),
+        person("eve", "<b>Eve</b>\n\u{202e}", RoomRole::Viewer),
+    ];
+    people[1].has_input = true;
+    people[1].speaks = true;
+    people[1].pads = vec![1, 2, 3, 4];
+    let can = RoomCan {
+        chat: true,
+        cameras: true,
+        microphones: true,
+        show: role != RoomRole::Viewer,
+        speak: role != RoomRole::Viewer,
+        apps: true,
+        pads: true,
+        input: true,
+        follow_size: true,
+    };
+    let me = match role {
+        RoomRole::Host => "host",
+        RoomRole::Participant => "bob",
+        RoomRole::Viewer => "eve",
+    };
+    let mut room = Room {
+        me: me.to_owned(),
+        role,
+        can,
+        people,
+        speaker: Some("ann".to_owned()),
+        invites: (true, true),
+        connected: true,
+        ..Room::default()
+    };
+    let app = |id: &str, running, active| RoomAppEntry {
+        id: id.to_owned(),
+        name: format!("Application {id}"),
+        running,
+        active,
+        waits: false,
+    };
+    room.apps = vec![
+        app("a", false, false),
+        app("b", true, true),
+        app("c", true, false),
+    ];
+    let line = |id: &str, from: &str, text: &str| RoomLine {
+        id: id.to_owned(),
+        from: from.to_owned(),
+        text: text.to_owned(),
+        ..RoomLine::default()
+    };
+    room.add(line("1", "Ann", "hello"));
+    room.add(line("", "", "Ann has joined the room."));
+    room.add(RoomLine {
+        answers: Some(("Ann".to_owned(), "hello".to_owned())),
+        ..line("2", "Eve", &"a long word and ".repeat(30))
+    });
+    room.answers = Some("1".to_owned());
+    ui.state.room = Some(Box::new(room));
+    for who in ["host", "ann"] {
+        ui.state.set_room_face(who, 4, 3, vec![120; 4 * 3 * 4]);
+    }
 }
 
 fn key(ui: &mut SelkiesUi, key: KeyCode) -> Vec<UiCommand> {
@@ -1209,6 +1291,8 @@ fn a_viewer_is_offered_nothing_it_may_not_do() {
     for look in LOOKS {
         for view in 0..View::ALL.len() {
             let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), view);
+            // What one of a room's viewers is offered there is the room's to say.
+            ui.state.leave_room();
             ui.state.snapshot.role = SessionRole::Viewer;
             ui.state.snapshot.capabilities.is_native = false;
             ui.rebuild();
@@ -1856,6 +1940,7 @@ fn an_address_longer_than_a_line_is_asked_about_to_its_end() {
                 signs_in: false,
                 starts: None,
                 opens: None,
+                ..LinkAsk::default()
             });
             ui.rebuild();
             let place = format!("{} at {scale}", preset.as_str());
@@ -1952,6 +2037,7 @@ fn a_link_is_asked_about_whole_on_every_device_and_left_by_default() {
                 signs_in: true,
                 starts: Some("firefox".to_owned()),
                 opens: Some("https://page.example/".to_owned()),
+                ..LinkAsk::default()
             });
             ui.rebuild();
             for (id, says) in [
@@ -3476,4 +3562,119 @@ fn a_graph_has_the_servers_line_an_axis_and_a_reading_under_the_pointer() {
         ui.rebuild();
         assert_eq!(words(&ui, "graph:fps"), "40 Client, 50 Server", "{look}");
     }
+}
+
+/// The view of a room among [`View::ALL`].
+fn room_view() -> usize {
+    View::Room.place()
+}
+
+#[test]
+fn a_line_is_written_sent_and_answered_in_every_look() {
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), room_view());
+        ui.state.room.as_mut().expect("a room").answers = None;
+        ui.state.set_text(LINE, "hi there");
+        ui.rebuild();
+        ui.write_in(LINE);
+        let sent = key(&mut ui, KeyCode::Enter);
+        let say = |text: &str, answers: Option<&str>| {
+            UiCommand::Room(RoomAsk::Say {
+                text: text.to_owned(),
+                answers: answers.map(str::to_owned),
+            })
+        };
+        assert!(sent.contains(&say("hi there", None)), "{look}: {sent:?}");
+        assert_eq!(ui.state.text(LINE), "", "{look}: the field is empty again");
+        let id = "room:said:1".to_owned();
+        ui.focused_id = Some(id);
+        let none = key(&mut ui, KeyCode::Enter);
+        assert!(none.is_empty(), "{look}: nothing is sent by it");
+        ui.rebuild();
+        assert!(ui.scene().find("room:answering").is_some(), "{look}");
+        ui.state.set_text(LINE, "yes");
+        ui.write_in(LINE);
+        let sent = key(&mut ui, KeyCode::Enter);
+        assert!(sent.contains(&say("yes", Some("1"))), "{look}: {sent:?}");
+    }
+}
+
+#[test]
+fn what_strangers_wrote_is_shown_as_plain_text() {
+    let ui = open_at(
+        UiShellId::Aura,
+        ViewportPreset::Desktop1080p.metrics(),
+        room_view(),
+    );
+    let name = &ui.scene().find("room:person:eve").expect("Eve").node.name;
+    assert!(name.starts_with("<b>Eve</b>"), "{name:?}");
+    assert!(
+        !name.chars().any(|c| c.is_control() || c == '\u{202e}'),
+        "{name:?}"
+    );
+}
+
+#[test]
+fn only_the_host_hands_out_what_the_room_has() {
+    let hands_out = ["room:input:", "room:pad:", "room:speaker:", "room:app:"];
+    for role in [RoomRole::Host, RoomRole::Participant, RoomRole::Viewer] {
+        let mut ui = open(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+        enter_room(&mut ui, role);
+        ui.state.active_tab = room_view();
+        ui.state.drawer_open = true;
+        ui.rebuild();
+        let has = |start: &str| {
+            ui.scene()
+                .items()
+                .any(|item| item.node.id.starts_with(start))
+        };
+        for start in hands_out {
+            assert_eq!(has(start), role == RoomRole::Host, "{role:?} {start}");
+        }
+        assert_eq!(has("room:mic"), role != RoomRole::Viewer, "{role:?}");
+        assert!(has(LINE), "{role:?} may write");
+    }
+}
+
+#[test]
+fn a_room_asks_for_a_name_before_it_is_entered() {
+    let mut ui = open(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    ui.state.link = Some(LinkAsk {
+        address: "https://seal.example/room/x".to_owned(),
+        room: true,
+        ..LinkAsk::default()
+    });
+    ui.rebuild();
+    let open = |ui: &SelkiesUi| ui.scene().find("link:open").expect("it").node.disabled;
+    assert!(open(&ui), "nobody goes in without a name");
+    assert!(
+        ui.scene().find("link:says").is_some(),
+        "another program asked"
+    );
+    ui.state.set_text(NAME, "Ann");
+    ui.rebuild();
+    assert!(!open(&ui));
+}
+
+#[test]
+fn the_cameras_stand_over_the_stream_while_the_interface_is_closed() {
+    let mut ui = open(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    enter_room(&mut ui, RoomRole::Participant);
+    ui.state.dashboard_open = false;
+    ui.rebuild();
+    assert!(ui.scene().find("room:face:ann").is_some());
+    assert!(
+        ui.scene().find("room:face:bob").is_none(),
+        "no picture came"
+    );
+    let _ = press(&mut ui, "room:face:ann");
+    assert!(ui.state.dashboard_open, "a press opens the room");
+    assert_eq!(ui.state.active_tab, room_view());
+    ui.state.dashboard_open = false;
+    ui.state.room.as_mut().expect("a room").faces_hidden = true;
+    ui.rebuild();
+    assert!(ui.scene().find("room:face:ann").is_none());
+    ui.state.leave_room();
+    let gone = ui.state.drain_pending_hub_image_releases();
+    assert_eq!(gone.len(), 2, "the pictures go with the room");
 }

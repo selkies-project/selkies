@@ -14,6 +14,7 @@ pub mod classic;
 pub mod dialogs;
 pub mod hub;
 pub mod quick;
+pub mod room;
 pub mod session;
 pub mod stream;
 
@@ -43,17 +44,20 @@ pub enum View {
     Session,
     /// The stream's figures.
     Stats,
+    /// The room around the session.
+    Room,
 }
 
 impl View {
     /// Every view, in the order of their tabs.
-    pub const ALL: [View; 6] = [
+    pub const ALL: [View; 7] = [
         View::Video,
         View::Display,
         View::Audio,
         View::Input,
         View::Session,
         View::Stats,
+        View::Room,
     ];
 
     /// The key of its name and its mark.
@@ -65,6 +69,7 @@ impl View {
             View::Input => ("category.input", icon::GAMEPAD),
             View::Session => ("client.session", icon::WRENCH),
             View::Stats => ("sections.stats.title", icon::ACTIVITY),
+            View::Room => ("room.title", icon::USERS),
         }
     }
 
@@ -80,16 +85,25 @@ impl View {
             View::Input => controls,
             View::Session => true,
             View::Stats => r.stats,
+            View::Room => state.room.is_some(),
         }
     }
 
-    /// The views there are now, each with its place in [`View::ALL`].
+    /// The views there are now, each with its place in [`View::ALL`], a room's people before the
+    /// settings of its stream.
     pub fn available(state: &UiState) -> Vec<(usize, View)> {
-        View::ALL
+        let mut views: Vec<(usize, View)> = View::ALL
             .into_iter()
             .enumerate()
             .filter(|(_, view)| view.shown(state))
-            .collect()
+            .collect();
+        views.sort_by_key(|(_, view)| *view != View::Room);
+        views
+    }
+
+    /// Its place in [`View::ALL`], by which [`UiState::active_tab`] picks it.
+    pub fn place(self) -> usize {
+        View::ALL.iter().position(|view| *view == self).unwrap_or(0)
     }
 
     /// The view that shows: the one picked, or the first there is.
@@ -112,6 +126,7 @@ impl View {
             View::Input => session::input(&make),
             View::Session => session::session(&make),
             View::Stats => session::stats(&make),
+            View::Room => room::cards(&make),
         }
     }
 }
@@ -120,20 +135,26 @@ impl View {
 pub fn tabs(state: &UiState) -> Vec<Node> {
     let t = state.translator();
     let current = View::current(state);
+    // With the room's beside them they are too many for one row of a phone.
+    let least = if state.room.is_some() { 72.0 } else { 44.0 };
     View::available(state)
         .into_iter()
         .map(|(at, view)| {
             let (name, mark) = view.title();
+            let name = match state.room.as_deref().filter(|_| view == View::Room) {
+                Some(room) => room::title(&Make::new(state), room),
+                None => t.t(name).to_owned(),
+            };
             Node::new(
                 format!("tab:{at}"),
-                t.t(name),
+                name,
                 What::Tab {
                     on: view == current,
                 },
             )
             .with_icon(mark)
             .acting(Act::named(format!("tab:{at}")))
-            .sharing(44.0)
+            .sharing(least)
         })
         .collect()
 }

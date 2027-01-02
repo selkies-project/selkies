@@ -142,6 +142,9 @@ pub struct ClientPreferences {
     /// Transport the user wants sessions carried by.
     #[serde(default)]
     pub transport_choice: TransportChoice,
+    /// The name the user goes by in rooms.
+    #[serde(default)]
+    pub room_name: String,
     /// Saved direct Selkies host bookmarks.
     #[serde(default)]
     pub saved_hosts: Vec<SavedHost>,
@@ -193,6 +196,7 @@ impl Default for ClientPreferences {
             activator_pos: None,
             handle_told: false,
             transport_choice: TransportChoice::Automatic,
+            room_name: String::new(),
             saved_hosts: Vec::new(),
             sealskin_profiles: Vec::new(),
             window: None,

@@ -134,6 +134,7 @@ mod cover;
 mod kept;
 mod paste;
 mod prints;
+mod room;
 
 use capture::{Capture, Carried};
 use coming::{Coming, Underway};
@@ -788,6 +789,7 @@ pub struct FrontController {
     sealskin_rx: mpsc::Receiver<SealSkinUpdate>,
     pending_actions: Vec<WindowAction>,
     capture: Capture,
+    rooms: room::Rooms,
     stream_title: String,
     started_at: Instant,
     next_session_id: u64,
@@ -1119,6 +1121,7 @@ impl FrontController {
             sealskin_rx,
             pending_actions,
             capture: Capture::default(),
+            rooms: room::Rooms::new(&painter),
             stream_title: "Selkies Hub".to_owned(),
             started_at: Instant::now(),
             next_session_id: 1,
@@ -1230,16 +1233,29 @@ impl FrontController {
                 return;
             }
         }
+        if matches!(&link, Linked::Session(config) if room::link_of(config).is_some()) {
+            self.suggest_room_name();
+        }
         self.link_question = Some(link);
         self.ui.mark_dirty();
     }
 
     /// Opens the link asked about, or leaves it.
     fn answer_link(&mut self, open: bool) {
+        if self.link_question.is_none() {
+            self.answer_door(open);
+            return;
+        }
         let link = self.link_question.take().filter(|_| open);
         self.ui.mark_dirty();
         match link {
-            Some(Linked::Session(config)) => self.connect_direct(*config),
+            Some(Linked::Session(config)) => match room::link_of(&config) {
+                Some(link) => {
+                    let name = self.room_name();
+                    self.go_to_room(*config, link, name);
+                }
+                None => self.connect_direct(*config),
+            },
             Some(Linked::SealSkin(config)) => self.configure_sealskin(config),
             None => {}
         }
@@ -1819,10 +1835,20 @@ impl FrontController {
         });
     }
 
+    /// Opens what is at the address of `config`: a session, or the room around one.
+    pub fn connect_direct(&mut self, config: ClientConfig) {
+        if let Some(link) = room::link_of(&config) {
+            self.go_to_room(config, link, None);
+            return;
+        }
+        self.leave_room();
+        self.stream_from(config);
+    }
+
     /// Starts an asynchronous streaming session using `config` with the certificates
     /// its user has trusted ([`Self::pin_store`]).
-    pub fn connect_direct(&mut self, mut config: ClientConfig) {
-        self.disconnect();
+    fn stream_from(&mut self, mut config: ClientConfig) {
+        self.end_session();
         config.read_address();
         config.device_id = self.vault.device_id(&config);
         config.only_watches = Arc::default();
@@ -1947,6 +1973,16 @@ impl FrontController {
                 signs_in,
                 starts,
                 opens,
+                room: matches!(link, Linked::Session(config) if room::link_of(config).is_some()),
+                typed: false,
+            })
+        });
+        let link = link.or_else(|| {
+            Some(LinkAsk {
+                address: self.rooms.address()?,
+                room: true,
+                typed: true,
+                ..LinkAsk::default()
             })
         });
         // What the session runs can have changed since the server refused: it is asked anew by who
@@ -2065,8 +2101,15 @@ impl FrontController {
         config
     }
 
-    /// Gracefully disconnects any active session and returns to [`FrontMode::Hub`].
+    /// Gracefully disconnects any active session, leaves the room around it, and returns to
+    /// [`FrontMode::Hub`].
     pub fn disconnect(&mut self) {
+        self.leave_room();
+        self.end_session();
+    }
+
+    /// Ends the session, whatever is around it.
+    fn end_session(&mut self) {
         *self.backlog.lock() = Backlog::default();
         if let Some(session) = self.session.take() {
             let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
@@ -2702,6 +2745,7 @@ impl FrontController {
             UiCommand::WindowClose => {
                 self.pending_actions.push(WindowAction::RequestClose);
             }
+            UiCommand::Room(ask) => self.ask_room(ask),
             UiCommand::HubRefresh => {
                 if let Some(client) = self.sealskin_client.clone() {
                     self.last_preview_refresh = Instant::now();
@@ -3587,6 +3631,7 @@ impl FrontController {
             }
         }
 
+        needs_redraw |= self.tend_room();
         self.ask_figures();
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
@@ -3785,9 +3830,12 @@ impl FrontController {
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.active_launch = None;
                 }
-                self.notice(ToastLevel::Success, "client.connected", &app_id);
                 self.connect_direct(*config);
-                self.active_sealskin_session_id = session_id;
+                // A room has its door to pass first.
+                if self.session.is_some() {
+                    self.notice(ToastLevel::Success, "client.connected", &app_id);
+                    self.active_sealskin_session_id = session_id;
+                }
                 true
             }
             SealSkinUpdate::LaunchFailed { app_id, error } => {
@@ -3922,8 +3970,12 @@ impl FrontController {
                         });
                     self.ui.state.hub.transition.start_zoom_in(origin, target);
                 }
-                self.notice(ToastLevel::Success, "client.connected", &shown(&endpoint));
                 self.ui.mark_dirty();
+                if self.is_in_room() {
+                    // Its address leads nobody anywhere without the room's door.
+                    return true;
+                }
+                self.notice(ToastLevel::Success, "client.connected", &shown(&endpoint));
                 // Record bookmark in vault if not already present.
                 let already_saved = self
                     .vault
@@ -3955,6 +4007,10 @@ impl FrontController {
                 self.offer_to_keep_login(&endpoint);
                 true
             }
+            SessionUpdate::ConnectionFailed(_) if self.room_lost_stream() => true,
+            SessionUpdate::ConnectionChanged(
+                ConnectionStatus::Disconnected | ConnectionStatus::Failed,
+            ) if self.room_lost_stream() => true,
             SessionUpdate::ConnectionFailed(failure) => {
                 let tried = self.lose_session();
                 let words = failure.words(self.ui.state.translator());

@@ -52,6 +52,7 @@ pub mod paint;
 pub mod panels;
 pub mod playable;
 pub mod presets;
+pub mod room;
 pub mod rules;
 pub mod runtime;
 pub mod scroll;

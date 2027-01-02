@@ -135,6 +135,8 @@ pub fn scene(
             out.parts.push(stage.handle());
         }
         out.parts.extend(stage.overlay());
+        out.parts
+            .extend(stage.faces().filter(|_| !state.dashboard_open));
     }
     if let Some(open) = dialogs::dialog(state) {
         out.covered = out.parts.len();
@@ -931,6 +933,35 @@ impl Stage<'_> {
             }
         }
         Some(part)
+    }
+
+    /// The cameras of a room down the far side of the stream, as many as have room there.
+    fn faces(&self) -> Option<Part> {
+        let [x, y, w, h] = self.safe;
+        let (edge, gap) = (self.px(12.0), self.look.gap());
+        let wide = self.px(if self.is_narrow() { 96.0 } else { 148.0 });
+        let high = wide * 0.75;
+        let fit = ((h - edge * 2.0 + gap) / (high + gap)).floor().max(0.0) as usize;
+        let mut faces = panels::room::faces(self.state);
+        faces.truncate(fit);
+        if faces.is_empty() || w < wide * 2.0 {
+            return None;
+        }
+        let left = x + w - edge - wide;
+        let mut flow = Flow::new(self.look);
+        let mut top = y + edge;
+        for face in faces {
+            flow.place(face, [left, top, wide, high]);
+            top += high + gap;
+        }
+        Some(Part {
+            items: flow.out,
+            ..Part::new(
+                "faces",
+                [left, y + edge, wide, top - gap - y - edge],
+                Ground::Bare,
+            )
+        })
     }
 
     /// A dialog in the middle of the window, or over all of a narrow one.

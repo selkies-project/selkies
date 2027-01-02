@@ -140,6 +140,11 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
                 &joined(&parts),
             )
         }
+        What::Said { from, answers, .. } => {
+            let role = if usable { Role::Button } else { Role::Text };
+            plain(role, &joined(&[from, answers]))
+        }
+        What::Face { .. } => plain(if usable { Role::Button } else { Role::Image }, ""),
         // One that changes all the time would be read out all the time.
         What::Status { goes_on: true, .. } => plain(Role::Text, ""),
         What::Status { .. } => plain(Role::Alert, ""),

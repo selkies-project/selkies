@@ -1,0 +1,487 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! A room as its user meets it, at a server that stands in for SealSkin's: it has the door and the
+//! socket, and says what a test has it say.
+
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use selkies_client_core::ClientConfig;
+use selkies_ui::contract::{ClientCapabilities, RoomAsk, UiCommand};
+use selkies_ui::input::ViewportPreset;
+use selkies_ui::room::{NAME, RoomRole};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use tokio_websockets::{CloseCode, Message, ServerBuilder};
+
+use crate::front::tests::TempDirGuard;
+use crate::front::{FrontController, FrontMode, Linked};
+use crate::vault::ClientVault;
+
+const ROOM: &str = "0b1e6a52-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
+
+/// What the stand-in heard: the path of a request to the door, or what came over the socket.
+#[derive(Debug, PartialEq)]
+enum Came {
+    Door(String),
+    Socket(String),
+    Said(Value),
+}
+
+/// The server, and what it is to send: nothing ends the socket.
+struct Stand {
+    port: u16,
+    came: std_mpsc::Receiver<Came>,
+    says: mpsc::UnboundedSender<Option<String>>,
+    _runtime: Runtime,
+}
+
+/// Who the door takes the bearer of each token for: the token they get, their role, and permission.
+fn page(path: &str) -> String {
+    let (token, role, permission) = match path.rsplit('=').next().unwrap_or_default() {
+        "host" => ("host", "controller", "controller"),
+        "own" => ("own", "viewer", "participant"),
+        "invite" => {
+            return format!(
+                "HTTP/1.1 307 T\r\nlocation: /room/{ROOM}?token=own\r\ncontent-length: 0\r\n\r\n"
+            );
+        }
+        "full" => {
+            return "HTTP/1.1 403 F\r\ncontent-length: 4\r\nconnection: close\r\n\r\nfull".into();
+        }
+        _ => return "HTTP/1.1 401 U\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+    };
+    let told = json!({
+        "userToken": token,
+        "userRole": role,
+        "userPermission": permission,
+        "participantJoinUrl": format!("/room/{ROOM}?token=invite"),
+        "readonlyJoinUrl": format!("/room/{ROOM}?token=watch"),
+    });
+    let told = told.to_string().replace('"', "&quot;");
+    let body = format!("<html data-collab=\"{told}\"></html>");
+    let length = body.len();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nset-cookie: collab_token_{ROOM}={token}; Path=/\r\nconnection: close\r\n\r\n{body}"
+    )
+}
+
+impl Stand {
+    fn open() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (tells, came) = std_mpsc::channel();
+        let (says, said) = mpsc::unbounded_channel::<Option<String>>();
+        let said = std::sync::Arc::new(tokio::sync::Mutex::new(said));
+        let listener = runtime
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (tells, said) = (tells.clone(), std::sync::Arc::clone(&said));
+                tokio::spawn(async move { serve(stream, tells, said).await });
+            }
+        });
+        Self {
+            port,
+            came,
+            says,
+            _runtime: runtime,
+        }
+    }
+
+    fn address(&self, token: &str) -> String {
+        format!("http://127.0.0.1:{}/room/{ROOM}?token={token}", self.port)
+    }
+
+    fn say(&self, what: &Value) {
+        self.says.send(Some(what.to_string())).expect("it runs");
+    }
+}
+
+async fn serve(
+    mut stream: TcpStream,
+    tells: std_mpsc::Sender<Came>,
+    said: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<String>>>>,
+) {
+    let mut head = vec![0; 8192];
+    let Ok(read) = stream.peek(&mut head).await else {
+        return;
+    };
+    let line = String::from_utf8_lossy(&head[..read]).into_owned();
+    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+    if path.starts_with("/room/") {
+        let _ = stream.read(&mut head).await;
+        let _ = tells.send(Came::Door(path.clone()));
+        let _ = stream.write_all(page(&path).as_bytes()).await;
+        return;
+    }
+    if !path.starts_with("/ws/room/") {
+        // The stream of the session, which has nothing to show here.
+        return;
+    }
+    let Ok((_, mut socket)) = ServerBuilder::new().accept(stream).await else {
+        return;
+    };
+    let _ = tells.send(Came::Socket(path));
+    let mut said = said.lock().await;
+    loop {
+        tokio::select! {
+            what = said.recv() => match what.flatten() {
+                Some(text) => drop(socket.send(Message::text(text)).await),
+                None => {
+                    let _ = socket.send(Message::close(Some(CloseCode::NORMAL_CLOSURE), "")).await;
+                    return;
+                }
+            },
+            came = socket.next() => match came {
+                Some(Ok(came)) => {
+                    if let Some(said) = came.as_text().and_then(|t| serde_json::from_str(t).ok()) {
+                        let _ = tells.send(Came::Said(said));
+                    }
+                }
+                _ => return,
+            },
+        }
+    }
+}
+
+struct Stage {
+    front: FrontController,
+    stand: Stand,
+    _dir: TempDirGuard,
+}
+
+impl Stage {
+    fn new(label: &str) -> Self {
+        let dir = TempDirGuard::new(label);
+        let front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        Self {
+            front,
+            stand: Stand::open(),
+            _dir: dir,
+        }
+    }
+
+    /// Turns the window's loop until `is` so.
+    fn until(&mut self, what: &str, is: impl Fn(&FrontController) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.front.poll_session_events();
+            if is(&self.front) {
+                return;
+            }
+            assert!(Instant::now() < end, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The next thing of the kind that reaches the server.
+    fn came<T>(&mut self, what: &str, is: impl Fn(&Came) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.front.poll_session_events();
+            match self.stand.came.recv_timeout(Duration::from_millis(5)) {
+                Ok(came) => {
+                    if let Some(found) = is(&came) {
+                        return found;
+                    }
+                }
+                Err(_) => assert!(Instant::now() < end, "never came: {what}"),
+            }
+        }
+    }
+
+    /// The next message with this action.
+    fn asked(&mut self, action: &str) -> Value {
+        self.came(action, |came| match came {
+            Came::Said(said) if said["action"] == action => Some(said.clone()),
+            _ => None,
+        })
+    }
+
+    fn ask(&mut self, ask: RoomAsk) {
+        self.front.execute_ui_command(UiCommand::Room(ask));
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        self.front.execute_ui_command(UiCommand::SetSetting {
+            key: key.to_owned(),
+            value: json!(value),
+        });
+    }
+
+    /// Goes in as a guest called Ann, whom the room knows with its host.
+    fn guest(label: &str) -> Self {
+        let mut stage = Self::new(label);
+        let address = stage.stand.address("invite");
+        stage.front.connect_direct(ClientConfig::new(address));
+        stage.until("the door asks for a name", |front| {
+            front.ui.state.link.as_ref().is_some_and(|link| link.room)
+        });
+        stage.front.ui.state.set_text(NAME, "Ann");
+        stage.set("link", "open");
+        stage.until("the room is open", |front| {
+            front
+                .ui
+                .state
+                .room
+                .as_ref()
+                .is_some_and(|room| room.connected)
+        });
+        stage.stand.say(&state("own"));
+        stage.until("who is there is known", |front| {
+            front
+                .ui
+                .state
+                .room
+                .as_ref()
+                .is_some_and(|room| room.people.len() == 2)
+        });
+        stage
+    }
+}
+
+fn state(own: &str) -> Value {
+    let person = |token: &str, name: &str, permission: &str| {
+        json!({
+            "token": token, "username": name, "online": true, "permission": permission,
+            "has_mk": permission == "controller", "publicId": "a1b2c3d4", "slot": null,
+            "camera": false, "mic": false,
+        })
+    };
+    let host = if own == "host" { "host" } else { "p-1" };
+    json!({
+        "type": "state_update", "designated_speaker": null,
+        "viewers": [person(host, "Controller", "controller"), person("own", "Ann", "participant")],
+    })
+}
+
+fn notices(front: &FrontController) -> Vec<&str> {
+    front
+        .ui
+        .state
+        .toasts
+        .iter()
+        .map(|toast| toast.message.as_str())
+        .collect()
+}
+
+#[test]
+fn a_guest_gives_a_name_before_the_room_knows_of_them() {
+    let mut stage = Stage::new("room-guest");
+    let address = stage.stand.address("invite");
+    stage.front.connect_direct(ClientConfig::new(address));
+    stage.until("the door asks for a name", |front| {
+        front
+            .ui
+            .state
+            .link
+            .as_ref()
+            .is_some_and(|link| link.room && link.typed)
+    });
+    while let Ok(came) = stage.stand.came.try_recv() {
+        assert!(matches!(came, Came::Door(_)), "nobody is in yet: {came:?}");
+    }
+    stage.set("link", "cancel");
+    stage.until("nobody is asked", |front| front.ui.state.link.is_none());
+    assert!(stage.front.ui.state.room.is_none() && stage.front.mode == FrontMode::Hub);
+
+    let mut stage = Stage::guest("room-named");
+    assert_eq!(stage.asked("set_username")["username"], "Ann");
+    assert!(stage.asked("client_resolution")["width"].as_u64() > Some(0));
+    let room = stage.front.ui.state.room.as_ref().expect("a room");
+    assert_eq!(room.role, RoomRole::Participant);
+    assert_eq!(room.me, "own", "the link made somebody new of them");
+    assert_eq!(
+        stage.front.vault.prefs.room_name, "Ann",
+        "for the next room"
+    );
+    assert!(
+        stage.front.vault.prefs.saved_hosts.is_empty(),
+        "a room is no host to keep"
+    );
+}
+
+#[test]
+fn who_opens_an_invite_again_is_who_they_were() {
+    let mut stage = Stage::guest("room-again");
+    let invite = stage.stand.address("invite");
+    stage.front.disconnect();
+    while stage.stand.came.try_recv().is_ok() {}
+    stage.front.connect_direct(ClientConfig::new(invite));
+    let door = stage.came("the door", |came| match came {
+        Came::Door(path) => Some(path.clone()),
+        _ => None,
+    });
+    assert!(door.ends_with("token=own"), "{door}");
+}
+
+#[test]
+fn a_rooms_link_of_another_program_sends_nothing_before_its_user_says_so() {
+    let mut stage = Stage::new("room-link");
+    let mut config = ClientConfig::new(stage.stand.address("invite"));
+    config.read_address();
+    stage.front.open_link(Linked::Session(Box::new(config)));
+    stage.until("the user is asked", |front| {
+        front
+            .ui
+            .state
+            .link
+            .as_ref()
+            .is_some_and(|link| link.room && !link.typed)
+    });
+    let link = stage.front.ui.state.link.clone().expect("the question");
+    assert!(!link.address.contains("invite"), "{}", link.address);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(stage.stand.came.try_recv().is_err(), "nothing was sent");
+    stage.front.ui.state.set_text(NAME, "Ann");
+    stage.set("link", "open");
+    assert_eq!(stage.asked("set_username")["username"], "Ann", "asked once");
+}
+
+#[test]
+fn a_host_is_let_in_at_once_and_hands_out_what_the_room_has() {
+    let mut stage = Stage::new("room-host");
+    let address = stage.stand.address("host");
+    stage.front.connect_direct(ClientConfig::new(address));
+    stage.asked("get_apps");
+    stage.stand.say(&state("host"));
+    stage.until("who is there is known", |front| {
+        front
+            .ui
+            .state
+            .room
+            .as_ref()
+            .is_some_and(|room| room.people.len() == 2)
+    });
+    let own = || Some("own".to_owned());
+    for (ask, action, field, value) in [
+        (
+            RoomAsk::Pad { pad: 2, to: own() },
+            "assign_slot",
+            "viewer_token",
+            json!("own"),
+        ),
+        (
+            RoomAsk::Pad { pad: 2, to: None },
+            "release_slot",
+            "slot",
+            json!(2),
+        ),
+        (
+            RoomAsk::GiveInput(own()),
+            "assign_mk",
+            "token",
+            json!("own"),
+        ),
+        (RoomAsk::GiveInput(None), "assign_mk", "token", Value::Null),
+        (
+            RoomAsk::Speaker(own()),
+            "set_designated_speaker",
+            "token",
+            json!("own"),
+        ),
+        (
+            RoomAsk::SwitchApp("x".into()),
+            "swap_app",
+            "app_id",
+            json!("x"),
+        ),
+    ] {
+        stage.ask(ask);
+        assert_eq!(stage.asked(action)[field], value, "{action}");
+    }
+    stage.ask(RoomAsk::CopyInvite { takes_part: true });
+    let copied = stage.front.ui.state.translator().t("room.copied");
+    assert!(notices(&stage.front).contains(&copied));
+}
+
+#[test]
+fn what_is_said_reaches_the_chat_and_who_looks_elsewhere() {
+    let mut stage = Stage::guest("room-chat");
+    let line = |id: &str, from: &str, text: &str, to: Option<&str>| {
+        json!({
+            "type": "chat_message", "messageId": id, "sender": from, "message": text,
+            "timestamp": 1, "replyTo": to,
+        })
+    };
+    stage
+        .stand
+        .say(&line("1", "Controller", "hello\u{202e}<b>", None));
+    stage.stand.say(&line("2", "Ann", "hi", Some("1")));
+    stage.until("both are there", |front| {
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.lines.iter().filter(|line| !line.id.is_empty()).count() == 2
+    });
+    let room = stage.front.ui.state.room.as_ref().expect("a room");
+    let answer = room.line("2").expect("the answer");
+    assert!(answer.own && !room.line("1").expect("the line").own);
+    let answers = answer.answers.as_ref().expect("what it answers");
+    assert_eq!(answers.0, "Controller");
+    assert_eq!(room.unread, 1, "one's own line is read");
+    let shown = notices(&stage.front);
+    assert!(shown.contains(&"Controller: hello<b>"), "{shown:?}");
+    stage.ask(RoomAsk::Show);
+    stage.front.ui.rebuild();
+    assert!(stage.front.ui.state.dashboard_open);
+    assert_eq!(
+        stage.front.ui.state.room.as_ref().expect("a room").unread,
+        0
+    );
+    stage.ask(RoomAsk::Say {
+        text: "yes".to_owned(),
+        answers: Some("1".to_owned()),
+    });
+    let sent = stage.asked("send_chat_message");
+    assert_eq!(
+        (&sent["message"], &sent["replyTo"]),
+        (&json!("yes"), &json!("1"))
+    );
+}
+
+#[test]
+fn a_room_outlasts_its_stream_and_ends_when_it_is_joined_elsewhere() {
+    let mut stage = Stage::guest("room-stays");
+    // The stand-in has no stream, whose end is no end of the room.
+    stage.until("the stream is lost", |front| {
+        !front.has_active_session() && front.is_in_room()
+    });
+    stage.until("it is opened again", FrontController::has_active_session);
+    assert!(stage.front.is_in_room());
+    stage.stand.says.send(None).expect("it runs");
+    stage.until("the room is left", |front| !front.is_in_room());
+    let why = stage.front.ui.state.translator().t("room.elsewhere");
+    assert!(notices(&stage.front).contains(&why));
+    assert!(stage.front.ui.state.room.is_none() && !stage.front.has_active_session());
+}
+
+#[test]
+fn a_door_that_stays_shut_says_why() {
+    for (token, why) in [("full", "room.full"), ("old", "room.refused")] {
+        let mut stage = Stage::new("room-shut");
+        let address = stage.stand.address(token);
+        stage.front.connect_direct(ClientConfig::new(address));
+        stage.until(why, |front| {
+            notices(front).contains(&front.ui.state.translator().t(why))
+        });
+        assert!(stage.front.ui.state.room.is_none());
+    }
+}

@@ -174,4 +174,6 @@ ndk-sys = "0.6"
 rqrr = { version = "0.11", default-features = false }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1", features = ["test-util"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["server"] }

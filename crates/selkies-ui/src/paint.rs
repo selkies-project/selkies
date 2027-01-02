@@ -60,7 +60,11 @@ const fn role(what: &What) -> ElementRole {
         What::Chip { .. } | What::Pick { .. } => ElementRole::Chip,
         What::Switch { .. } => ElementRole::Toggle,
         What::Slider { .. } => ElementRole::Slider,
-        What::Choice | What::Select { .. } | What::Item { .. } => ElementRole::ListItem,
+        What::Choice
+        | What::Select { .. }
+        | What::Item { .. }
+        | What::Said { .. }
+        | What::Face { .. } => ElementRole::ListItem,
         What::Tab { .. } => ElementRole::Tab,
         What::Field { .. } => ElementRole::Input,
         What::Graph { .. }
@@ -268,6 +272,7 @@ impl Painter<'_> {
                 | What::Figure { .. }
                 | What::Line { .. }
                 | What::Text(_)
+                | What::Said { .. }
                 | What::Cover(..)
         );
         if control || shows {
@@ -1437,6 +1442,12 @@ impl Painter<'_> {
                 picture,
                 tile,
             } => self.item(item, sub, badges, picture, *tile),
+            What::Said { from, answers, own } => self.said(item, from, answers, *own),
+            What::Face {
+                picture,
+                marks,
+                speaks,
+            } => self.face(item, picture, marks, *speaks),
             What::Status { good, .. } => {
                 let tint = match good {
                     Some(true) => p.success,
@@ -2388,7 +2399,134 @@ impl Painter<'_> {
         }
     }
 
-    /// The picture of a thing.
+    /// A line somebody wrote: its author, the line it answers, and the words, which are set out by
+    /// [`Flow::said`].
+    fn said(&mut self, item: &Placed, from: &str, answers: &str, own: bool) {
+        let look = self.look;
+        let p = look.palette;
+        let (node, rect) = (&item.node, item.rect);
+        let corner = look.corners[2];
+        let (body, small) = (look.body(), look.small());
+        if from.is_empty() {
+            let words = self.wrapped(rect, Face::Regular, small, &node.name, rect[2], 3);
+            let mut y = rect[1] + look.px(2.0);
+            for words in words {
+                let row = [rect[0], y, rect[2], small * 1.4];
+                self.write(
+                    row,
+                    small,
+                    Face::Regular,
+                    p.text_muted,
+                    TextAlign::Center,
+                    &words,
+                );
+                y += small * 1.4;
+            }
+            return;
+        }
+        let ground = if own { p.surface_3 } else { p.surface_2 };
+        let ground = ground.lerp(p.surface_3, self.warmth(node));
+        self.fill(rect, corner, ground);
+        self.ring(node, rect, corner);
+        let pad = look.px(10.0);
+        let inner = [rect[0] + pad, rect[1], rect[2] - pad * 2.0, rect[3]];
+        let mut y = rect[1] + look.px(7.0);
+        let ink = look.legible(p.accent, ground.blend_over(self.under()));
+        let row = |y: f32, high: f32| [inner[0], y, inner[2], high];
+        self.write(
+            row(y, small * 1.4),
+            small,
+            Face::Bold,
+            ink,
+            TextAlign::Left,
+            from,
+        );
+        y += small * 1.5;
+        if !answers.is_empty() {
+            let bar = self.cut([inner[0], y, inner[2], small * 1.4], 0.0, look.px(2.0));
+            self.fill(bar, 0.0, p.border_subtle);
+            let quote = self.cut(row(y, small * 1.4), look.px(8.0), inner[2] - look.px(8.0));
+            self.write(
+                quote,
+                small,
+                Face::Regular,
+                p.text_muted,
+                TextAlign::Left,
+                answers,
+            );
+            y += small * 1.5;
+        }
+        let words = self.wrapped(
+            inner,
+            Face::Regular,
+            body,
+            &node.name,
+            inner[2],
+            crate::layout::MOST_SAID,
+        );
+        for words in words {
+            self.write(
+                row(y, body * 1.4),
+                body,
+                Face::Regular,
+                p.text_primary,
+                TextAlign::Left,
+                &words,
+            );
+            y += body * 1.4;
+        }
+    }
+
+    /// Somebody's camera, or their letter, with their name along its foot.
+    fn face(&mut self, item: &Placed, picture: &Picture, marks: &[&'static str], speaks: bool) {
+        let look = self.look;
+        let p = look.palette;
+        let (node, rect) = (&item.node, item.rect);
+        let corner = look.corners[2];
+        self.fill(rect, corner, p.surface_2);
+        match picture {
+            Picture::Texture(..) => self.picture(rect, picture, &node.name),
+            _ => {
+                let side = (rect[3] * 0.44).min(rect[2] * 0.5);
+                let at = [
+                    rect[0] + (rect[2] - side) * 0.5,
+                    rect[1] + (rect[3] - side) * 0.38,
+                    side,
+                    side,
+                ];
+                self.picture(at, &Picture::Letter, &node.name);
+            }
+        }
+        let high = look.px(22.0);
+        let strip = [rect[0], rect[1] + rect[3] - high, rect[2], high];
+        // On a picture of any colors.
+        self.fill(strip, 0.0, Color::BLACK.with_alpha(150));
+        let wide = look.px(16.0);
+        let mut end = look.px(6.0);
+        for mark in marks {
+            let at = self.cut(strip, strip[2] - end - wide, wide);
+            self.canvas.icon(at, look.px(12.0), mark, Color::WHITE);
+            end += wide;
+        }
+        let name = self.cut(
+            strip,
+            look.px(7.0),
+            (strip[2] - end - look.px(9.0)).max(1.0),
+        );
+        self.write(
+            name,
+            look.small(),
+            Face::Bold,
+            Color::WHITE,
+            TextAlign::Left,
+            &node.name,
+        );
+        let edge = if speaks { p.success } else { p.border_subtle };
+        self.edge(rect, corner, if speaks { look.px(2.5) } else { 1.0 }, edge);
+        self.ring(node, rect, corner);
+    }
+
+    /// The picture of a thing called `name`.
     fn picture(&mut self, rect: Rect, picture: &Picture, name: &str) {
         let look = self.look;
         let p = look.palette;

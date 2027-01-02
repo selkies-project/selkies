@@ -10,7 +10,7 @@
 
 use serde_json::json;
 
-use super::{Make, known_as, quick, session, stream};
+use super::{Make, known_as, quick, room, session, stream};
 use crate::contract::{DisplayMode, SessionRole, UiCommand};
 use crate::icons::ui as icon;
 use crate::state::{PageTool, StatsOverlayMode, Told, UiState};
@@ -1077,6 +1077,11 @@ pub fn sections(state: &UiState) -> Vec<Node> {
     let viewer = state.snapshot.role == SessionRole::Viewer;
     let primary = !viewer && !state.is_secondary_display;
     let mut out = Vec::new();
+
+    if let Some(held) = state.room.as_deref() {
+        let title = room::title(&make, held);
+        out.extend(fold(state, &make, "room", &title, room::rows(&make)));
+    }
 
     // 1. Pelorus
     if primary {
