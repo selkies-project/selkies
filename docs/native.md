@@ -228,7 +228,7 @@ selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --basic-auth-password=myp
 
 On a host without a GPU, write `-device virtio-vga` and leave out `gl=on`. The clipboard and uploads also need the device of the guest's agent, which the README has.
 
-[Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests, and [Proxmox and TrueNAS](proxmox-truenas.md) has the steps for a machine of either. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).
+[Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests, and [Proxmox, TrueNAS, and Unraid](proxmox-truenas.md) has the steps for a machine of each. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).
 
 ## Advanced Install
 
