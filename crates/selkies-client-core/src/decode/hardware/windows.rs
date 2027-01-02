@@ -20,7 +20,6 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use libloading::Library;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{E_NOTIMPL, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -111,7 +110,7 @@ impl MediaFoundation {
 
     fn load() -> std::result::Result<Self, String> {
         // SAFETY: a library of the system's, which does nothing as it is loaded.
-        let library = unsafe { Library::new("mfplat.dll") }
+        let library = unsafe { super::super::ffmpeg_dl::open_system("mfplat.dll") }
             .map_err(|err| format!("no Media Foundation here: {err}"))?;
         macro_rules! function {
             ($name:literal) => {

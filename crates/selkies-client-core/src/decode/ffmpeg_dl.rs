@@ -285,6 +285,53 @@ const fn ffmpeg_decoder_names(codec: VideoCodec) -> &'static [&'static CStr] {
     }
 }
 
+/// Opens the library `name` of Windows' own folder and no other: by its name alone the program's
+/// folder is searched first, which for a program that was only downloaded is the downloads.
+///
+/// # Safety
+/// As for [`Library::new`].
+#[cfg(windows)]
+pub(super) unsafe fn open_system(name: &str) -> std::result::Result<Library, libloading::Error> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+    // SAFETY: the caller's.
+    unsafe { Library::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map(Into::into)
+}
+
+/// The file `name` in the first folder of `path`, written as `PATH` is, that has it. A folder that
+/// is not named in full would be one of wherever the program was started, and is passed over.
+#[cfg(any(windows, test))]
+fn found_on(path: &std::ffi::OsStr, name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(name))
+        .find(|file| file.is_file())
+}
+
+/// Opens FFmpeg's library `name`. On Windows that is the one of a folder on the `PATH`, with what
+/// it needs from beside itself or from the system, and never one that lies beside the program
+/// ([`open_system`]).
+///
+/// # Safety
+/// As for [`Library::new`].
+unsafe fn open_ffmpeg(name: &str) -> std::result::Result<Library, String> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let file = found_on(&path, name).ok_or("no folder on the PATH has it")?;
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        // SAFETY: the caller's.
+        unsafe { Library::load_with_flags(file, flags) }
+            .map(Into::into)
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(not(windows))]
+    // SAFETY: the caller's.
+    unsafe { Library::new(name) }.map_err(|err| err.to_string())
+}
+
 unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
     // SAFETY: Caller specifies the exact C ABI function signature for `name`, and the returned
     // function pointer is only stored inside `FfmpegApi` alongside `lib`.
@@ -332,12 +379,12 @@ impl FfmpegLibrary {
         // SAFETY: Opening a platform shared library executes its standard C library loader
         // initializers; we only load user/system FFmpeg library paths and validate every symbol
         // before calling into it.
-        let avutil = unsafe { Library::new(avutil_path) }.map_err(|err| {
+        let avutil = unsafe { open_ffmpeg(avutil_path) }.map_err(|err| {
             ClientCoreError::Unsupported(format!("failed to load {avutil_path}: {err}"))
         })?;
         // SAFETY: Same rationale as `avutil` above; `libavutil` is already loaded first so
         // symbol resolution for `libavcodec` succeeds cleanly.
-        let avcodec = unsafe { Library::new(avcodec_path) }.map_err(|err| {
+        let avcodec = unsafe { open_ffmpeg(avcodec_path) }.map_err(|err| {
             ClientCoreError::Unsupported(format!("failed to load {avcodec_path}: {err}"))
         })?;
 
@@ -904,6 +951,46 @@ mod tests {
     use openh264::formats::{RgbSliceU8, YUVBuffer};
 
     use super::*;
+
+    #[test]
+    fn a_library_is_looked_for_in_the_folders_that_are_named_in_full() {
+        let root = std::env::temp_dir().join(format!("selkies-path-{}", std::process::id()));
+        let (empty, has) = (root.join("empty"), root.join("has"));
+        for folder in [&empty, &has] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(has.join("a.dll"), b"").unwrap();
+        let path = |folders: &[&std::path::Path]| std::env::join_paths(folders).unwrap();
+        let all = path(&[".".as_ref(), &empty, &has]);
+        assert_eq!(found_on(&all, "a.dll"), Some(has.join("a.dll")));
+        assert_eq!(found_on(&all, "b.dll"), None);
+        let here = std::fs::read_dir(".").unwrap().flatten();
+        for file in here.filter(|entry| entry.path().is_file()) {
+            let name = file.file_name();
+            assert_eq!(
+                found_on(&path(&[".".as_ref()]), &name.to_string_lossy()),
+                None
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The ordinary search takes a library beside the program; neither way of ours does.
+    #[cfg(windows)]
+    #[test]
+    fn a_library_beside_the_program_is_not_loaded() {
+        let name = "selkies_client_planted.dll";
+        let planted = std::env::current_exe().unwrap().with_file_name(name);
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        std::fs::copy(system.join("System32").join("version.dll"), &planted).unwrap();
+        // SAFETY: a library of the system's, which does nothing as it is loaded.
+        unsafe {
+            assert!(open_system(name).is_err() && open_ffmpeg(name).is_err());
+            drop(Library::new(name).expect("the ordinary search"));
+            drop(open_system("version.dll").expect("the system's"));
+        }
+        std::fs::remove_file(planted).unwrap();
+    }
 
     #[test]
     fn missing_ffmpeg_library_returns_unsupported_cleanly() {
