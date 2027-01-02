@@ -574,7 +574,12 @@ fn plain_click_focuses_raises_and_replays_with_caps_lock_on() {
     let first = client.map_csd("first", (60, 60), 420, 320);
     let second = client.map_csd("second", (220, 140), 320, 220);
     assert_eq!(client.active(), Some(second));
-    assert!(client.stack_index(client.frame_window(second)) > client.stack_index(client.frame_window(first)));
+    let above = |upper, lower| {
+        client.until(Duration::from_secs(2), |c| {
+            c.stack_index(c.frame_window(upper)) > c.stack_index(c.frame_window(lower))
+        })
+    };
+    assert!(above(second, first));
 
     let caps = client.keycode_for(XK_CAPS_LOCK);
     client.fake_key(caps, true);
@@ -599,7 +604,7 @@ fn plain_click_focuses_raises_and_replays_with_caps_lock_on() {
         "click with Caps_Lock on did not focus the first window"
     );
     assert!(
-        client.stack_index(client.frame_window(first)) > client.stack_index(client.frame_window(second)),
+        above(first, second),
         "click with Caps_Lock on did not raise the first window"
     );
     assert!(

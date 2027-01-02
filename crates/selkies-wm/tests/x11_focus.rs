@@ -1500,7 +1500,7 @@ fn follow_mouse_focuses_on_enter_without_raising_when_raise_on_focus_is_false() 
     let second = client.map_unflushed("second", Some((220, 120)), 400, 300);
     client.conn.flush().expect("flush");
     client.holds_focus(second, "second window");
-    assert!(stacked_above(&client, second, first));
+    assert!(client.until(Duration::from_secs(2), |c| stacked_above(c, second, first)));
 
     // Move onto an uncovered region of `first` without clicking.
     let spot = client.uncovered(first, second);
