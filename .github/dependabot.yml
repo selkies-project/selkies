@@ -128,6 +128,10 @@ updates:
       - dependency-name: sansio
       # The OpenH264 crates move with the copy crates/pixelflux/vendor patches
       - dependency-name: "openh264*"
+      # Later windows crates let fewer COM objects move between threads, which the
+      # capture, the camera, and the shell on Windows are written around
+      - dependency-name: "windows*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   # The devcontainers updater discovers `.devcontainer/**/devcontainer.json`
   # itself; naming the per-image directories makes it report them as not found

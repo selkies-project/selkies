@@ -71,7 +71,7 @@ aes = "0.9"
 des = "0.9"
 getrandom = "0.4"
 md-5 = "0.11"
-num-bigint = "0.4"
+num-bigint = "0.5"
 sha1 = "0.11"
 # Its TLS (the `tls` feature): the roots the system trusts, and a pinned certificate's fingerprint.
 rustls = { version = "0.23", optional = true }

@@ -84,7 +84,7 @@ mod system {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::screensaver::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     use crate::compositor::{Asked, Deaf};
 
@@ -141,7 +141,7 @@ mod system {
             }
             Err(_) => {
                 const IDLE: u32 = 8;
-                let options = HashMap::from([("reason", Value::from(WHY))]);
+                let options = HashMap::from([("reason", Variant::from(WHY))]);
                 bus.call_method(
                     Some("org.freedesktop.portal.Desktop"),
                     "/org/freedesktop/portal/desktop",

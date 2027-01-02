@@ -70,8 +70,7 @@ mod portal {
     use std::sync::mpsc::Sender;
 
     use zbus::export::ordered_stream::OrderedStreamExt as _;
-    use zbus::zvariant::{OwnedValue, Value};
-    use zbus::{Connection, Proxy};
+    use zbus::{Connection, OwnedVariant, Proxy, Variant};
 
     use crate::painter::Painter;
 
@@ -97,7 +96,7 @@ mod portal {
         let portal = Proxy::new(&bus, "org.freedesktop.portal.Desktop", path, settings).await?;
         // Before the question, so that no change falls between the two.
         let mut changes = portal.receive_signal("SettingChanged").await?;
-        let read = portal.call::<_, _, OwnedValue>("ReadOne", &(GROUP, KEY));
+        let read = portal.call::<_, _, OwnedVariant>("ReadOne", &(GROUP, KEY));
         let said = match read.await {
             Ok(said) => Some(said),
             // One before the second version of the interface.
@@ -110,7 +109,7 @@ mod portal {
         }
         while let Some(change) = changes.next().await {
             let body = change.body();
-            let Ok((group, key, value)) = body.deserialize::<(&str, &str, Value<'_>)>() else {
+            let Ok((group, key, value)) = body.deserialize::<(&str, &str, Variant<'_>)>() else {
                 continue;
             };
             if (group, key) == (GROUP, KEY)
@@ -124,10 +123,10 @@ mod portal {
     }
 
     /// The number in `value`, which the older question wraps once more.
-    pub(super) fn number(value: &Value<'_>) -> Option<f64> {
+    pub(super) fn number(value: &Variant<'_>) -> Option<f64> {
         match value {
-            Value::F64(size) => Some(*size),
-            Value::Value(inner) => number(inner),
+            Variant::F64(size) => Some(*size),
+            Variant::Variant(inner) => number(inner),
             _ => None,
         }
     }
@@ -192,10 +191,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn both_ways_the_portal_answers_are_read() {
-        use zbus::zvariant::Value;
-        assert_eq!(portal::number(&Value::F64(1.5)), Some(1.5));
-        let wrapped = Value::Value(Box::new(Value::F64(1.5)));
+        use zbus::Variant;
+        assert_eq!(portal::number(&Variant::F64(1.5)), Some(1.5));
+        let wrapped = Variant::Variant(Box::new(Variant::F64(1.5)));
         assert_eq!(portal::number(&wrapped), Some(1.5));
-        assert_eq!(portal::number(&Value::from("large")), None);
+        assert_eq!(portal::number(&Variant::from("large")), None);
     }
 }
