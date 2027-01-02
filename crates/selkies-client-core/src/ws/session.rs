@@ -855,27 +855,22 @@ pub(crate) async fn open_socket_as(
         .add_header(SEC_WEBSOCKET_PROTOCOL, protocol)
         .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
 
-    match &config.auth {
-        AuthConfig::None | AuthConfig::Token { .. } => {}
-        AuthConfig::Basic { username, password } => {
-            let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-            let header_val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
-                ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
-            })?;
-            builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
-                ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
-            })?;
-        }
-        AuthConfig::Cookie { cookie } => {
-            if !cookie.is_empty() {
-                let header_val = HeaderValue::from_str(cookie).map_err(|e| {
-                    ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
-                })?;
-                builder = builder.add_header(COOKIE, header_val).map_err(|e| {
-                    ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
-                })?;
-            }
-        }
+    if let AuthConfig::Basic { username, password } = &config.auth {
+        let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
+        let header_val = HeaderValue::from_str(&format!("Basic {encoded}"))
+            .map_err(|e| ClientCoreError::Auth(format!("invalid Basic auth header value: {e}")))?;
+        builder = builder
+            .add_header(AUTHORIZATION, header_val)
+            .map_err(|e| ClientCoreError::Transport(format!("failed to set Authorization: {e}")))?;
+    }
+    let cookies = config.cookies();
+    if !cookies.is_empty() {
+        let header_val = HeaderValue::from_str(&cookies).map_err(|e| {
+            ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
+        })?;
+        builder = builder
+            .add_header(COOKIE, header_val)
+            .map_err(|e| ClientCoreError::Transport(format!("failed to set Cookie header: {e}")))?;
     }
 
     let failed = |err| map_ws_connect_error(err, &normalized.uri);
@@ -2830,6 +2825,8 @@ mod tests {
                     Some("selkies, selkies.token.c2Vzc2lvbi1zZWNyZXQtdG9rZW4")
                 );
                 assert_eq!(req.uri().query(), None);
+                let cookie = req.headers().get(COOKIE);
+                assert_eq!(cookie.and_then(|v| v.to_str().ok()), Some("proxy=lets-in"));
 
                 // Read capabilities + initial SETTINGS + START_VIDEO + START_AUDIO.
                 let mut handshake = Vec::with_capacity(8);
@@ -2879,6 +2876,7 @@ mod tests {
             cfg.auth = AuthConfig::Token {
                 token: "session-secret-token".to_owned(),
             };
+            cfg.cookie = "proxy=lets-in".to_owned();
             cfg.tls_policy = TlsPolicy::Tofu {
                 store: pin_store.clone(),
             };

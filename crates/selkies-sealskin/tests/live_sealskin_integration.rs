@@ -17,6 +17,7 @@
 //!
 //! The test of home directories and files takes `SEALSKIN_LIVE_KEY_FILE` instead, the key file of a
 //! user with storage, and two applications: `web`, which opens links, and `office`, which opens files.
+//! The test of a room takes the key file of a user one of whose running sessions is a room.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -243,10 +244,9 @@ async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
     }
 }
 
-/// What the server takes and answers for home directories, links, and files, as it is.
-#[tokio::test]
-#[ignore = "needs live SealSkin server (SEALSKIN_LIVE_KEY_FILE)"]
-async fn live_sealskin_homes_links_and_files() {
+/// The client of the user whose key file `SEALSKIN_LIVE_KEY_FILE` names, who trusts the certificate the
+/// server shows.
+async fn user() -> SealSkinClient {
     let path = std::env::var("SEALSKIN_LIVE_KEY_FILE").expect("SEALSKIN_LIVE_KEY_FILE env var");
     let raw = std::fs::read_to_string(path).expect("the key file");
     let ParsedKeyFile::KeyFile(key) = ParsedKeyFile::parse(&raw).expect("a key file") else {
@@ -258,14 +258,54 @@ async fn live_sealskin_homes_links_and_files() {
     };
     let client = SealSkinClient::new(profile.clone()).expect("create SealSkinClient");
     let status = client.status().await;
-    let client = match status.as_ref().err().and_then(SealSkinError::untrusted) {
-        // The user trusts the one it shows.
+    match status.as_ref().err().and_then(SealSkinError::untrusted) {
         Some(shown) => {
             profile.tls_policy = TlsPolicy::PinnedSha256(shown.fingerprint.clone());
             SealSkinClient::new(profile).expect("create SealSkinClient")
         }
         None => client,
-    };
+    }
+}
+
+/// A session of one's own that others take part in shows its picture as any other does.
+#[tokio::test]
+#[ignore = "needs live SealSkin server (SEALSKIN_LIVE_KEY_FILE)"]
+async fn live_sealskin_room_among_the_sessions_shows_its_picture() {
+    let client = user().await;
+    let sessions = client.list_sessions().await.expect("the sessions");
+    let rooms = sessions.iter().filter(|session| {
+        let url = session.url.as_deref().unwrap_or_default();
+        url.contains("/room/")
+    });
+    let mut shown = 0;
+    for room in rooms {
+        let handoff = client.session_handoff(room, None);
+        let config = client.prepare_session_config(&handoff).await;
+        let mut config = config.expect("where it is");
+        config.read_address();
+        let stream = WsTransport::connect(config).await;
+        let stream = stream.expect("the stream of the room");
+        let picture = async {
+            while let Some(event) = stream.recv_event().await {
+                if let TransportEvent::VideoFrame(_) | TransportEvent::JpegStripe(_) = event {
+                    return;
+                }
+            }
+            panic!("the stream ended without a picture");
+        };
+        let picture = tokio::time::timeout(Duration::from_secs(20), picture).await;
+        picture.expect("a picture in time");
+        stream.close().await.expect("closed");
+        shown += 1;
+    }
+    assert!(shown > 0, "none of {} sessions is a room", sessions.len());
+}
+
+/// What the server takes and answers for home directories, links, and files, as it is.
+#[tokio::test]
+#[ignore = "needs live SealSkin server (SEALSKIN_LIVE_KEY_FILE)"]
+async fn live_sealskin_homes_links_and_files() {
+    let client = user().await;
     println!("status: {:?}", client.status().await.expect("status"));
 
     let home = "live-test-home";

@@ -355,6 +355,10 @@ pub struct ClientConfig {
     /// Authentication mode and credentials.
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Cookies a proxy in front of the server lets the requests through by, which go beside the
+    /// credentials: one that serves a SealSkin room asks for the same token as the server behind it.
+    #[serde(skip)]
+    pub cookie: String,
     /// Logical display identifier (`"primary"` or `"display2"`).
     #[serde(default = "default_display_id")]
     pub display_id: String,
@@ -412,6 +416,7 @@ impl PartialEq for ClientConfig {
             && self.transport == other.transport
             && self.transport_choice == other.transport_choice
             && self.auth == other.auth
+            && self.cookie == other.cookie
             && self.display_id == other.display_id
             && self.display_position == other.display_position
             && self.initial_width == other.initial_width
@@ -436,6 +441,7 @@ impl ClientConfig {
             client_id: String::new(),
             leave_webrtc: false,
             auth: AuthConfig::None,
+            cookie: String::new(),
             display_id: default_display_id(),
             display_position: None,
             initial_width: default_width(),
@@ -447,6 +453,18 @@ impl ClientConfig {
             tls_fingerprint: None,
             tls_policy: TlsPolicy::SystemRoots,
             reach: Reach::Anywhere,
+        }
+    }
+
+    /// The value of the `Cookie` header the requests of this session carry, empty where they have none.
+    #[must_use]
+    pub fn cookies(&self) -> String {
+        match &self.auth {
+            AuthConfig::Cookie { cookie } if self.cookie.is_empty() => cookie.clone(),
+            AuthConfig::Cookie { cookie } if !cookie.is_empty() => {
+                format!("{cookie}; {}", self.cookie)
+            }
+            _ => self.cookie.clone(),
         }
     }
 

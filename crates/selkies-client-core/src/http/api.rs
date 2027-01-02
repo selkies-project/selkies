@@ -186,6 +186,8 @@ pub struct SelkiesHttpClient {
     base_prefix: String,
     host_key: String,
     auth: AuthConfig,
+    /// What each request has in its `Cookie` header.
+    cookies: String,
 }
 
 impl SelkiesHttpClient {
@@ -209,6 +211,7 @@ impl SelkiesHttpClient {
             base_prefix,
             host_key,
             auth: config.auth.clone(),
+            cookies: config.cookies(),
         })
     }
 
@@ -790,14 +793,13 @@ impl SelkiesHttpClient {
                     .header(HeaderName::from_static(SELKIES_TOKEN_HEADER), token_val)
                     .header(header::AUTHORIZATION, bearer_val);
             }
-            AuthConfig::Cookie { cookie } => {
-                if !cookie.is_empty() {
-                    let cookie_val = HeaderValue::from_str(cookie).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid characters in Cookie header: {e}"))
-                    })?;
-                    req_builder = req_builder.header(header::COOKIE, cookie_val);
-                }
-            }
+            AuthConfig::Cookie { .. } => {}
+        }
+        if !self.cookies.is_empty() {
+            let cookie_val = HeaderValue::from_str(&self.cookies).map_err(|e| {
+                ClientCoreError::Auth(format!("invalid characters in Cookie header: {e}"))
+            })?;
+            req_builder = req_builder.header(header::COOKIE, cookie_val);
         }
 
         for &(name, value) in extra_headers {
@@ -1252,6 +1254,7 @@ mod tests {
         cfg.auth = AuthConfig::Token {
             token: "tok-secret-123".to_owned(),
         };
+        cfg.cookie = "proxy=lets-in".to_owned();
         let client = SelkiesHttpClient::new(&cfg).expect("create http client");
 
         let status = client.status().await.expect("GET /api/status");
@@ -1310,6 +1313,8 @@ mod tests {
                 req.headers.get("authorization").map(String::as_str),
                 Some("Bearer tok-secret-123")
             );
+            let cookie = req.headers.get("cookie").map(String::as_str);
+            assert_eq!(cookie, Some("proxy=lets-in"));
         }
         let upload_req = &recorded[7];
         assert_eq!(
