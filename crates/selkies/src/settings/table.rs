@@ -3176,6 +3176,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
             "together",
             "fireworks",
             "cerebras",
+            "aiapi-network",
             "ollama",
             "lmstudio",
             "llamacpp",

@@ -145,6 +145,11 @@ pub const PROVIDERS: &[Provider] = &[
         "https://api.fireworks.ai/inference/v1",
     ),
     hosted("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
+    hosted(
+        "aiapi-network",
+        "AI API (aiapi.network)",
+        "https://api.aiapi.network/v1",
+    ),
     local("ollama", "Ollama", "http://localhost:11434/v1", Key::None),
     local(
         "lmstudio",
