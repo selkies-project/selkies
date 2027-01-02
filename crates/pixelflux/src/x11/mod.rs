@@ -31,7 +31,7 @@
 //! connection, so there is no shared X state to serialize here.
 
 use std::cell::Cell;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -617,6 +617,19 @@ pub(super) fn readable(conn: &RustConnection, timeout: Duration) -> bool {
         tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
     };
     unsafe { libc::ppoll(&mut poll, 1, &deadline, std::ptr::null()) > 0 }
+}
+
+/// Whether the X server behind the connection `fd` is gone, as the kernel says: it costs one
+/// system call and no request, so a server that is only busy holds nobody up.
+fn server_gone(fd: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: one pollfd for the duration of a call that waits for nothing.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) } > 0;
+    ready && poll.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Wait until a frame like the last finds room on its consumers' paths
@@ -1694,9 +1707,8 @@ where
     let mut planes_mode = false;
     // Whether the session would take planes but for the still refresh reading the pixels.
     let mut planes_but_still = false;
-    // Frames between root-geometry polls (auto-adjust); ~0.5s at 60fps.
-    const GEOMETRY_POLL_FRAMES: i32 = 30;
-    let mut geometry_check = 0i32;
+    const GEOMETRY_POLL: Duration = Duration::from_millis(500);
+    let mut geometry_due = Instant::now();
     let mut grab_failures = 0u32;
 
     let result = (|| -> Result<(), String> {
@@ -1711,12 +1723,18 @@ where
                 None => wait_for_frame(&conn, damage.as_ref(), &pace, frame_dur),
             };
             let woke = Instant::now();
-            if shared.as_ref().is_some_and(|grab| grab.fb.retired()) {
+            // A server that was killed retires nothing: its framebuffer outlives it and reads on
+            // as its last picture. It draws no more either, so a change in it needs no look.
+            let gone = || trigger == TickTrigger::Timer && server_gone(conn.stream().as_raw_fd());
+            if shared
+                .as_ref()
+                .is_some_and(|grab| grab.fb.retired() || gone())
+            {
                 if let Some(grab) = shared.take() {
                     grab.fb.close(&conn);
                 }
                 rewatch = true;
-                geometry_check = 0;
+                geometry_due = woke;
             }
             // Every grab is published; without Damage the still check never matters, since
             // nothing pulls a frame forward.
@@ -1774,12 +1792,14 @@ where
             // starts following it from that point on. Grab-failure recovery enters
             // regardless of auto_adjust: a fixed-size region has no other re-clamp
             // path after an external root shrink, and without one the capture dies at
-            // the failure cap instead of recovering.
-            geometry_check = geometry_check.saturating_sub(1);
-            if (rsettings.auto_adjust_screen_capture_size || grab_failures > 0)
-                && geometry_check <= 0
+            // the failure cap instead of recovering. Such a region is looked at without a
+            // failure as well, since one cut to a smaller root grabs on at that size once the
+            // root has grown again; a shared framebuffer is retired by either change, and is
+            // None here in the frame that finds it so, which spares its reads the round trip.
+            if (rsettings.auto_adjust_screen_capture_size || grab_failures > 0 || shared.is_none())
+                && woke >= geometry_due
             {
-                geometry_check = GEOMETRY_POLL_FRAMES;
+                geometry_due = woke + GEOMETRY_POLL;
                 if let Some(g) = conn.get_geometry(root).ok().and_then(|c| c.reply().ok()) {
                     // A root shrink can strand even a previously-valid offset past
                     // the new edge; re-clamp it against the live root.
@@ -1977,7 +1997,7 @@ where
                 // geometry immediately, and only give up if it never recovers.
                 pool.recycle(idx);
                 grab_failures += 1;
-                geometry_check = 0;
+                geometry_due = Instant::now();
                 if grab_failures > 120 {
                     // A burn-out usually means the X connection itself is gone
                     // (Xorg restart, VT switch): every request fails until the
@@ -2024,7 +2044,7 @@ where
                         return Err(format!("capture could not recover: {e}"));
                     }
                     grab_failures = 0;
-                    geometry_check = 0;
+                    geometry_due = Instant::now();
                     // A screen another client has made too small for the region is waited for: it
                     // is there again once that client gives it back.
                     let room = |root: u16, at: i16| i32::from(root) - i32::from(at) >= 2;
@@ -2873,7 +2893,9 @@ mod cursor_tests {
 mod damage_tests {
     //! The `x11_damage` tests need an X server of their own, quiet enough that nothing else
     //! repaints it: `DISPLAY=:N cargo test x11_damage -- --ignored --nocapture`; the
-    //! `x11_framebuffer` ones one that shares its framebuffer, as the images' Xvfb does.
+    //! `x11_framebuffer` ones one that shares its framebuffer, as the images' Xvfb does. The
+    //! `x11_own_server` tests start that Xvfb from `PATH` themselves, on a `$DISPLAY` that no
+    //! server is on yet, and want `xrandr` beside it; they run one at a time.
 
     use super::*;
     use crate::pipeline::Damage as Changed;
@@ -3213,6 +3235,154 @@ mod damage_tests {
                 "decoded {mean:?}, painted {want:?}"
             );
         }
+    }
+
+    /// An X server of a test's own, on `$DISPLAY`.
+    struct OwnServer(std::process::Child);
+
+    impl OwnServer {
+        fn start() -> Self {
+            assert!(x11rb::connect(None).is_err(), "a server is on $DISPLAY");
+            let display = std::env::var("DISPLAY").expect("DISPLAY");
+            let child = std::process::Command::new("Xvfb")
+                .args([&display, "-screen", "0", "640x480x24", "-nolisten", "tcp"])
+                .arg("-noreset")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("Xvfb");
+            let server = Self(child);
+            assert!(soon(|| x11rb::connect(None).is_ok()), "Xvfb answers");
+            server
+        }
+
+        /// End it as a crash does, its framebuffer not retired.
+        fn kill(mut self) {
+            self.0.kill().expect("kill");
+            self.0.wait().expect("wait");
+        }
+    }
+
+    impl Drop for OwnServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether `reached` within twenty seconds.
+    fn soon(mut reached: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            if reached() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Run `test` beside a capture of the 640x480 at the root's corner, as a page's fixed size
+    /// is captured; it is handed a check of the picture shown last: its size and its color.
+    fn beside_a_capture(test: impl FnOnce(&mut dyn FnMut((usize, usize), (u8, u8, u8)) -> bool)) {
+        use crate::encoders::codec::{Codec, VIDEO_HEADER_LEN};
+        use crate::webcam::decode::{Codec as DecCodec, Decoder, VideoDecoder};
+        use crate::x11::gpu_test_support::{decoded_mean, painted_ycbcr};
+        let settings = CaptureSettings {
+            codec: Codec::H264,
+            use_cpu: true,
+            video_streaming_mode: true,
+            target_fps: 60.0,
+            width: 640,
+            height: 480,
+            ..Default::default()
+        };
+        let controls = Arc::new(Controls::new(&settings));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tid_tx, _tid_rx) = std::sync::mpsc::channel();
+        let capture = {
+            let controls = controls.clone();
+            thread::spawn(move || {
+                run_capture(settings, controls, tid_tx, move |stripes| {
+                    for s in stripes {
+                        let _ = tx.send(s.data.to_vec());
+                    }
+                })
+            })
+        };
+        let mut dec = VideoDecoder::new(DecCodec::H264).expect("H.264 decoder");
+        let mut shown = ((0, 0), [0.0; 3]);
+        let mut shows = |size: (usize, usize), color: (u8, u8, u8)| {
+            soon(|| {
+                for pkt in rx.try_iter() {
+                    let mean = decoded_mean(&mut dec, &pkt[VIDEO_HEADER_LEN..]);
+                    let frame = dec.frame().expect("decoded frame");
+                    shown = ((frame.width, frame.height), mean);
+                }
+                let near = shown.1.iter().zip(painted_ycbcr(color));
+                shown.0 == size && near.into_iter().all(|(got, want)| (got - want).abs() < 2.0)
+            })
+        };
+        test(&mut shows);
+        let info = controls.report.info();
+        controls.stop.store(true, Ordering::Relaxed);
+        capture.join().expect("capture").expect("capture ran");
+        assert_eq!(info.capture, "Framebuffer", "{}", info.capture_reason);
+    }
+
+    /// A server that was killed and started again is captured: its framebuffer outlives it in this
+    /// process, and would be read as its last picture for good.
+    #[test]
+    #[ignore]
+    fn x11_own_server_that_was_killed_is_captured_once_it_is_back() {
+        let server = OwnServer::start();
+        fill(0x00c0_4020, 0, 0, 640, 480);
+        beside_a_capture(|shows| {
+            assert!(shows((640, 480), (0xc0, 0x40, 0x20)));
+            server.kill();
+            let _server = OwnServer::start();
+            fill(0x0020_40c0, 0, 0, 640, 480);
+            assert!(shows((640, 480), (0x20, 0x40, 0xc0)), "the old picture");
+        });
+    }
+
+    /// A screen that another client made smaller and then gave its size back is captured whole.
+    #[test]
+    #[ignore]
+    fn x11_own_server_whose_screen_was_put_back_is_captured_whole() {
+        let _server = OwnServer::start();
+        let resize = |args: &[&str]| {
+            let _ = std::process::Command::new("xrandr").args(args).output();
+        };
+        let size = || {
+            let (conn, screen) = x11rb::connect(None).expect("connect");
+            let root = &conn.setup().roots[screen];
+            (root.width_in_pixels, root.height_in_pixels)
+        };
+        fill(0x00c0_4020, 0, 0, 640, 480);
+        beside_a_capture(|shows| {
+            assert!(shows((640, 480), (0xc0, 0x40, 0x20)));
+            resize(&["--fb", "320x240"]);
+            assert_eq!(size(), (320, 240));
+            fill(0x0020_c040, 0, 0, 320, 240);
+            assert!(shows((320, 240), (0x20, 0xc0, 0x40)));
+            resize(&["--fb", "640x480"]);
+            assert_eq!(size(), (640, 480));
+            fill(0x0020_40c0, 0, 0, 640, 480);
+            assert!(shows((640, 480), (0x20, 0x40, 0xc0)), "cut to 320x240");
+        });
+    }
+
+    /// The end of a connection is seen without a request, and a server that says something, or
+    /// nothing, is there.
+    #[test]
+    fn a_server_that_closed_its_end_is_gone() {
+        use std::io::Write;
+        let (ours, mut servers) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        assert!(!server_gone(ours.as_raw_fd()));
+        servers.write_all(&[0; 32]).expect("an event");
+        assert!(!server_gone(ours.as_raw_fd()));
+        drop(servers);
+        assert!(server_gone(ours.as_raw_fd()));
     }
 
     /// A cursor that changes its image without moving reaches the frames sent, though no
