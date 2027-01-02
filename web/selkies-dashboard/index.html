@@ -34,6 +34,13 @@
         return fetch('api/status', { credentials: 'same-origin', signal: AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined });
       }).then(function (r) { if (r.ok) return r.json(); throw new Error('status: ' + r.status); })
         .catch(function (e) { console.warn('Error detecting initial mode: ' + e); });
+      // A page whose last session ran over WebRTC asks for the ICE servers along with it, as a relay takes round trips
+      // of its own once they are known. The core adds the token of a URL that carries one, and asks itself there.
+      try {
+        if (!/token=/.test(location.href) && localStorage.getItem((location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_') + '_stream_mode') === 'webrtc') {
+          window.__SELKIES_TURN__ = fetch('api/turn', { credentials: 'same-origin' }).catch(function () { return null; });
+        }
+      } catch (e) { /* no storage to read */ }
       // Where that is WebTransport, the owner's session is opened while the core still loads, in a worker the core then
       // loads its socket into: a session cannot move to another. Whatever is missing, the core opens one as ever.
       window.__SELKIES_STATUS__.then(function (status) {

@@ -435,7 +435,9 @@ export class WebRTCClient {
     _closed = false;
     /** Identifies the latest playback request on the current connection. */
     _playGeneration = 0;
-    rtcPeerConfig!: PeerConfig;
+    rtcPeerConfig!: PeerConfig | Promise<PeerConfig>;
+    /** Settled once the peer connection has its configuration, before which no offer and no candidate is taken. */
+    _configured: Promise<void> = Promise.resolve();
     peerConnection!: RTCPeerConnection | null;
     _micTransceiver!: RTCRtpTransceiver | null | undefined;
     _micStream!: MediaStream | null | undefined;
@@ -504,7 +506,7 @@ export class WebRTCClient {
 		/** Accept only relay ICE candidates and force `iceTransportPolicy` to `relay`. */
 		this.forceTurn = false;
 
-		/** Configuration handed to `RTCPeerConnection`. */
+		/** Configuration handed to `RTCPeerConnection`, or the promise of it. */
 		this.rtcPeerConfig = {
 			"lifetimeDuration": "86400s",
 			"iceServers": [
@@ -670,7 +672,8 @@ export class WebRTCClient {
 			this._setDebug("Rejecting non-relay ICE candidate: " + JSON.stringify(icecandidate));
 			return;
 		}
-		this.peerConnection!.addIceCandidate(icecandidate).catch(this._setError);
+		const pc = this.peerConnection!;
+		void this._configured.then((): Promise<void> => pc.addIceCandidate(icecandidate)).catch(this._setError);
 	}
 
 	/**
@@ -701,7 +704,8 @@ export class WebRTCClient {
 				return;
 		}
 		console.log("Received remote SDP", sdp);
-		this.peerConnection!.setRemoteDescription(sdp).then((): void => {
+		const pc = this.peerConnection!;
+		this._configured.then((): Promise<void> => pc.setRemoteDescription(sdp)).then((): void => {
 			this._setDebug("received SDP offer, creating answer");
 			this._prepareUplinkTransceivers(sdp.sdp);
 			this.peerConnection!.createAnswer()
@@ -1715,19 +1719,28 @@ export class WebRTCClient {
 
 	/**
 	 * Creates the peer connection (relay-only when `forceTurn` is set) and
-	 * connects the signaling client, which starts the offer/answer exchange.
+	 * connects the signaling client, which starts the offer/answer exchange,
+	 * without waiting for a configuration still on its way.
 	 * The browser asks the STUN and TURN servers for its addresses meanwhile,
 	 * rather than once the offer is there, which a relay takes two round trips
 	 * to answer.
 	 */
 	connect(): void {
 		if (this._closed) return;
-		const config: RTCConfiguration = { ...this.rtcPeerConfig, iceCandidatePoolSize: 1 };
-		if (this.forceTurn) {
-			this._setStatus("forcing use of TURN server");
-			config.iceTransportPolicy = "relay";
-		}
-		this.peerConnection = new RTCPeerConnection(config);
+		if (this.forceTurn) this._setStatus("forcing use of TURN server");
+		const policy: RTCConfiguration = this.forceTurn ? { iceTransportPolicy: "relay" } : {};
+		const pending = this.rtcPeerConfig;
+		const pc = new RTCPeerConnection(pending instanceof Promise ? policy : { ...pending, iceCandidatePoolSize: 1, ...policy });
+		this.peerConnection = pc;
+		this._configured = pending instanceof Promise ? pending.then((config: PeerConfig): void => {
+			this.rtcPeerConfig = config;
+			if (pc.signalingState === "closed") return;
+			// What a connection takes once it exists; any other member is refused along with the servers.
+			const { iceServers, iceTransportPolicy } = config;
+			pc.setConfiguration({ iceServers, iceTransportPolicy, iceCandidatePoolSize: 1, ...policy });
+		}).catch((e: unknown): void => {
+			this._setError("No ICE servers: " + e);
+		}) : Promise.resolve();
 		this.peerConnection.ontrack = this._ontrack.bind(this);
 		this.peerConnection.onicecandidate = this._onPeerICE.bind(this);
 		this.peerConnection.ondatachannel = this._onPeerdDataChannel.bind(this);

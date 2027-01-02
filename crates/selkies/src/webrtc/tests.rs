@@ -2221,6 +2221,23 @@ mod probe {
             StatusCode::SERVICE_UNAVAILABLE,
             "503 while the service starts"
         );
+        // A socket is held for the start instead. The request carries no connection to upgrade,
+        // so a served one is refused as 426 here.
+        let socket = tokio::spawn({
+            let request = Request::get("/api/ws")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap();
+            let router = router();
+            async move { router.oneshot(request).await.unwrap().status() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!socket.is_finished(), "held while the service starts");
+        service.set_rtc_config(Some("{}".into()), Vec::new());
+        assert_eq!(socket.await.unwrap(), StatusCode::UPGRADE_REQUIRED);
         service.begin().await.unwrap();
         assert_eq!(status(router(), "/api/ws").await, StatusCode::NO_CONTENT);
         assert_eq!(
