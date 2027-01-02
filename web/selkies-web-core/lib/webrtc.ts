@@ -137,6 +137,21 @@ export function isPeerConfig(value: unknown): value is PeerConfig {
 	return isRecord(value) && (value.iceServers === undefined || Array.isArray(value.iceServers));
 }
 
+/** How old a configuration that names no lifetime may get before a connection asks for it again. */
+const CONFIG_AGE_MS = 60 * 60 * 1000;
+/** How long an offer waits for a configuration asked for again, before it is answered with the last one. */
+const CONFIG_WAIT_MS = 1000;
+
+/**
+ * How old a configuration may get before a connection asks for it again: a
+ * quarter of its lifetime, since the server may have held it for half of that
+ * before, and the connection has to live on it as well.
+ */
+function configAgeMs({ lifetimeDuration }: PeerConfig): number {
+	const seconds = Number.parseFloat(lifetimeDuration ?? '');
+	return seconds > 0 ? seconds * 1000 / 4 : CONFIG_AGE_MS;
+}
+
 /** The server's settings document: each setting's entry by name. */
 export interface SettingsPayload {
 	settings?: Record<string, ServerSettingEntry> | null;
@@ -436,6 +451,14 @@ export class WebRTCClient {
     /** Identifies the latest playback request on the current connection. */
     _playGeneration = 0;
     rtcPeerConfig!: PeerConfig | Promise<PeerConfig>;
+    /** Asks for the configuration again, as its TURN credentials end; rejects where there is no answer. */
+    renewPeerConfig: ((signal: AbortSignal) => Promise<PeerConfig>) | null = null;
+    /** When the configuration came, by the clock that runs on while the machine sleeps. */
+    _configCameAt: number | null = null;
+    /** Ends the last request for the configuration. */
+    _renewal = new AbortController();
+    /** Starts the time an offer waits for the configuration (`_currentConfig`). */
+    _offerCame: () => void = () => {};
     /** Settled once the peer connection has its configuration, before which no offer and no candidate is taken. */
     _configured: Promise<void> = Promise.resolve();
     peerConnection!: RTCPeerConnection | null;
@@ -705,6 +728,7 @@ export class WebRTCClient {
 		}
 		console.log("Received remote SDP", sdp);
 		const pc = this.peerConnection!;
+		this._offerCame();
 		this._configured.then((): Promise<void> => pc.setRemoteDescription(sdp)).then((): void => {
 			this._setDebug("received SDP offer, creating answer");
 			this._prepareUplinkTransceivers(sdp.sdp);
@@ -1719,6 +1743,43 @@ export class WebRTCClient {
 	}
 
 	/**
+	 * Keeps a configuration that came, for this connection and the next.
+	 * @param config
+	 * @returns The same configuration.
+	 */
+	_keepConfig(config: PeerConfig): PeerConfig {
+		this.rtcPeerConfig = config;
+		this._configCameAt = Date.now();
+		return config;
+	}
+
+	/**
+	 * The configuration for a connection made now: the one the page has, or,
+	 * once that is old (`configAgeMs`), the promise of a new one, as a relay
+	 * refuses credentials past their lifetime. The request runs beside the
+	 * signaling, over a path that may still be cut, so an offer waits for it no
+	 * longer than `CONFIG_WAIT_MS` and is answered with the old one after that,
+	 * as where the request fails; an answer that comes later is the next
+	 * connection's. So is every one on an engine that takes no configuration
+	 * once a connection is made.
+	 * @returns
+	 */
+	_currentConfig(): PeerConfig | Promise<PeerConfig> {
+		const config = this.rtcPeerConfig;
+		const keep = (came: PeerConfig): PeerConfig => this._keepConfig(came);
+		if (config instanceof Promise) return config.then(keep);
+		this._configCameAt ??= Date.now();
+		if (!this.renewPeerConfig || Date.now() - this._configCameAt < configAgeMs(config)) return config;
+		this._renewal.abort();
+		this._renewal = new AbortController();
+		const renewed = this.renewPeerConfig(this._renewal.signal).then(keep).catch((): PeerConfig => config);
+		if (!('setConfiguration' in RTCPeerConnection.prototype)) return config;
+		return Promise.race([renewed, new Promise<PeerConfig>((resolve) => {
+			this._offerCame = (): void => { setTimeout(resolve, CONFIG_WAIT_MS, config); };
+		})]);
+	}
+
+	/**
 	 * Creates the peer connection (relay-only when `forceTurn` is set) and
 	 * connects the signaling client, which starts the offer/answer exchange,
 	 * without waiting for a configuration still on its way.
@@ -1730,11 +1791,10 @@ export class WebRTCClient {
 		if (this._closed) return;
 		if (this.forceTurn) this._setStatus("forcing use of TURN server");
 		const policy: RTCConfiguration = this.forceTurn ? { iceTransportPolicy: "relay" } : {};
-		const pending = this.rtcPeerConfig;
+		const pending = this._currentConfig();
 		const pc = new RTCPeerConnection(pending instanceof Promise ? policy : { ...pending, iceCandidatePoolSize: 1, ...policy });
 		this.peerConnection = pc;
 		this._configured = pending instanceof Promise ? pending.then((config: PeerConfig): void => {
-			this.rtcPeerConfig = config;
 			if (pc.signalingState === "closed") return;
 			// What a connection takes once it exists; any other member is refused along with the servers.
 			const { iceServers, iceTransportPolicy } = config;

@@ -14,11 +14,19 @@
  * leaves the offer answered without them; that one which arrives for a closed
  * connection leaves it alone; and that a relay-only page is so throughout.
  *
+ * A page open for longer than its TURN credentials live is driven over a clock
+ * of the audit's: a later connection asks for the servers again once the
+ * answer has aged, and not before; the request holds the offer back for a
+ * moment at most, and where it fails or takes longer the connection has the
+ * servers of before.
+ *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import type { PeerConfig } from '../../web/selkies-web-core/lib/webrtc.ts';
 import type { WebRTCSignaling } from '../../web/selkies-web-core/lib/signaling.ts';
+import { join } from 'node:path';
+import { bind, literal, readSource, WEB } from './core_source.ts';
 import { standIn } from './stand_in.ts';
 
 let failed = 0;
@@ -106,11 +114,110 @@ function connecting(forceTurn = false) {
   await settle();
   check('a closed connection is left alone', did, ['made 0 all', 'signaling']);
 }
+
+/** The audit's clock. */
+let clock = Date.now();
+Date.now = (): number => clock;
+const HOUR = 60 * 60 * 1000;
+
+/** A page connected with an answer of this lifetime, whose next ones the audit gives in the order they are asked for. */
+async function connected(lifetimeDuration?: string) {
+  const { client, config, signal } = connecting();
+  const asked: (PromiseWithResolvers<PeerConfig> & { signal: AbortSignal })[] = [];
+  client.renewPeerConfig = (signal) => {
+    did.push('asked');
+    const answer = { ...Promise.withResolvers<PeerConfig>(), signal };
+    asked.push(answer);
+    return answer.promise;
+  };
+  config.resolve({ ...CONFIG, lifetimeDuration });
+  await settle();
+  /** Connects again this much later, as after a cut. */
+  const again = (later: number): void => { clock += later; did = []; client.reset(); };
+  return { again, asked, signal };
+}
+const NEW: PeerConfig = { iceServers: [{ urls: 'stun:b.test' }, { urls: 'turn:b.test' }, { urls: 'turns:b.test' }], lifetimeDuration: '86400s' };
+const MADE = ['made 2 all', 'signaling'];
+const ASKED = ['asked', 'made 0 all', 'signaling'];
+const ANSWERED = ['offer', 'candidate', 'answer'];
+
+{
+  const { again, asked, signal } = await connected('86400s');
+  again(5 * HOUR);
+  check('credentials good for a day are used again five hours later', did, MADE);
+  again(2 * HOUR);
+  signal();
+  await settle();
+  check('two hours on they are asked for again, beside the signaling, and the offer waits', did, ASKED);
+  asked[0].resolve(NEW);
+  await settle();
+  check('the connection has the new ones', did, [...ASKED, 'configured 3 all', ...ANSWERED]);
+  again(5 * HOUR);
+  check('and so has the next, which does not ask', did, ['made 3 all', 'signaling']);
+}
+{
+  const { again } = await connected();
+  again(HOUR - 1);
+  check('an answer that names no lifetime is used for an hour', did, MADE);
+  again(1);
+  check('and asked for again after it', did, ASKED);
+}
+{
+  const { again, asked, signal } = await connected('3600s');
+  again(HOUR);
+  asked[0].reject(new Error('refused'));
+  signal();
+  await settle();
+  check('a request that fails leaves the connection the old ones', did, [...ASKED, 'configured 2 all', ...ANSWERED]);
+  again(0);
+  check('and the next asks again', did, ASKED);
+  again(0);
+  check('having ended the requests before it', asked.map((a) => String(a.signal.aborted)), ['true', 'true', 'false']);
+}
+{
+  const { again, asked, signal } = await connected('3600s');
+  again(HOUR);
+  signal();
+  const offered = performance.now();
+  while (!did.includes('answer') && performance.now() - offered < 3000) await settle();
+  check('an offer is answered with the old ones where none come for a second', did, [...ASKED, 'configured 2 all', ...ANSWERED]);
+  asked[0].resolve(NEW);
+  await settle();
+  again(0);
+  check('and those that come later are the next connection\'s', did, ['made 3 all', 'signaling']);
+}
+{
+  const taken = Object.getOwnPropertyDescriptor(FakePeer.prototype, 'setConfiguration');
+  if (!taken) throw new Error('the stand-in takes no configuration');
+  const { again, asked } = await connected('3600s');
+  Reflect.deleteProperty(FakePeer.prototype, 'setConfiguration');
+  again(HOUR);
+  check('an engine that takes none once a connection is made connects at once', did, ['asked', ...MADE]);
+  asked[0].resolve(NEW);
+  await settle();
+  again(0);
+  check('and has the new ones on the next', did, ['made 3 all', 'signaling']);
+  Object.defineProperty(FakePeer.prototype, 'setConfiguration', taken);
+}
 {
   const { config } = connecting(true);
   config.resolve(CONFIG);
   await settle();
   check('a relay-only page is so from the start', did, ['made 0 relay', 'signaling', 'configured 2 relay']);
+}
+
+// The core's own request, with the page's token in the URL: asked as the first one was answered.
+{
+  const source = readSource(join(WEB, 'selkies-wr-core.ts'));
+  for (const withToken of [true, false]) {
+    const headers: unknown[] = [];
+    const ask = bind(literal(source, 'askTurn'), {
+      asksWithToken: withToken, getRoutePrefix: () => '', sessionAuthHeaders: () => ({ Authorization: 'Bearer t' }),
+      fetch: (_url: string, options: RequestInit) => { headers.push(options.headers); },
+    });
+    ask(new AbortController().signal);
+    check(`the servers are asked for ${withToken ? 'with' : 'without'} the token where the first request was taken so`, headers.map((h) => JSON.stringify(h)), [withToken ? '{"Authorization":"Bearer t"}' : '{}']);
+  }
 }
 
 said(`[webrtc-late-config] ${failed ? 'FAILED' : 'OK'}`);

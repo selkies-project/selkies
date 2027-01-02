@@ -4576,19 +4576,26 @@ perms = parsed;
 			const early = window.__SELKIES_TURN__;
 			delete window.__SELKIES_TURN__;
 			// The page asks without the token, so a request the server refused for that is made again with it.
+			let asksWithToken = true;
+			const askTurn = (signal?: AbortSignal): Promise<Response> => fetch(getRoutePrefix() + "/api/turn", { headers: asksWithToken ? sessionAuthHeaders() : {}, signal });
+			const peerConfigOf = async (response: Response): Promise<PeerConfig> => {
+				if (!response.ok) throw new Error(`Status: ${response.status}`);
+				const config: unknown = await response.json();
+				if (!isPeerConfig(config)) throw new Error('the TURN service answered with no peer configuration');
+				if (config.iceServers && config.iceServers.length > 1) {
+					pushCapped(debugEntries, applyTimestamp("using TURN servers: " + [config.iceServers[1].urls].flat().join(", ")));
+				} else {
+					pushCapped(debugEntries, applyTimestamp("no TURN servers found."));
+				}
+				return config;
+			};
 			const rtcConfig = Promise.resolve(early)
-				.then((response): Response | Promise<Response> => response && response.status !== 401 ? response : fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() }))
-				.then(async (response: Response): Promise<PeerConfig> => {
-					if (!response.ok) throw new Error(`Status: ${response.status}`);
-					const config: unknown = await response.json();
-					if (!isPeerConfig(config)) throw new Error('the TURN service answered with no peer configuration');
-					if (config.iceServers && config.iceServers.length > 1) {
-						pushCapped(debugEntries, applyTimestamp("using TURN servers: " + [config.iceServers[1].urls].flat().join(", ")));
-					} else {
-						pushCapped(debugEntries, applyTimestamp("no TURN servers found."));
-					}
-					return config;
+				.then((response): Response | Promise<Response> => {
+					if (!response || response.status === 401) return askTurn();
+					asksWithToken = false;
+					return response;
 				})
+				.then(peerConfigOf)
 				.catch((error: unknown): PeerConfig => {
 					// A 404 is expected with no TURN server configured; host and STUN candidates
 					// still serve LANs.
@@ -4597,6 +4604,7 @@ perms = parsed;
 					return { iceServers: [] };
 				});
 			const client = webrtc!;
+			client.renewPeerConfig = (signal: AbortSignal): Promise<PeerConfig> => askTurn(signal).then(peerConfigOf);
 			const connect = (config: PeerConfig | Promise<PeerConfig>): void => {
 				client.rtcPeerConfig = config;
 				client.connect();
