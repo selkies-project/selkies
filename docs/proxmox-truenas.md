@@ -24,7 +24,8 @@ QEMU, which runs as root on Proxmox, and whoever holds libvirt's socket on
 TrueNAS controls every virtual machine there. For the same reason each machine
 has a user and a password of its own here: processes of one user reach each
 other. Both processes stay up while the machine is off, and an open page returns
-by itself when it starts again.
+by itself when it starts again. On Unraid, Selkies runs as root and connects to the
+machine's bus itself; it ends with the machine, and a loop starts it again.
 
 The relay is a guard for the host and its other machines, not for the machine
 itself. Whoever takes over Selkies' process has what the page gives its user: the
@@ -271,7 +272,13 @@ the bus of every machine set up this way, so whoever takes over one Selkies
 reaches all of their displays. The commands run in Unraid's terminal, as root,
 here for the virtual machine `myvm`.
 
-**1. Give the machine a D-Bus display.** Shut it down, choose **Edit**, and switch
+**1. Check the machine's name.** Use only the letters A to Z, large or small, digits,
+`-`, and `_`: libvirt puts the name into the address of the bus as it is, and with a
+space in it, as in `Windows 11`, the machine would not start. Its first 20 characters
+have to differ from those of your other machines' names. If need be, shut the machine
+down, choose **Edit**, and rename it in the form view.
+
+**2. Give the machine a D-Bus display.** Shut it down, choose **Edit**, and switch
 to **XML View**. Inside `<devices>`, remove `<video>`, `<audio>`, `<sound>`, and
 the `<channel>` whose target is `com.redhat.spice.0`, as far as they are there, and
 add these in their place:
@@ -292,7 +299,7 @@ add these in their place:
 - Saving in the form view undoes parts of this, so make later changes in the XML
   view too.
 
-**2. Make a folder**, `/mnt/user/appdata/selkies-myvm`, with this `Dockerfile`:
+**3. Make a folder**, `/mnt/user/appdata/selkies-myvm`, with this `Dockerfile`:
 
 ```dockerfile
 FROM debian:trixie-slim
@@ -313,7 +320,7 @@ In the same folder, make a password:
 (umask 077; tr -dc A-Za-z0-9 < /dev/urandom | head -c 40 > password)
 ```
 
-**3. Add `console.sh`** beside them. The bus is named after a number that changes
+**4. Add `console.sh`** beside them. The bus is named after a number that changes
 each time the machine starts, and the first 20 characters of the machine's name.
 This looks it up again after every start:
 
@@ -324,9 +331,9 @@ while sleep 2; do
 done
 ```
 
-**4. Build and start it**, in that folder, with the
+**5. Build and start it**, in that folder, with the
 [version of Selkies](https://github.com/selkies-project/selkies/releases) in place
-of `VERSION`, and the full name of the machine as `VM`, in quotes if it has spaces:
+of `VERSION`, and the full name of the machine as `VM`:
 
 ```bash
 docker build -t selkies-vm --build-arg SELKIES_VERSION=VERSION .
@@ -344,7 +351,7 @@ docker run -d --name selkies-myvm --restart unless-stopped \
 Start the machine. While it runs, the console is at `https://UNRAID:8443`, for the
 user `admin` with the password in the file. An open page waits while the machine is
 off, and returns by itself. It has no reset or power button here; use Unraid's
-**VMs** tab. For another machine, repeat step 1, make a folder with a password of
+**VMs** tab. For another machine, repeat steps 1 and 2, make a folder with a password of
 its own, and there run the same image with another container name, another `VM`,
 and another port, such as `-p 8444:8443`.
 
@@ -357,7 +364,16 @@ and another port, such as `-p 8444:8443`.
   machine had when Selkies first connected. After adding devices to it, first
   stop and start the machine from the host, since a restart from inside the guest
   keeps the old QEMU. Then restart Selkies once:
-  `systemctl restart selkies-vm@100`, or `docker compose restart selkies`.
+  `systemctl restart selkies-vm@100`, or `docker compose restart selkies`. On Unraid,
+  Selkies restarts by itself with the machine.
+- **Encoding on a GPU on Unraid:** for an Intel GPU of the 11th generation or newer,
+  add `intel-media-va-driver` and `libva-drm2` behind `xkb-data` in the `Dockerfile`,
+  and `--device /dev/dri/renderD128` to the `docker run`. Older ones need
+  [another driver](native.md#packages), which is in Debian's `non-free`. Build the
+  image again, remove the container with `docker rm -f selkies-myvm`, and run it again.
+  With more than one GPU the number can be another; `ls -l /dev/dri/by-path` tells them
+  apart.
+  `docker logs selkies-myvm` says `Encoder: VAAPI` once a page is open.
 - **Webcam on TrueNAS:** add this to the machine's arguments, stop and start the
   machine, and then restart Selkies once:
 
@@ -368,7 +384,9 @@ and another port, such as `-p 8444:8443`.
 - **Microphone:** add `--microphone` to the `selkies qemu` command. On Proxmox it is
   in `selkies-vm@.service`; then run `systemctl daemon-reload` and
   `systemctl restart selkies-vm@100`. On TrueNAS it is in `compose.yaml`; then run
-  `docker compose up -d`. The microphone is turned on in the page's side menu.
+  `docker compose up -d`. On Unraid it is in `console.sh`; then build the image again,
+  remove the container with `docker rm -f selkies-myvm`, and run it again. The
+  microphone is turned on in the page's side menu.
 - **A microphone that crackles:** this depends on the host, and not every one has it.
   QEMU's sound timer is due every 10 ms and takes at most 11 ms of sound each
   time, so where it comes late, as it can on a host that is a virtual machine
