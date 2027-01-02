@@ -25,13 +25,14 @@ When an application linked against `libudev` is launched with this library prelo
 *   **LD_PRELOADable:** Designed to intercept `libudev` calls without modifying the target application.
 *   **Transparent Elsewhere:** Anything outside the virtual gamepads passes through to the real `libudev`, so a preloaded application (a nested KWin discovering its GPU, a browser probing webcams) behaves as without the preload.
 *   **Virtual Gamepads:** Simulates `NUM_VIRTUAL_GAMEPADS` (default: 4) gamepads.
+*   **Devices Made While It Runs:** What an application or Selkies creates through the [Input Interposer](../input-interposer/README.md) (a remapper's controller, a pad's motion sensors, a pen's tablet, a published keyboard or pointer) is listed as well, read from the descriptor beside its socket, with its class taken from its capabilities.
 *   **Standard Hierarchy:** Presents devices with a plausible sysfs path and parent/child relationships.
 *   **Common Properties/Attributes:** Provides essential udev properties (`DEVNAME`, `ID_INPUT_JOYSTICK`, etc.) and sysfs attributes (`idVendor`, `idProduct`, `name`, etc.).
 *   **Debug Logging:** `JS_LOG=1` in the environment enables `stderr` logging (prefixed with `[fake_udev_dbg:]`, `[fake_udev_info:]`, etc.) to trace `libudev` calls and the library's responses.
 
 ## Limitations
 
-*   **Static Data:** All virtual device information is hardcoded in `fake-libudev-core.c`.
+*   **Static Data:** The four gamepads are hardcoded in `fake-libudev-core.c`.
 *   **No Real Hardware Interaction:** These are purely virtual constructs. No actual `/dev/input/jsX` or `/dev/input/eventX` device nodes are created in the kernel. The library only makes applications *believe* they exist via `libudev`.
 *   **Hotplug via inotify:** For the virtual gamepads, `udev_monitor_*` is backed by an inotify watch on the socket directory; creating/removing the interposer's device sockets (`selkies_js*.sock`, `selkies_event*.sock`) surfaces as `input`-subsystem `add`/`remove` events. Real hotplug events come from the real library's monitor over the same fd.
 *   **Filters the Pads Cannot Honor:** sysattr, tag, and is-initialized matches are forwarded to the real library but do not restrict the virtual gamepads.

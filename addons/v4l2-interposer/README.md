@@ -10,8 +10,9 @@ container — picked up by unmodified consumers such as Chromium, Firefox,
 The browser encodes its camera (H.264/VP8 over the WebRTC media track or
 WebCodecs over the WebSocket, MJPEG as the last-resort canvas path). The Selkies
 backend hands every encoded frame to `pixelflux.VirtualCamera`, which decodes it,
-fits it into the device's fixed raw format (I420 by default), publishes it into a
-shared-memory ring, and rings a one-byte doorbell on the socket. This library
+fits it into the device's one format (I420, or MJPEG where the first browser sends
+JPEG, unless `webcam_pixel_format` names one), publishes it into a shared-memory
+ring, and rings a one-byte doorbell on the socket. This library
 emulates the observable half of a fixed-function webcam: the `VIDIOC_*` ioctl
 surface, MMAP streaming buffers, `read()` I/O, and `poll()` readiness.
 
@@ -110,7 +111,8 @@ single quotes on the first line are required so `$LIB` expands per process.
 export SELKIES_WEBCAM_INTERPOSER='/usr/$LIB/selkies_v4l2_interposer.so'
 export LD_PRELOAD="${SELKIES_WEBCAM_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
 # Optional overrides (must match the backend):
-#   SELKIES_WEBCAM_INDEX=0                      -> /dev/video0
+#   SELKIES_WEBCAM_INDEX=0                      -> /dev/video0 (Selkies serves socket 0 alone; a device of
+#                                                  another number takes its frames from the PipeWire node)
 #   SELKIES_WEBCAM_SOCKET_PATH=/srv/cam         -> /srv/cam/selkies_webcam0.sock (default: $XDG_RUNTIME_DIR, else /tmp/selkies-<uid>)
 #   SELKIES_WEBCAM_SOURCE=auto|socket|pipewire  -> where frames come from
 #   SELKIES_WEBCAM_PIPEWIRE_NODE=selkies-webcam -> the node the pipewire source uses

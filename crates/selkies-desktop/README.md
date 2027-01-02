@@ -57,7 +57,8 @@ people reach for in a multi-application container:
   and the Linux, Fruit and Redmond styles as cards each showing the desktop
   as it would look, under a live preview that stays in place as the cards
   scroll; Colors, the four colors of the interface from presets or a
-  picker; Windows, the frames' shading, button side, glyphs and corners;
+  picker; Windows, the frames' shading, button side, glyphs and corners,
+  and whether the focus follows the mouse;
   Wallpaper, for every monitor, shared or one by one, under a preview of
   the monitor painted as the desktop paints it.  Workspace: Panel, the
   bar's edge, auto-hide, height, width, opacity (not on X11), icon,
@@ -161,7 +162,7 @@ people reach for in a multi-application container:
   chosen application, cut, copy and paste, rename, new folder, and delete
   behind a confirmation (there is no trash).  Files are dragged between
   windows, onto the sidebar, and onto the desktop; dropping onto another
-  application hands it the paths on Wayland.  Hidden files toggle with
+  application hands it the files.  Hidden files toggle with
   Ctrl+H, the location field opens with Ctrl+L, and a folder that changes
   on disk refreshes on its own.
 * **Notifications** of the session's applications, which the shell serves
@@ -235,7 +236,7 @@ applies within a moment.
 | `clock_format` | `%H:%M` | strftime pattern of the panel clock |
 | `show_clock` | `true` | Show the clock and its calendar |
 | `show_volume` | `true` | Show the volume control when PulseAudio answers |
-| `show_battery` | `true` | Show the battery status icon when a system battery is present |
+| `show_battery` | `true` | Show the battery status icon when a system battery is present; the desktop image sets it to `false` |
 | `battery_display` | `icon` | How the battery item appears on the bar: `icon`, `percent` or `both` |
 | `show_desktop_button` | `true` | Show the strip at the right end of the bar |
 | `favorites` | the installed browsers, a terminal, and Files | Comma separated desktop file IDs (`foot`, `firefox-esr.desktop`) pinned at the top of the menu; unset, the first installed of Firefox, Chrome, Chromium, and a terminal are pinned ahead of the file manager |
@@ -243,7 +244,7 @@ applies within a moment.
 | `launchers` | | Comma separated desktop file IDs shown as quick launch buttons beside the start button |
 | `show_tray` | `true` | Host the system tray beside the clock for the applications that register or dock an icon |
 | `desktops` | `2` | Number of virtual desktops, 1 to 9; the window manager reads this key from the same file |
-| `follow_mouse` | `false` | Focus the window under the pointer on pointer motion without clicking; the window manager reads this key from the same file |
+| `follow_mouse` | `false` | Focus the window under the pointer on pointer motion without clicking; the window manager reads this key from the same file. Set, it goes before `followMouse` in `rc.xml` |
 | `show_pager` | `true` | Show the pager, one numbered pill per desktop, between the quick launch buttons and the taskbar when there is more than one desktop |
 | `tasks_all_desktops` | `false` | List the windows of every desktop on the taskbar rather than the current one's |
 | `files_view` | `icons` | `icons` or `list`, how new file manager windows start |

@@ -16,7 +16,7 @@ To compile the `i386` library for Wine and other 32-bit packages, add `-m32` wit
 
 ## Installing
 
-1. Install to your library path (may be `/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so` and `/usr/lib/i386-linux-gnu/selkies_input_interposer.so` for Ubuntu), also available as a tarball or `.deb` installer.
+1. Install to your library path (may be `/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so` and `/usr/lib/i386-linux-gnu/selkies_input_interposer.so` for Ubuntu). `make && sudo make install` does it, and every native Selkies package brings the library along.
 
 If using Wine with `x86_64`, both `/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so` and `/usr/lib/i386-linux-gnu/selkies_input_interposer.so` are likely required.
 
@@ -48,7 +48,7 @@ Otherwise, if you only need one architecture, the below is an equivalent command
 export LD_PRELOAD="/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so${LD_PRELOAD:+:${LD_PRELOAD}}"
 ```
 
-You can replace `/usr/$LIB/selkies_input_interposer.so` with any non-root path of your choice if using the `.tar.gz` tarball. Make sure the correct `selkies_input_interposer.so` is installed in that path.
+You can keep the library at any other path and name that one in `LD_PRELOAD` instead.
 
 Chromium, Electron, and other binaries built with `_FORTIFY_SOURCE` open devices through glibc's checked entry points (`__open64_2`, `__openat64_2`, `__read_chk`) rather than `open()`; the interposer hooks those too, so a browser's Gamepad API sees the pads with nothing further to set.
 
@@ -62,11 +62,11 @@ export SDL_JOYSTICK_DEVICE=/dev/input/event1000:/dev/input/event1001:/dev/input/
 
 ## Testing
 
-1. Start the gamepad server on a private socket directory. It serves slot 0 on both of that slot's sockets as the standard Xbox 360 pad, then toggles button 0 and moves axis 1 for 30 seconds:
+1. Start Selkies with a private socket directory, open its page, and press a button on a gamepad, which takes slot 0:
 
 ```bash
 mkdir -p /tmp/selkies-js-test
-SELKIES_JS_SOCKET_PATH=/tmp/selkies-js-test python3 tests/tools/gamepad/gpserver.py
+SELKIES_JS_SOCKET_PATH=/tmp/selkies-js-test selkies
 ```
 
 2. Build the readers (`make -C tests/tools gamepad`, needs SDL2 and libudev) and, in another shell, read the joydev node through the interposer. The interposer resolves its sockets under `SELKIES_JS_SOCKET_PATH` too, so the client needs the same value:

@@ -10,7 +10,7 @@ It is designed to capture system audio using PulseAudio, or WASAPI on Windows, e
 
 ## Installation
 
-Every release on the [GitHub Releases page](https://github.com/selkies-project/selkies/releases) carries one `cp311-abi3` wheel per platform (`manylinux_2_17` on x86_64, `manylinux_2_28` on aarch64, and `musllinux_1_2` on both), the pre-releases cut per commit included. A wheel installs on GIL-enabled CPython 3.11 and newer on its own libc and architecture; free-threaded CPython is not supported by ordinary abi3 wheels. The stable ABI covers only the CPython extension interface, not the native Opus, PulseAudio, Rust, libc, OS, or CPU-architecture interfaces. Native releases publish wheels only: on CPython 3.9/3.10, build the full-CPython-API extension from a source tree with `pip wheel . --no-deps` (or `pip install .`). Package `Requires-Python: >=3.9` covers that source build; it does not make a `cp311-abi3` wheel compatible with an older interpreter.
+`pip install pcmflux` takes the newest release from PyPI. Every release on the [GitHub Releases page](https://github.com/selkies-project/selkies/releases) carries one `cp311-abi3` wheel per platform (`manylinux_2_17` on x86_64, `manylinux_2_28` on aarch64, and `musllinux_1_2` on both), the pre-releases cut per commit included. A wheel installs on GIL-enabled CPython 3.11 and newer on its own libc and architecture; free-threaded CPython is not supported by ordinary abi3 wheels. The stable ABI covers only the CPython extension interface, not the native Opus, PulseAudio, Rust, libc, OS, or CPU-architecture interfaces. Native releases publish wheels only: on CPython 3.9/3.10, build the full-CPython-API extension from a source tree with `pip wheel . --no-deps` (or `pip install .`). Package `Requires-Python: >=3.9` covers that source build; it does not make a `cp311-abi3` wheel compatible with an older interpreter.
 ```bash
 pip install ./pcmflux-<version>-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 ```
@@ -168,9 +168,9 @@ The `example` directory contains a standalone demo that captures system audio, b
 
 To run the example:
 
-1.  Install the module: `pip3 install .`, or a wheel from the [GitHub Releases page](https://github.com/selkies-project/selkies/releases)
-2.  Run the server: `cd example && python3 audio_to_browser.py`
-3.  Open `http://localhost:9001` in a modern web browser (Chrome, Edge, etc.).
+1.  Install the module and the WebSocket library: `pip3 install pcmflux websockets`
+2.  Run the server: `cd example && SELKIES_AUDIO_DEVICE_NAME=output.monitor python3 audio_to_browser.py`, with the name of your own output's monitor, which `pactl list sources short` lists
+3.  Open the address it prints, `http://localhost:9001/index.html#token=...`, in a modern web browser (Chrome, Edge, etc.).
 
 The example client (`index.html`) strips the 2-byte header before decoding, and its `FRAME_DURATION_US` constant must match the server's `frame_duration_ms` (the value is not announced over the wire).
 
@@ -191,7 +191,7 @@ ffmpeg -i unix:/run/user/1000/audio.sock -c:a copy capture.opus
 
 `AGENTS.md` carries the conventions and the invariants of this tree, for contributors and coding agents alike. `cargo test --lib` covers the capture, encode, and assembly paths without an interpreter, `cargo test --lib --features python` adds the Python bridge, and `cargo test --release bench_emit_assembly -- --ignored --nocapture` prints the assembly measurement. `pip wheel . --no-deps` builds the extension the way the released wheels are built, and that wheel installed into a [selkies](https://github.com/selkies-project/selkies) checkout set up as its development documentation describes puts the change under the end-to-end audio suites.
 
-Selkies' [Release](https://github.com/selkies-project/selkies/actions/workflows/release.yaml) workflow builds pcmflux from `crates/pcmflux` and attaches its CPython 3.11+ `cp311-abi3` wheels beside the server artifacts. The tag stamps this crate's literal Cargo version, its standalone lock, and the root lock together. `release-published.yaml` uploads the wheels through PyPI trusted publishing. Before the standalone repository and its Pages site can be archived, a maintainer must register the pcmflux trusted publisher for Selkies' `release-published.yaml` and `pypi` environment and migrate the old documentation destination; neither external registration nor archival is performed by this source tree.
+Selkies' [Release](https://github.com/selkies-project/selkies/actions/workflows/release.yaml) workflow builds pcmflux from `crates/pcmflux` and attaches its CPython 3.11+ `cp311-abi3` wheels beside the server artifacts. The tag stamps this crate's literal Cargo version, its standalone lock, and the root lock together. `release-published.yaml` uploads the wheels through PyPI trusted publishing.
 
 ## License
 

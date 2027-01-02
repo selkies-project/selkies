@@ -87,7 +87,7 @@ sudo usermod -aG input "$(whoami)"
 
 ### Keeping the devices off the host's seat
 
-A kernel device Selkies registers from inside a container is a device of the host's kernel, so the host's own session sees it as well: a desktop logged in at the host's screen takes a published virtual keyboard and pointer as its own input, and its games find the pad. Every kernel device Selkies registers names itself in its physical path: `virtual/input/selkies_ev<slot>/phys` for a pad, which is also what the interposer reports, and `selkies/virtinput/keyboard` or `selkies/virtinput/pointer`. One udev rule on the host moves them all to a seat of their own and grants the host's desktop user no access to them:
+A kernel device Selkies registers from inside a container is a device of the host's kernel, so the host's own session sees it as well: a desktop logged in at the host's screen takes a published virtual keyboard and pointer as its own input, and its games find the pad. Every gamepad and every published keyboard and pointer names itself in its physical path: `virtual/input/selkies_ev<slot>/phys` for a pad, which is also what the interposer reports, and `selkies/virtinput/keyboard` or `selkies/virtinput/pointer`. One udev rule on the host moves them all to a seat of their own and grants the host's desktop user no access to them. It does not cover the tablet of a [browser's pen](../usage.md#pen), `Selkies Virtual Pen`, which has no physical path:
 
 ```
 # /etc/udev/rules.d/72-selkies-seat.rules

@@ -15,7 +15,7 @@ description: The docker-selkies-egl-desktop and docker-selkies-glx-desktop image
 | Second display | A kwin virtual output on Wayland (the image rebuilds `kwin-wayland` with the patch under `patches/kwin`), a RandR monitor on X11 (`kwin_x11` rebuilt with `patches/kwin-x11` to take its screens from those monitors) | A RandR monitor on the X server's one output, with the same `kwin_x11` rebuild |
 | Tags | `26.04`, `26.04-<build>`, `latest` | the same |
 
-Both add the same desktop to the base: `plasma-desktop` with Dolphin, Konsole, KWrite, Gwenview, Ark, and System Settings, Firefox and Google Chrome, the [proot-apps](https://github.com/linuxserver/proot-apps) runner behind the dashboards' apps panel, and on `x86_64` Steam behind [proot-next](https://proot.selkies.io/)'s [bwrap mode](https://proot.selkies.io/docs/bwrap/) and Wine Staging with `winetricks`. Both build on the Ubuntu 26.04 base alone, since the rebuilt kwin packages are the archive's exact version, and publish for `amd64` and `arm64`. Plasma's own compositing is off in the system defaults, since every desktop animation is bandwidth for nothing on a stream.
+Both add the same desktop to the base: `plasma-desktop` with Dolphin, Konsole, KWrite, Gwenview, Ark, and System Settings, Firefox and Google Chrome, the [proot-apps](https://github.com/linuxserver/proot-apps) runner behind the dashboards' apps panel, and on `x86_64` Steam behind [proot-next](https://proot.selkies.io/)'s [bwrap mode](https://proot.selkies.io/docs/bwrap/) Lutris, Heroic, and Wine Staging with `winetricks`. Both build on the Ubuntu 26.04 base alone, since the rebuilt kwin packages are the archive's exact version, and publish for `amd64` and `arm64`. Plasma's own compositing is off in the system defaults, since every desktop animation is bandwidth for nothing on a stream.
 
 ## How they start
 
@@ -45,7 +45,7 @@ A change to a shared component is two Pull Requests, one per repository; a chang
 
 | Component | Shared between | When updating |
 | --- | --- | --- |
-| `LICENSE`, the Plasma package set, the session defaults under `/etc/xdg`, the browsers and proot-apps layers, `services/dbus-session` | both repositories | identical; copy between them |
+| `LICENSE`, the Plasma package set, the session defaults under `/etc/xdg`, `services/dbus-session` | both repositories | identical; copy between them |
 | `services/plasma` | both repositories | identical but for the Wayland branch, which only the EGL image has |
 | The browsers and proot-apps layers, the privileged-file bracket | both repositories and `addons/desktop` here | identical, with the helper scripts fetched from this repository by `SELKIES_REF` rather than copied |
 | `patches/kwin`, `selkies-kwin`, the kwin-wayland rebuild stage | EGL image only | assess against the kwin the archive ships |

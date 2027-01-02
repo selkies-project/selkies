@@ -82,7 +82,7 @@ Use the base as the `FROM` image and add only the desktop: its packages, its ses
 
 ```dockerfile
 ARG DISTRIB_FLAVOR=ubuntu26.04
-FROM ghcr.io/selkies-project/selkies/desktop:main-${DISTRIB_FLAVOR}
+FROM ghcr.io/selkies-project/selkies/base:main-${DISTRIB_FLAVOR}
 ARG DISTRIB_FLAVOR
 
 USER 0
