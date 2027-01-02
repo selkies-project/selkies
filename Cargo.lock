@@ -6597,6 +6597,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -6612,6 +6613,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
+ "tokio-websockets",
  "url",
 ]
 

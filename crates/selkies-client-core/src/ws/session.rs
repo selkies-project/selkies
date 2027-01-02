@@ -859,14 +859,6 @@ pub(crate) async fn open_socket_as(
     }
     let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
 
-    let connector = if normalized.is_tls {
-        let policy = config.effective_tls_policy();
-        let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
-        Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg))
-    } else {
-        Connector::Plain
-    };
-
     let protocol = HeaderValue::from_str(protocols)
         .map_err(|e| ClientCoreError::Auth(format!("invalid session token: {e}")))?;
     let mut builder = ClientBuilder::new()
@@ -893,7 +885,59 @@ pub(crate) async fn open_socket_as(
             .add_header(COOKIE, header_val)
             .map_err(|e| ClientCoreError::Transport(format!("failed to set Cookie header: {e}")))?;
     }
+    connect_as(config, &normalized, builder).await
+}
 
+/// Opens a WebSocket of messages up to `most` bytes at `path_and_query` of the origin `config`
+/// names, which speaks no protocol of Selkies' own, as the one of a SealSkin room does. It carries
+/// the cookies of `config` and none of its other credentials.
+///
+/// # Errors
+///
+/// As a session's own socket that does not open.
+pub async fn open_beside(
+    config: &ClientConfig,
+    path_and_query: &str,
+    most: usize,
+) -> Result<Socket> {
+    let mut normalized = normalize_ws_endpoint(&config.endpoint)?;
+    let mut url = Url::parse(&normalized.uri)
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("not an address: {e}")))?;
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    url.set_path(path);
+    url.set_query((!query.is_empty()).then_some(query));
+    normalized.uri = url.into();
+    let mut builder = ClientBuilder::new()
+        .uri(&normalized.uri)
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
+        .limits(Limits::default().max_payload_len(Some(most)));
+    let cookies = config.cookies();
+    if !cookies.is_empty() {
+        let cookies = HeaderValue::from_str(&cookies)
+            .map_err(|e| ClientCoreError::Auth(format!("invalid Cookie header value: {e}")))?;
+        builder = builder
+            .add_header(COOKIE, cookies)
+            .map_err(|e| ClientCoreError::Transport(format!("failed to set Cookie header: {e}")))?;
+    }
+    Ok(connect_as(config, &normalized, builder).await?.0)
+}
+
+/// Makes the connection that `builder` asks for a WebSocket on, as far as `config` reaches and with
+/// the certificates it trusts.
+async fn connect_as(
+    config: &ClientConfig,
+    normalized: &NormalizedWsEndpoint,
+    builder: ClientBuilder<'_>,
+) -> Result<(Socket, Arc<LastByte>)> {
+    let connector = if normalized.is_tls {
+        let policy = config.effective_tls_policy();
+        let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
+        Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg))
+    } else {
+        Connector::Plain
+    };
     let failed = |err| map_ws_connect_error(err, &normalized.uri);
     let (host, port) = host_and_port(&normalized.uri)?;
     let places = config.reach.look_up(&host, port).await;

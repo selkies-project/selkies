@@ -31,6 +31,7 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpInfo;
 use hyper_util::rt::TokioExecutor;
+use selkies_client_core::TlsPolicy;
 use selkies_client_core::http::patience;
 use selkies_client_core::reach::{Reach, Ways};
 use selkies_client_core::tls::build_rustls_client_config;
@@ -439,14 +440,14 @@ impl std::fmt::Debug for SealSkinClient {
     }
 }
 
-/// An HTTP client that takes the certificates `profile` trusts for `host_key`, and goes as far as
+/// An HTTP client that takes the certificates `tls` trusts for `host_key`, and goes as far as
 /// `reach`.
-fn https_client(
-    profile: &ServerProfile,
+pub(crate) fn https_client(
+    tls: &TlsPolicy,
     host_key: &str,
     reach: Reach,
 ) -> Result<Client<HttpsConnector<Ways>, Full<Bytes>>> {
-    let tls_config = build_rustls_client_config(&profile.effective_tls_policy(), host_key)?;
+    let tls_config = build_rustls_client_config(tls, host_key)?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config((*tls_config).clone())
         .https_or_http()
@@ -469,7 +470,7 @@ impl SealSkinClient {
         pin_store: Arc<dyn E2eeV2PinStore>,
     ) -> Result<Self> {
         let (base_url, base_prefix, host_key) = parse_base_url(&profile.url, profile.api_port)?;
-        let http = https_client(&profile, &host_key, Reach::Anywhere)?;
+        let http = https_client(&profile.effective_tls_policy(), &host_key, Reach::Anywhere)?;
 
         Ok(Self {
             http,
@@ -609,7 +610,11 @@ impl SealSkinClient {
         // Its certificate is one of its own address, which is seldom the API's.
         let host = parsed.host_str().unwrap_or_default();
         let port = parsed.port_or_known_default().unwrap_or(443);
-        let http = https_client(&self.profile, &format!("{host}:{port}"), cfg.reach)?;
+        let http = https_client(
+            &self.profile.effective_tls_policy(),
+            &format!("{host}:{port}"),
+            cfg.reach,
+        )?;
         let response = http.request(req).await.map_err(|e| {
             if let Some(untrusted) = SealSkinError::of_certificate(&e) {
                 return untrusted;

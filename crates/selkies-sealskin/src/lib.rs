@@ -16,6 +16,7 @@
 //! - [`session_origin`]: session origin discovery (`/sealskin-origin` probing), domain matching,
 //!   and [`SessionHandoff`] into [`selkies_client_core::ClientConfig`].
 //! - [`qr`]: QR and invite pairing payload parser ([`PairingPayload`]).
+//! - [`room`]: the collaboration room around a session: its link, its people, chat, and media.
 //! - [`client`]: async [`SealSkinClient`] built on `hyper`, `hyper-rustls`, and the shared
 //!   `selkies-client-core` TOFU/pinned TLS verifier.
 
@@ -25,6 +26,7 @@ pub mod e2ee;
 pub mod error;
 pub mod homes;
 pub mod qr;
+pub mod room;
 pub mod session_origin;
 
 pub use auth::{

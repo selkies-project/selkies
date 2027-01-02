@@ -38,6 +38,6 @@ pub use protocol::{
     parse_webcam_frame, should_gzip_control,
 };
 pub use session::{
-    NormalizedWsEndpoint, WsTransport, build_initial_settings, normalize_ws_endpoint,
+    NormalizedWsEndpoint, WsTransport, build_initial_settings, normalize_ws_endpoint, open_beside,
 };
 pub use telemetry::{DEFAULT_TELEMETRY_WINDOW, TelemetryTracker};
