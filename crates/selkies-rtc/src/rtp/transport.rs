@@ -58,6 +58,11 @@ fn numbered(packet: &[u8]) -> Option<(u32, u16)> {
     Some((u32::from_be_bytes(ssrc), u16::from_be_bytes(seq)))
 }
 
+/// The later of two sequence numbers.
+fn later(a: u16, b: u16) -> u16 {
+    if b.wrapping_sub(a) < 0x8000 { b } else { a }
+}
+
 /// Hand an RTP packet to `sink`, noting its number in `handed`: from here on SRTP has used it.
 fn hand<S: PacketSink>(
     sink: &mut S,
@@ -66,9 +71,7 @@ fn hand<S: PacketSink>(
 ) -> Result<(), SinkError> {
     if let Some((ssrc, seq)) = numbered(&packet) {
         let newest = handed.entry(ssrc).or_insert(seq);
-        if seq.wrapping_sub(*newest) < 0x8000 {
-            *newest = seq;
-        }
+        *newest = later(*newest, seq);
     }
     sink.send_rtp(packet)
 }
@@ -201,15 +204,15 @@ impl<S: PacketSink> SenderTransport for PacedTransport<S> {
         self.sink.peer_heard_at()
     }
 
+    /// The packet queued last is not always the newest: toward a peer that takes no RTX, a repair
+    /// goes under the number it had.
     fn newest_number(&self, ssrc: u32) -> Option<u16> {
-        self.pacer
-            .as_ref()
-            .and_then(|p| {
-                p.queued_video()
-                    .filter_map(numbered)
-                    .find_map(|(of, seq)| (of == ssrc).then_some(seq))
-            })
-            .or_else(|| self.handed.get(&ssrc).copied())
+        let queued = self.pacer.iter().flat_map(Pacer::queued_video);
+        let waiting = queued
+            .filter_map(numbered)
+            .filter_map(|(of, seq)| (of == ssrc).then_some(seq));
+        let handed = self.handed.get(&ssrc).copied();
+        handed.into_iter().chain(waiting).reduce(later)
     }
 
     fn padding_room(&mut self, size: usize, now: f64) -> bool {

@@ -1240,7 +1240,7 @@ impl Pacer {
             .map_or(0, |at| at + 1)
     }
 
-    /// The video packets queued, the newest first.
+    /// The video packets queued, the last first.
     pub(crate) fn queued_video(&self) -> impl Iterator<Item = &[u8]> {
         self.video_queue.iter().rev().map(|q| &q.data[..])
     }

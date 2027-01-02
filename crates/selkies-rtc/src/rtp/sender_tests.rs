@@ -3304,6 +3304,36 @@ fn a_key_frame_takes_no_number_that_was_protected_or_waits() {
     assert!(numbers.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
 }
 
+/// Toward a peer that takes no RTX a repair goes under the number it had, and the last packet in
+/// the pacer's queue is then an old one.
+#[test]
+fn a_key_frame_behind_a_waiting_repair_takes_no_number_again() {
+    let mut h = Paced::new();
+    assert!(h.s.rtx_payload_type.is_none());
+    h.frame(10, true);
+    h.drain(0.2);
+    let lost = h.numbers()[2];
+    h.frame(60, false);
+    assert!(h.tr.pacer().unwrap().bytes_queued() > 0);
+    let nack = RtpfbPacket::nack(1, h.s.ssrc(), vec![lost]);
+    h.s.handle_rtcp(&RtcpPacket::Rtpfb(nack), &mut h.tr, h.now);
+    h.frame(20, true);
+    h.drain(1.0);
+    let ssrc = h.s.ssrc().to_be_bytes();
+    let (mut sent, mut again) = (HashMap::new(), Vec::new());
+    for packet in h.tr.sink().rtp.iter().filter(|d| d[8..12] == ssrc) {
+        let number = u16::from_be_bytes([packet[2], packet[3]]);
+        if let Some(before) = sent.insert(number, packet) {
+            again.push((number, before == packet));
+        }
+    }
+    assert!(!again.is_empty(), "the repair left");
+    assert!(
+        again.iter().all(|&(number, same)| number == lost && same),
+        "another packet under a number used: {again:?}"
+    );
+}
+
 // ---- transport-cc feedback: the route, and a frame end with nothing pacing
 
 #[test]
