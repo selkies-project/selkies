@@ -66,6 +66,7 @@ use selkies_ui::contract::{
 };
 use selkies_ui::input::{DisplayMetrics, UiInput};
 use selkies_ui::panels::hub::typed_host;
+use selkies_ui::room::{Room, is_logo, logo_of};
 use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
@@ -3847,8 +3848,13 @@ impl FrontController {
                 height,
                 rgba,
             } => {
-                self.ui.state.set_hub_app_logo(&app_id, width, height, rgba);
-                self.ui.mark_dirty();
+                // One of a room may come when the room is left, or has the application no more.
+                let room = self.ui.state.room.as_deref();
+                let has = |room: &Room| room.apps.iter().any(|app| logo_of(&app.id) == app_id);
+                if !is_logo(&app_id) || room.is_some_and(has) {
+                    self.ui.state.set_hub_app_logo(&app_id, width, height, rgba);
+                    self.ui.mark_dirty();
+                }
                 true
             }
             SealSkinUpdate::SessionPreviewDecoded {
@@ -4027,7 +4033,10 @@ impl FrontController {
                     }
                 }
                 self.mode = FrontMode::Streaming;
-                self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+                // Who has the room open and writes there as its stream comes again goes on writing there.
+                if !(self.is_in_room() && self.ui.state.dashboard_open) {
+                    self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+                }
                 if self.ui.state.hub.transition.kind == HubTransitionKind::Idle
                     && !self.ui.state.hub.transition.origin_rect.is_empty()
                 {

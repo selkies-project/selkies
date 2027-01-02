@@ -197,6 +197,10 @@ impl Default for Capture {
 }
 
 impl Capture {
+    pub(super) const fn is_put_away(&self) -> bool {
+        self.put_away
+    }
+
     pub(super) fn of(cameras: Arc<dyn Cameras>) -> Self {
         Self {
             cameras,
@@ -417,10 +421,11 @@ impl FrontController {
         self.tend_capture();
     }
 
-    /// Closes the camera while a phone has the program put away, at once, and opens it again after.
-    /// Its switch stays as it is.
+    /// Closes the camera, and the microphone of a room, while a phone has the program put away, at once,
+    /// and opens them again after. Their switches stay as they are.
     pub fn film_while_seen(&mut self, seen: bool) {
         self.capture.put_away = !seen;
+        self.tend_room_mic();
         self.tend_capture();
     }
 

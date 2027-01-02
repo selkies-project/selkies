@@ -22,7 +22,7 @@
 //! session has of them, and off again with the room. Of the microphone the room hears what is not the
 //! noise of the place ([`Gate`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,8 @@ const SPEAKS: Duration = Duration::from_millis(60);
 /// How long a line of the chat is shown over the stream, and how much of it.
 const PEEKS: u32 = 8_000;
 const PEEK: usize = 140;
+/// The lines of the user's own that wait for the room to say them.
+const MOST_WRITTEN: usize = 32;
 /// The rooms its user comes back to as who they were.
 const MOST_BEEN: usize = 32;
 /// How many lines are remembered for those that answer them.
@@ -111,8 +113,11 @@ struct Inside {
     faces: Faces,
     /// What the room is shown of the user's own camera, until it was drawn here.
     own_face: Arc<Mutex<Option<Face>>>,
-    /// Whether the room was told that the user's own camera is on.
+    /// Whether the room was told that the user's own camera is on, and that their microphone is.
     films: bool,
+    speaks: bool,
+    /// What the user wrote and the room did not say yet.
+    wrote: VecDeque<String>,
     /// Whether the cameras could be seen when it was last said whom to look at.
     sees: bool,
     sizes: BTreeMap<String, PersonSize>,
@@ -406,6 +411,8 @@ impl FrontController {
             faces,
             own_face: Arc::default(),
             films: false,
+            speaks: false,
+            wrote: VecDeque::new(),
             sees: false,
             sizes: BTreeMap::new(),
             sized: None,
@@ -428,17 +435,35 @@ impl FrontController {
         self.active_sealskin_session_id = Some(session);
     }
 
+    /// Ends and opens streams by `change` while the user stays where they are in the room: what they have
+    /// open stays open, and what they type goes on going there and not to the session.
+    fn stay_in_room(&mut self, change: impl FnOnce(&mut Self)) {
+        let behind = self.mode == FrontMode::Hub;
+        let state = &self.ui.state;
+        let (open, owner) = (state.dashboard_open, state.snapshot.input_ownership);
+        change(self);
+        if behind {
+            self.mode = FrontMode::Hub;
+        } else if self.rooms.inside.is_some() {
+            let state = &mut self.ui.state;
+            (state.dashboard_open, state.snapshot.input_ownership) = (open, owner);
+            // The hub would cover the room while it is another.
+            state.snapshot.status = ConnectionStatus::Reconnecting;
+        }
+    }
+
     /// Takes the end of the room's stream, which is opened again in a moment; false where there is no
     /// room around the session, whose end is then the whole of it.
     pub(super) fn room_lost_stream(&mut self) -> bool {
         if self.rooms.inside.is_none() {
             return false;
         }
-        let behind = self.mode == FrontMode::Hub;
-        self.end_session(if behind {
-            FrontMode::Hub
-        } else {
-            FrontMode::Connecting
+        self.stay_in_room(|front| {
+            front.end_session(if front.mode == FrontMode::Hub {
+                FrontMode::Hub
+            } else {
+                FrontMode::Connecting
+            });
         });
         self.ui.state.snapshot.status = ConnectionStatus::Reconnecting;
         self.ui.state.say_lost(true);
@@ -495,11 +520,7 @@ impl FrontController {
                         .as_ref()
                         .is_some_and(|inside| inside.waits)
                     {
-                        let behind = self.mode == FrontMode::Hub;
-                        self.open_room_stream();
-                        if behind {
-                            self.mode = FrontMode::Hub;
-                        }
+                        self.stay_in_room(Self::open_room_stream);
                     }
                 }
             }
@@ -625,10 +646,24 @@ impl FrontController {
 
     /// Has the room hear the user's microphone, or no more.
     pub(super) fn turn_room_mic(&mut self, on: bool) {
-        let (Some(inside), Some(room)) = (&self.rooms.inside, &mut self.ui.state.room) else {
+        let Some(room) = self.ui.state.room.as_deref_mut() else {
             return;
         };
         if std::mem::replace(&mut room.mic, on) == on {
+            return;
+        }
+        self.tend_room_mic();
+        self.ui.mark_dirty();
+    }
+
+    /// Opens and closes the microphone for the room as its user has it, and tells the room. A phone hears
+    /// nothing for a program that is out of sight, or stops it, so it is off meanwhile for all to see.
+    pub(super) fn tend_room_mic(&mut self) {
+        let (Some(inside), Some(room)) = (&mut self.rooms.inside, &self.ui.state.room) else {
+            return;
+        };
+        let on = room.mic && !self.capture.is_put_away();
+        if std::mem::replace(&mut inside.speaks, on) == on {
             return;
         }
         let _ = inside.handle.ask(Ask::Microphone(on));
@@ -649,7 +684,6 @@ impl FrontController {
             };
             Box::new(hears) as TakesVoice
         }));
-        self.ui.mark_dirty();
     }
 
     /// Ends the room with a word on why.
@@ -694,7 +728,7 @@ impl FrontController {
             if inside.films {
                 let _ = inside.handle.ask(Ask::Camera(true));
             }
-            if room.mic {
+            if inside.speaks {
                 let _ = inside.handle.ask(Ask::Microphone(true));
             }
         }
@@ -762,11 +796,7 @@ impl FrontController {
             }
             Heard::Switched(name) => {
                 self.note_in_room("room.switched", &[("app_name", &name)]);
-                let behind = self.mode == FrontMode::Hub;
-                self.open_room_stream();
-                if behind {
-                    self.mode = FrontMode::Hub;
-                }
+                self.stay_in_room(Self::open_room_stream);
                 if let Some(inside) = &self.rooms.inside
                     && inside.ticket.permission == Permission::Controller
                 {
@@ -863,7 +893,9 @@ impl FrontController {
     }
 
     /// Reads the pictures of the room's applications that came with their names.
-    fn take_logos(&self, apps: &[room::RoomApp]) {
+    fn take_logos(&mut self, apps: &[room::RoomApp]) {
+        let listed: BTreeSet<String> = apps.iter().map(|app| logo_of(&app.id)).collect();
+        self.ui.state.keep_room_logos(&listed);
         let known = |app: &&room::RoomApp| self.ui.state.hub_app_logo(&logo_of(&app.id)).is_some();
         let new = apps.iter().filter(|app| !known(app));
         let new = new.filter(|app| app.logo.starts_with("data:"));
@@ -892,12 +924,15 @@ impl FrontController {
     }
 
     fn take_chat(&mut self, line: room::ChatLine) {
-        let Some(inside) = &self.rooms.inside else {
+        let Some(inside) = &mut self.rooms.inside else {
             return;
         };
-        // The room names who wrote a line, and nobody else has the name of somebody who is there.
+        // The room says a line's author by their name alone, which others may take. So it is the user's own
+        // where they wrote it too.
         let own = inside.state.person(inside.ticket.token());
-        let own = own.is_some_and(|own| own.name == line.from);
+        let wrote = inside.wrote.iter().position(|wrote| *wrote == line.text);
+        let wrote = wrote.filter(|_| own.is_some_and(|own| own.name == line.from));
+        let own = wrote.is_some_and(|at| inside.wrote.remove(at).is_some());
         let looks = self.ui.state.dashboard_open;
         let Some(room) = self.ui.state.room.as_deref_mut() else {
             return;
@@ -966,7 +1001,13 @@ impl FrontController {
                 }
                 Ask::Name(name)
             }
-            RoomAsk::Say { text, answers } => Ask::Say { text, answers },
+            RoomAsk::Say { text, answers } => {
+                if inside.wrote.len() >= MOST_WRITTEN {
+                    inside.wrote.pop_front();
+                }
+                inside.wrote.push_back(room::words::line_of(&text));
+                Ask::Say { text, answers }
+            }
             RoomAsk::Pad { pad, to } => match to {
                 Some(to) => Ask::GivePad { to, pad },
                 None => Ask::TakePad(pad),

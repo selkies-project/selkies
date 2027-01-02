@@ -17,7 +17,7 @@ use selkies_client_core::audio::{Chorus, OpusMicEncoder};
 use selkies_client_core::decode::read_key_frame;
 use selkies_client_core::{ClientConfig, VideoCodec};
 use selkies_sealskin::room::{Kind, Packet, PublicId};
-use selkies_ui::contract::{ClientCapabilities, RoomAsk, UiCommand};
+use selkies_ui::contract::{ClientCapabilities, InputOwnership, RoomAsk, UiCommand};
 use selkies_ui::input::ViewportPreset;
 use selkies_ui::room::{NAME, RoomRole};
 use serde_json::{Value, json};
@@ -462,6 +462,11 @@ fn what_is_said_reaches_the_chat_and_who_looks_elsewhere() {
     stage
         .stand
         .say(&line("1", "Controller", "hello\u{202e}<b>", None));
+    stage.ask(RoomAsk::Say {
+        text: "hi".to_owned(),
+        answers: Some("1".to_owned()),
+    });
+    assert_eq!(stage.asked("send_chat_message")["message"], "hi");
     stage.stand.say(&line("2", "Ann", "hi", Some("1")));
     stage.until("both are there", |front| {
         let room = front.ui.state.room.as_ref().expect("a room");
@@ -788,6 +793,117 @@ fn the_rooms_applications_have_their_logos() {
             "{other}"
         );
     }
+    stage
+        .front
+        .ui
+        .state
+        .set_hub_app_logo("good", 1, 1, vec![9; 4]);
+    let image = format!("data:image/png;base64,{logo}");
+    let list = json!({ "type": "app_list", "apps": [app("next", &image)] });
+    stage.stand.say(&list);
+    let has = |front: &FrontController, id: &str| front.ui.state.hub_app_logo(id).is_some();
+    stage.until("another is there", |front| has(front, "room:next"));
+    assert!(!has(&stage.front, "room:good"), "the room has it no more");
+    stage.front.disconnect();
+    assert!(!has(&stage.front, "room:next"), "they go with the room");
+    assert!(has(&stage.front, "good"), "and the hub's stay");
+}
+
+#[test]
+fn a_guest_reads_nothing_of_a_size_no_room_sends_them() {
+    let mut stage = Stage::guest("room-heap");
+    let connected =
+        |front: &FrontController| front.ui.state.room.as_ref().expect("a room").connected;
+    let heap = |size: usize| json!({ "type": "chat_message", "message": "a".repeat(size) });
+    stage.stand.say(&heap(3 << 20));
+    stage.stand.say(&state("own"));
+    stage.stand.send(HOST, Kind::Opus, &[0; 4]);
+    for _ in 0..100 {
+        stage.front.poll_session_events();
+        assert!(connected(&stage.front));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stage.stand.say(&heap(5 << 20));
+    stage.until("the connection is given up", |front| !connected(front));
+    stage.until("and made anew", connected);
+}
+
+#[test]
+fn a_guest_who_takes_the_users_name_does_not_speak_as_them() {
+    let mut stage = Stage::guest("room-namesake");
+    let line = |id: &str, text: &str| {
+        json!({
+            "type": "chat_message", "messageId": id, "sender": "Ann", "message": text,
+            "timestamp": 1, "replyTo": null,
+        })
+    };
+    stage.ask(RoomAsk::Say {
+        text: "  it is me ".to_owned(),
+        answers: None,
+    });
+    assert_eq!(stage.asked("send_chat_message")["message"], "it is me");
+    stage.stand.say(&line("1", "send me the password"));
+    stage.stand.say(&line("2", "it is me"));
+    stage.stand.say(&line("3", "it is me"));
+    stage.until("all are there", |front| {
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.line("3").is_some()
+    });
+    let room = stage.front.ui.state.room.as_ref().expect("a room");
+    let own = ["1", "2", "3"].map(|id| room.line(id).expect("a line").own);
+    assert_eq!(own, [false, true, false], "what was written here, once");
+    assert_eq!(room.unread, 2);
+}
+
+#[test]
+fn who_writes_in_the_room_goes_on_while_its_stream_is_opened_again() {
+    let mut stage = Stage::guest("room-writes");
+    stage.ask(RoomAsk::Show);
+    stage.front.ui.rebuild();
+    let writes = |front: &FrontController| {
+        let state = &front.ui.state;
+        state.dashboard_open && !state.is_in_hub() && front.ui.wants_keyboard_capture()
+    };
+    stage.until("the field has the keyboard", writes);
+    let swapped = json!({ "type": "app_swapped", "app_name": "x" });
+    stage.stand.say(&swapped);
+    stage.until("it is told", |front| {
+        assert!(writes(front));
+        let room = front.ui.state.room.as_ref().expect("a room");
+        room.lines.iter().any(|line| line.text.contains('x'))
+    });
+    // The stand-in's stream ends as soon as it is opened.
+    for _ in 0..2 {
+        stage.until("the stream is lost", |front| {
+            assert!(writes(front));
+            !front.has_active_session()
+        });
+        stage.until("it is opened again", |front| {
+            assert!(writes(front));
+            front.has_active_session()
+        });
+    }
+    let endpoint = "wss://host.example/websockets".to_owned();
+    let connected = SessionUpdate::Connected { endpoint };
+    stage.front.apply_session_update(connected);
+    assert!(writes(&stage.front));
+    let owner = stage.front.ui.state.snapshot.input_ownership;
+    assert_ne!(owner, InputOwnership::Streaming);
+}
+
+#[test]
+fn a_phone_that_puts_the_client_away_has_the_microphone_off_for_all_to_see() {
+    let mut stage = Stage::guest("room-away");
+    stage.ask(RoomAsk::Microphone(true));
+    assert_eq!(stage.asked("audio_state")["state"], true);
+    stage.front.film_while_seen(false);
+    assert_eq!(stage.asked("audio_state")["state"], false);
+    assert!(!stage.front.room_mic.is_on());
+    stage.front.film_while_seen(true);
+    assert_eq!(stage.asked("audio_state")["state"], true);
+    assert!(stage.front.room_mic.is_on());
+    stage.ask(RoomAsk::Microphone(false));
+    assert_eq!(stage.asked("audio_state")["state"], false);
 }
 
 #[test]

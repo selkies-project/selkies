@@ -2785,10 +2785,29 @@ impl UiState {
 
     /// Forgets the room, with the pictures of everybody in it.
     pub fn leave_room(&mut self) {
+        self.keep_room_logos(&BTreeSet::new());
         self.set_room_people(Vec::new());
         self.room = None;
         for field in [crate::room::LINE, crate::room::NAME] {
             self.set_text(field, "");
+        }
+    }
+
+    /// Forgets the logos of the applications of a room but for those `listed` ([`crate::room::logo_of`]).
+    pub fn keep_room_logos(&mut self, listed: &BTreeSet<String>) {
+        let images = &mut self.hub_images;
+        let mut gone = Vec::new();
+        images.app_logos.retain(|id, texture| {
+            let stays = !crate::room::is_logo(id) || listed.contains(id);
+            if !stays {
+                gone.push(*texture);
+            }
+            stays
+        });
+        for texture in gone {
+            images.textures.remove(&texture);
+            images.pending_uploads.retain(|&id| id != texture);
+            images.pending_releases.push(texture);
         }
     }
 

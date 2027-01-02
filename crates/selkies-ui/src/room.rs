@@ -278,6 +278,12 @@ pub fn logo_of(app_id: &str) -> String {
     format!("room:{app_id}")
 }
 
+/// Whether an id is one of those.
+#[must_use]
+pub fn is_logo(id: &str) -> bool {
+    id.starts_with("room:")
+}
+
 /// The command that shows the room, for a notice of it.
 #[must_use]
 pub const fn show() -> UiCommand {
