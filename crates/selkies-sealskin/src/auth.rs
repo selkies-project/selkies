@@ -47,6 +47,10 @@ pub const DEFAULT_API_PORT: u16 = 8000;
 /// Default SealSkin session origin port when omitted from a key file.
 pub const DEFAULT_SESSION_PORT: u16 = 8443;
 
+fn app_key() -> String {
+    "app_key".to_owned()
+}
+
 const fn default_api_port() -> u16 {
     DEFAULT_API_PORT
 }
@@ -215,26 +219,67 @@ impl<'de> Deserialize<'de> for ApplicationKey {
     }
 }
 
-/// SealSkin key-file JSON credential bundle (`{serverIp, apiPort, sessionPort, username,
+/// A port as a key file has it: a number, or the text of a field somebody wrote it in, which may be
+/// empty.
+fn port<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<u16>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Number(u16),
+        Text(String),
+    }
+    match Option::<Written>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Written::Number(port)) => Ok(Some(port)),
+        Some(Written::Text(text)) if text.trim().is_empty() => Ok(None),
+        Some(Written::Text(text)) => {
+            let port = text.trim().parse().map_err(serde::de::Error::custom)?;
+            Ok(Some(port))
+        }
+    }
+}
+
+fn api_port<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u16, D::Error> {
+    Ok(port(deserializer)?.unwrap_or_else(default_api_port))
+}
+
+fn session_port<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u16, D::Error> {
+    Ok(port(deserializer)?.unwrap_or_else(default_session_port))
+}
+
+/// SealSkin key-file JSON credential bundle, with the names SealSkin writes in a file
+/// (`{server_endpoint, api_port, session_port, username, private_key, server_public_key, e2ee}`) or
+/// those its clients keep a connection by (`{serverIp, apiPort, sessionPort, username,
 /// clientPrivateKey, serverPublicKey, e2ee}`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyFile {
     /// Server hostname or IP address hosting the SealSkin API.
+    #[serde(alias = "server_endpoint")]
     pub server_ip: String,
-    /// HTTPS port for the SealSkin API.
-    #[serde(default = "default_api_port")]
+    /// The port the SealSkin API has for plain HTTP, which this client does not speak to it.
+    #[serde(
+        default = "default_api_port",
+        alias = "api_port",
+        deserialize_with = "api_port"
+    )]
     pub api_port: u16,
-    /// HTTPS port for interactive Selkies streaming sessions.
-    #[serde(default = "default_session_port")]
+    /// HTTPS port of the SealSkin API and of its streaming sessions.
+    #[serde(
+        default = "default_session_port",
+        alias = "session_port",
+        deserialize_with = "session_port"
+    )]
     pub session_port: u16,
     /// Authenticated SealSkin username (`sub` claim in RS256 JWTs).
     pub username: String,
     /// Client RSA private key in PKCS#8 (`BEGIN PRIVATE KEY`) or PKCS#1 (`BEGIN RSA PRIVATE KEY`)
     /// PEM format.
+    #[serde(alias = "private_key")]
     pub client_private_key: String,
     /// Server RSA public key in SPKI (`BEGIN PUBLIC KEY`) or PKCS#1 (`BEGIN RSA PUBLIC KEY`)
     /// PEM format.
+    #[serde(alias = "server_public_key")]
     pub server_public_key: String,
     /// Optional minimum E2EE protocol version requested by the key file (`>= 2` forbids downgrade).
     #[serde(default)]
@@ -296,10 +341,10 @@ impl KeyFile {
         matches!(self.e2ee, Some(v) if v >= 2)
     }
 
-    /// Builds the HTTPS API base URL (`https://<serverIp>:<apiPort>`).
+    /// Builds the HTTPS API base URL (`https://<serverIp>:<sessionPort>`).
     #[must_use]
     pub fn api_base_url(&self) -> String {
-        format_https_origin(self.server_ip.trim(), Some(self.api_port))
+        format_https_origin(self.server_ip.trim(), Some(self.session_port))
     }
 
     /// Extracts the server RSA public key in canonical X.509 SubjectPublicKeyInfo DER format.
@@ -313,25 +358,28 @@ impl KeyFile {
     }
 }
 
-/// Exported SealSkin application-key JSON file (`{"signIn": "app_key", "applicationKey": ...}`).
+/// Exported SealSkin application-key JSON file (`{"server_endpoint": ..., "session_port": ...,
+/// "username": ..., "application_key": ...}`, or `{"signIn": "app_key", "applicationKey": ...}`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedAppKeyFile {
     /// Sign-in mode discriminator (expected `"app_key"`).
+    #[serde(default = "app_key")]
     pub sign_in: String,
     /// Parsed Application Key credential (with optional embedded `@<host[:port]>` hint).
+    #[serde(alias = "application_key")]
     pub application_key: ApplicationKey,
     /// Optional explicit server hostname or IP address.
-    #[serde(default)]
+    #[serde(default, alias = "server_endpoint")]
     pub server_ip: Option<String>,
     /// Optional explicit server base URL.
     #[serde(default)]
     pub server_url: Option<String>,
     /// Optional SealSkin API port.
-    #[serde(default)]
+    #[serde(default, alias = "api_port", deserialize_with = "port")]
     pub api_port: Option<u16>,
     /// Optional SealSkin session origin port.
-    #[serde(default)]
+    #[serde(default, alias = "session_port", deserialize_with = "port")]
     pub session_port: Option<u16>,
     /// Optional display name for the server profile.
     #[serde(default)]
@@ -345,7 +393,7 @@ pub struct ExportedAppKeyFile {
 }
 
 impl ExportedAppKeyFile {
-    /// Resolves the API base URL from `serverUrl`, `serverIp`/`apiPort`, or the embedded
+    /// Resolves the API base URL from `serverUrl`, `serverIp` with its port, or the embedded
     /// `@<host[:port]>` hint in [`Self::application_key`].
     #[must_use]
     pub fn resolve_base_url(&self) -> Option<String> {
@@ -358,7 +406,10 @@ impl ExportedAppKeyFile {
         if let Some(ip) = &self.server_ip {
             let trimmed = ip.trim();
             if !trimmed.is_empty() {
-                return Some(format_https_origin(trimmed, self.api_port));
+                return Some(format_https_origin(
+                    trimmed,
+                    self.api_port.or(self.session_port),
+                ));
             }
         }
         self.application_key.suggested_base_url()
@@ -383,7 +434,8 @@ impl ParsedKeyFile {
             .get("signIn")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if sign_in == "app_key" || value.get("applicationKey").is_some() {
+        let has = |name: &str| value.get(name).is_some();
+        if sign_in == "app_key" || has("applicationKey") || has("application_key") {
             let exported: ExportedAppKeyFile = serde_json::from_value(value)?;
             if exported.sign_in != "app_key" {
                 return Err(SealSkinError::InvalidKey(format!(
@@ -524,14 +576,13 @@ impl ServerProfile {
     /// Creates a server profile populated from a parsed SealSkin [`KeyFile`].
     pub fn from_key_file(name: impl Into<String>, key_file: KeyFile) -> Self {
         let url = key_file.api_base_url();
-        let api_port = Some(key_file.api_port);
         let session_port = Some(key_file.session_port);
         let username = Some(key_file.username.clone());
         let tls_fingerprint = key_file.tls_fingerprint.clone();
         Self {
             name: name.into(),
             url,
-            api_port,
+            api_port: session_port,
             session_port,
             username,
             auth: SealSkinAuth::KeyFile(Box::new(key_file)),
@@ -963,6 +1014,49 @@ mod tests {
     }
 
     #[test]
+    fn the_files_that_sealskin_writes_are_taken() {
+        let (private, public, _) = generate_test_rsa_pems();
+        // As its server writes the first administrator's, and its pages those of everybody else.
+        let mut file = serde_json::json!({
+            "server_endpoint": "seal.example",
+            "api_port": 8000,
+            "session_port": 443,
+            "username": "admin",
+            "private_key": private,
+            "server_public_key": public,
+            "e2ee": 2,
+        });
+        for ports in [None, Some("443")] {
+            if let Some(typed) = ports {
+                file["api_port"] = "".into();
+                file["session_port"] = typed.into();
+            }
+            let parsed = ParsedKeyFile::parse(&file.to_string()).expect("a key file");
+            let profile = parsed.into_server_profile("Seal").expect("a server");
+            // Its API answers over TLS where the sessions are; the port named for it is plain HTTP.
+            assert_eq!(profile.url, "https://seal.example:443");
+            assert_eq!(profile.api_port, Some(443), "a URL drops the usual port");
+            assert_eq!(profile.effective_session_port(), 443);
+            let SealSkinAuth::KeyFile(key) = &profile.auth else {
+                panic!("not its key: {profile:?}");
+            };
+            assert!(key.requires_e2ee_v2() && key.api_port == 8000);
+        }
+        // And what "Export Config" makes of a connection that signs in with an application key.
+        for address in ["", "@seal.example:8443"] {
+            let file = serde_json::json!({
+                "server_endpoint": "seal.example",
+                "session_port": "8443",
+                "username": "ann",
+                "application_key": format!("ssk_xyz_topsecret{address}"),
+            });
+            let parsed = ParsedKeyFile::parse(&file.to_string()).expect("a key file");
+            let profile = parsed.into_server_profile("Seal").expect("a server");
+            assert_eq!(profile.url, "https://seal.example:8443");
+        }
+    }
+
+    #[test]
     fn key_file_parses_both_classic_and_exported_app_key_formats() {
         let (priv_pem, pub_pem, _) = generate_test_rsa_pems();
         let classic_json = serde_json::json!({
@@ -986,7 +1080,7 @@ mod tests {
                 let profile = ParsedKeyFile::KeyFile(kf)
                     .into_server_profile("Lab")
                     .expect("profile");
-                assert_eq!(profile.url, "https://10.0.0.5:8000");
+                assert_eq!(profile.url, "https://10.0.0.5:8443");
                 assert_eq!(profile.effective_session_port(), 8443);
             }
             ParsedKeyFile::AppKey(_) => panic!("expected classic key file"),

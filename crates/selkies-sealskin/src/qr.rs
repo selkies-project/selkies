@@ -440,6 +440,8 @@ fn parse_json_pairing(raw: &str) -> Result<PairingPayload> {
 
     // Classic SealSkin KeyFile or exported app-key file.
     if obj.contains_key("clientPrivateKey")
+        || (obj.contains_key("server_endpoint")
+            && (obj.contains_key("private_key") || obj.contains_key("application_key")))
         || obj.get("signIn").and_then(|v| v.as_str()) == Some("app_key")
     {
         let parsed = ParsedKeyFile::parse(raw)?;
@@ -447,14 +449,13 @@ fn parse_json_pairing(raw: &str) -> Result<PairingPayload> {
             ParsedKeyFile::KeyFile(kf) => {
                 let tls_pin = validate_tls_pin(kf.tls_fingerprint.clone())?;
                 let url = kf.api_base_url();
-                let api_port = Some(kf.api_port);
                 let session_port = Some(kf.session_port);
                 Ok(PairingPayload::SealSkinServer {
                     url,
                     name: None,
                     app_key: None,
                     key_file: Some(kf),
-                    api_port,
+                    api_port: session_port,
                     session_port,
                     tls_pin,
                 })
