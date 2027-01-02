@@ -50,6 +50,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       - name: Set up Python
         id: python-first
         # A download GitHub fails is tried again after a wait, twice.
@@ -109,6 +116,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -129,6 +143,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       - name: Install the server's toolchain and libraries
         run: |
           scripts/ci/server-build-deps.sh
@@ -189,6 +210,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       - name: Install the native toolchain and libraries
         # kvazaar, the non-GPL build's HEVC encoder, is built at the release the
         # wheel recipe pins where the distribution does not carry it
@@ -325,6 +353,13 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       # GitHub publishes no Python 3.9 for the Ubuntu 26.04 runners, so 3.9 is
       # python-build-standalone's, which uv installs and checks against its
       # checksums, in a venv first on PATH (uv marks its own installations
@@ -398,6 +433,7 @@ jobs:
       wheels_ready: true
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   # One browser cell per transport and backend, and the cells that first
   # caught regressions the integration tier cannot see, in one job beside the
@@ -420,6 +456,7 @@ jobs:
       wheels_ready: true
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   # After the tests, whose coverage of the web client and the Rust workspace it reads
   sonarqube:
@@ -437,6 +474,13 @@ jobs:
           # The scanner blames and diffs against the history
           fetch-depth: 0
           persist-credentials: false
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       # Either is absent when its tests did not get that far; the analysis runs without it
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
@@ -478,6 +522,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       # Before the lookup, which then sees the package whatever its visibility
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: github.repository == 'selkies-project/selkies' && github.event_name == 'push'
@@ -533,6 +584,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/build-wheel.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       # A push publishes the native packages and AppImages too, each built
       # from its target's bundle as that bundle finishes
@@ -544,6 +597,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/windows.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       session: true
 
@@ -554,6 +609,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/windows.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       tests: true
 
@@ -566,6 +623,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
       # A push to main is compared with the last pre-release that carries the client for every
       # computer: the runs of the pushes since may have failed, or given way to a newer one before
       # they began. Where none is found, the client is built.
@@ -592,6 +656,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/client.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   client-macos-tests:
     name: Native client on macOS, tests
@@ -600,6 +666,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/client-macos.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   client-macos-programs:
     name: Native client on macOS, programs
@@ -608,6 +676,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/client-macos.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       programs: true
 
@@ -633,6 +703,13 @@ jobs:
             infra/client
             scripts/ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
+          async: true
         with:
           name: client-android
           path: unsigned
@@ -655,6 +732,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/smoke-wheel.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
 
   pixelflux-pcmflux:
     name: pixelflux and pcmflux wheels
@@ -664,6 +743,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/build-pixelflux-pcmflux-wheels.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       package_version: 0.0.0.dev0
 
@@ -681,6 +762,12 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -713,6 +800,8 @@ jobs:
       contents: read
       packages: write
     uses: ./.github/workflows/images.yaml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
     with:
       tag_prefix: main
 
@@ -736,6 +825,12 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Configure credentials
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8
+        with:
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: admin
+          profile-region: us-east-1
       - name: Download the wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
