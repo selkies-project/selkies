@@ -62,6 +62,7 @@ pub mod computer_use;
 pub mod cursor;
 pub mod dri3;
 mod framebuffer;
+pub(crate) mod mpx_seat;
 pub mod nvfbc;
 
 use framebuffer::{FramebufferGrab, Opened, SharedFramebuffer};

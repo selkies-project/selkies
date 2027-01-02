@@ -97,8 +97,9 @@ xcursor = "0.3.1"
 # X11 host capture (replaces the C++ XShm/XFixes path): shm = XShm zero-copy grab,
 # xfixes = hardware cursor image, dri3 + render = the zero-copy DRI3 capture (GPU
 # buffers as pixmaps, the cursor composited by the server), damage = the server's
-# report that the screen changed. Pure-Rust XCB; links the system libxcb.
-x11rb = { version = "0.14", features = ["shm", "xfixes", "xtest", "randr", "damage", "dri3", "render"] }
+# report that the screen changed, xinput = XInput2 MPX master seat routing. Pure-Rust
+# XCB; links the system libxcb.
+x11rb = { version = "0.14", features = ["shm", "xfixes", "xtest", "randr", "damage", "dri3", "render", "xinput"] }
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 reis = "0.7"
 # VA-API types from the bundled libva headers; the library itself is loaded at run time.
