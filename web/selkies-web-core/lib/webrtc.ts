@@ -1552,8 +1552,9 @@ export class WebRTCClient {
 		};
 
 		return new Promise(function (resolve: (value: ConnectionStats) => void, reject: (reason: unknown) => void): void {
-			setTimeout((): void => reject(new Error("the browser gave no statistics")), STATS_WAIT_MS);
+			const late = setTimeout((): void => reject(new Error("the browser gave no statistics")), STATS_WAIT_MS);
 			pc.getStats().then((stats: RTCStatsReport): void => {
+				clearTimeout(late);
 				var reports: ConnectionReports = {
 					transports: {},
 					candidatePairs: {},

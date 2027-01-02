@@ -4565,8 +4565,9 @@ perms = parsed;
 			// without it the dashboard never renders its controls or the transport toggle.
 			const early = window.__SELKIES_TURN__;
 			delete window.__SELKIES_TURN__;
+			// The page asks without the token, so a request the server refused for that is made again with it.
 			const rtcConfig = Promise.resolve(early)
-				.then((response): Response | Promise<Response> => response ?? fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() }))
+				.then((response): Response | Promise<Response> => response && response.status !== 401 ? response : fetch(getRoutePrefix() + "/api/turn", { headers: sessionAuthHeaders() }))
 				.then(async (response: Response): Promise<PeerConfig> => {
 					if (!response.ok) throw new Error(`Status: ${response.status}`);
 					const config: unknown = await response.json();
