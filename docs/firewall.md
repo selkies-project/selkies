@@ -48,7 +48,7 @@ A Docker host carries a bridge for its containers (`docker0`, and a `br-…` bri
 Instead of the whole ephemeral UDP range above, the ports WebRTC uses on the host can be confined, the way Pion-based servers do it:
 
 - **Port range** (`--webrtc-port-range=50000-50100`, `SELKIES_WEBRTC_PORT_RANGE`): every session's host ICE candidate binds a UDP port inside the window, tried in random order so concurrent sessions sharing one window spread without coordination. Open or forward exactly that range (`-p 50000-50100:50000-50100/udp`, without remapping). This is distinct from the TURN relay's `TURN_MIN_PORT`/`TURN_MAX_PORT`.
-- **UDP mux** (`--webrtc-udp-mux-port=59000`, `SELKIES_WEBRTC_UDP_MUX_PORT`): every session shares one UDP port, bound once on each host address at startup; sessions are told apart by their ICE username fragment, and STUN discovery rides the same port. Open or forward that single port (`-p 59000:59000/udp`). A port range set beside it is unused.
+- **UDP mux** (`--webrtc-udp-mux-port=59000`, `SELKIES_WEBRTC_UDP_MUX_PORT`): every session shares one UDP port, bound once on each host address as the webrtc mode starts; sessions are told apart by their ICE username fragment, and STUN discovery rides the same port. Open or forward that single port (`-p 59000:59000/udp`). A port range set beside it is unused.
 - **TCP mux / ICE-TCP** (`--webrtc-tcp-mux-port=59000`, `SELKIES_WEBRTC_TCP_MUX_PORT`): the server also accepts ICE-TCP connections on one TCP port and advertises it as a passive TCP host candidate beside the UDP ones, so a client on a network that blocks UDP still connects; the browser prefers UDP whenever it works. It may share its number with the UDP mux port (`-p 59000:59000/tcp`), and a port firewalls pass, such as 443, is the usual choice for public deployments. Media over TCP costs latency under loss, so keep UDP reachable where you can.
 - **ICE-lite** (`--webrtc-ice-lite=true`, `SELKIES_WEBRTC_ICE_LITE`): the server's ICE agent offers host candidates only, takes the controlled role, and answers the browser's connectivity checks instead of running its own. Use it only where the host candidates are reachable as advertised: a public address, a static 1:1 NAT with `--webrtc-public-ip`, or forwarded mux ports. The server then uses no STUN or TURN of its own, though clients still receive them for candidates of their own, so a client behind a NAT keeps connecting through its reflexive or relayed address.
 
@@ -60,7 +60,7 @@ docker run -p 8080:8080 -p 59000:59000/udp -p 59000:59000/tcp \
   -e SELKIES_WEBRTC_PUBLIC_IP=203.0.113.5 -e SELKIES_WEBRTC_ICE_LITE=true ...
 ```
 
-A port in use fails the service at startup rather than the first session, since a session that silently bound elsewhere would be unreachable through the forwarded port.
+A port in use fails the webrtc mode as it starts rather than the first session, since a session that silently bound elsewhere would be unreachable through the forwarded port.
 
 ## TURN Server
 
@@ -92,7 +92,7 @@ After configuring your TURN server, the following options are required to be use
 
 - You may set the command-line option `--turn-protocol=tcp` or the environment variable `SELKIES_TURN_PROTOCOL` to `tcp` if you are unable to open the UDP listening port to the internet for the coTURN container, or if the UDP protocol is blocked or throttled in your client network.
 
-- You may also set the command-line option `--turn-tls=true` or the environment variable `SELKIES_TURN_TLS` to `true` if TURN over TLS/DTLS was properly configured with a certificate and key combination from a legitimate certificate authority such as [ZeroSSL](https://zerossl.com/features/acme/) or [Let's Encrypt](https://letsencrypt.org/getting-started/) with a valid hostname which resolves to the TURN server.
+- You may also set the command-line option `--turn-tls=true` or the environment variable `SELKIES_TURN_TLS` to `true`, together with `--turn-protocol=tcp`, if TURN over TLS was properly configured with a certificate and key combination from a legitimate certificate authority such as [ZeroSSL](https://zerossl.com/features/acme/) or [Let's Encrypt](https://letsencrypt.org/getting-started/) with a valid hostname which resolves to the TURN server.
 
 - **One of the methods in the TURN Server Authentication Methods section for authentication are required.**
 

@@ -19,8 +19,9 @@
 //! Override value syntax, by setting type:
 //!
 //! - List/enum (`SELKIES_ENCODER="jpeg,h264enc"`): the first item is the default, the full
-//!   list the allowed options; a single value locks the choice. Invalid items are dropped;
-//!   an entirely invalid override keeps the full built-in menu and default.
+//!   list the allowed options; a single value locks the choice. `audio_bitrate` is the
+//!   exception: a single number is where it starts, and the menu stays. Invalid items are
+//!   dropped; an entirely invalid override keeps the full built-in menu and default.
 //! - Bool (case-insensitive): `"true"`/`"1"` is on, anything else off, a bare flag
 //!   (`--public`) is on; a `"|locked"` suffix (`"true|locked"`) forbids the client changing
 //!   it.

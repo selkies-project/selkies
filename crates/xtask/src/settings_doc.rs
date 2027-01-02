@@ -35,7 +35,9 @@ full: true
 
 Every setting below is one entry of `DEFINITIONS` in [`crates/selkies/src/settings/table.rs`](https://github.com/selkies-project/selkies/tree/main/crates/selkies/src/settings/table.rs), which is also what `selkies --help` prints. Each one is read with the precedence **command-line flag** > **`SELKIES_<NAME>` environment variable** > **fallback environment variable** (where one is listed) > **built-in default**. The flag accepts both spellings, `--my-setting` and `--my_setting`, and a bool flag takes a value (`--enable-resize=false`) or stands alone for true (`--public`). A flag or variable set to an empty value means the built-in default; an unknown flag is ignored with a warning, never an error.
 
-The settings are grouped by what they govern, the ones a deployment reaches for first at the top of each group. The stream settings are the client's to choose from the dashboard, and a deployment sets them only to narrow the menu or to lock a single value; see [Usage](usage.md#command-line-options-and-environment-variables) for how a locked value reads.
+The settings are grouped by what they govern, the ones a deployment reaches for first at the top of each group. The stream settings are the client's to choose from the dashboard, and a deployment sets them to choose where they start, to narrow the menu, or to lock a single value, as *Value syntax* below says.
+
+What a description says of WebSockets holds for WebTransport too, which carries the same session, unless it names WebTransport itself. On Windows, `%LOCALAPPDATA%\\Selkies` stands for the folder that the variable `SELKIES_DATA_DIR` names, where it is set; see [Windows](windows.md#files).
 
 ";
 
@@ -242,7 +244,7 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Webcam",
-        lead: "The camera uplink and the virtual V4L2 device it is published as.",
+        lead: "The camera uplink and the virtual camera it is published as.",
         names: &[
             "webcam_enabled",
             "webcam_encoder",
