@@ -28,7 +28,9 @@ use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, COOKIE, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
-use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
+use selkies_ui::contract::{
+    ConnectionStatus, SessionRole, TelemetrySnapshot, TransportKind, ViewerGrants,
+};
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -445,6 +447,9 @@ struct SessionShared {
     received_binary_bytes: AtomicU64,
     telemetry: Mutex<TelemetryTracker>,
     viewer_grants: Mutex<ViewerGrants>,
+    /// Whether this is a viewer's, whose acknowledgements the server refuses one by one: a display is
+    /// paced by its controller alone.
+    watches: AtomicBool,
     frame_ack: Mutex<FrameAckState>,
     /// The still tile whose parts come.
     still_parts: Mutex<Joiner>,
@@ -570,6 +575,7 @@ impl WsTransport {
             received_binary_bytes: AtomicU64::new(0),
             telemetry: Mutex::new(TelemetryTracker::new()),
             viewer_grants: Mutex::new(ViewerGrants::default()),
+            watches: AtomicBool::new(false),
             frame_ack: Mutex::new(FrameAckState::default()),
             still_parts: Mutex::default(),
             room: Arc::new(Semaphore::new(MOST_HELD)),
@@ -706,7 +712,8 @@ impl NativeTransport for WsTransport {
                 0.0
             };
             self.shared.telemetry.lock().note_frame_acked(held_ms);
-            if self.shared.frame_ack.lock().take_receipt_acked(frame_id) {
+            let watches = self.shared.watches.load(Ordering::Relaxed);
+            if watches || self.shared.frame_ack.lock().take_receipt_acked(frame_id) {
                 if self.outbound_tx.is_closed() {
                     return Err(ClientCoreError::Transport(
                         "WebSocket session is closed".to_owned(),
@@ -1105,7 +1112,7 @@ async fn run_reader_task(
                     let _ = outbound_tx.try_send(OutboundCommand::Ping);
                 }
             }
-            _ = auto_ack_tick.tick() => {
+            _ = auto_ack_tick.tick(), if !shared.watches.load(Ordering::Relaxed) => {
                 // Not within the `if let`, which would hold the lock that its body takes again.
                 let due = shared.frame_ack.lock().poll_auto_ack(Instant::now());
                 if let Some((frame_id, held_ms)) = due {
@@ -1276,6 +1283,9 @@ fn try_send_media_event(
 
 /// Acknowledges a video frame as it is received, which the server times its path by.
 fn ack_receipt(frame_id: u16, shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    if shared.watches.load(Ordering::Relaxed) {
+        return;
+    }
     let now = Instant::now();
     shared.frame_ack.lock().note_received(frame_id, now);
     let received = shared.received_binary_bytes.load(Ordering::Relaxed);
@@ -1473,6 +1483,8 @@ async fn handle_control_text(
                 .is_ok()
         }
         ServerControlAction::RoleChanged { role, pad_grant } => {
+            let watches = role == SessionRole::Viewer;
+            shared.watches.store(watches, Ordering::Relaxed);
             if event_tx
                 .send(TransportEvent::RoleChanged(role))
                 .await
@@ -1597,7 +1609,6 @@ mod tests {
     use std::task::{Context, Poll};
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use selkies_ui::contract::SessionRole;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
@@ -1951,9 +1962,11 @@ mod tests {
                 .await
                 .expect("send gzipped server_settings");
 
-            ws.send(Message::text(r#"AUTH_SUCCESS,{"role":"viewer","slot":2}"#))
-                .await
-                .expect("send AUTH_SUCCESS");
+            ws.send(Message::text(
+                r#"AUTH_SUCCESS,{"role":"controller","slot":2}"#,
+            ))
+            .await
+            .expect("send AUTH_SUCCESS");
             ws.send(Message::text("MK_ACCESS,1"))
                 .await
                 .expect("send MK_ACCESS");
@@ -2136,7 +2149,7 @@ mod tests {
                     assert!(map.contains_key("encoder"));
                     saw_settings = true;
                 }
-                TransportEvent::RoleChanged(SessionRole::Viewer) => {
+                TransportEvent::RoleChanged(SessionRole::Controller) => {
                     saw_role = true;
                 }
                 TransportEvent::ViewerGrantsChanged(grants) => {
@@ -2415,6 +2428,62 @@ mod tests {
             why_unreached(&unknown, "ws://host"),
             Some(Unreached::NameNotFound)
         );
+    }
+
+    #[tokio::test]
+    async fn a_viewer_acknowledges_no_picture_until_it_is_given_control() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("its address");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("the client");
+            let (_, mut ws) = ServerBuilder::new().accept(tcp).await.expect("a socket");
+            let picture = |frame_id| {
+                let frame = EncodedVideoFrame {
+                    codec: VideoCodec::H264,
+                    is_keyframe: true,
+                    is_anchor: false,
+                    frame_id,
+                    stripe_y: 0,
+                    width: 64,
+                    height: 64,
+                    reference_frame_id: frame_id,
+                    payload: Bytes::from_static(&[0, 0, 0, 1, 0x65, 0xAA]),
+                    chop: None,
+                };
+                Message::binary(encode_video_frame(&frame).expect("a picture"))
+            };
+            let role = |role: &str| Message::text(format!("ROLE_UPDATE,{{\"role\":\"{role}\"}}"));
+            ws.send(role("viewer")).await.expect("sent");
+            ws.send(picture(1)).await.expect("sent");
+            // Longer than any acknowledgement that goes by the clock takes.
+            tokio::time::sleep(ACK_HEARTBEAT_INTERVAL * 2).await;
+            ws.send(role("controller")).await.expect("sent");
+            ws.send(picture(2)).await.expect("sent");
+            loop {
+                let message = ws.next().await.expect("it goes on").expect("a message");
+                let text = message.as_text().unwrap_or_default();
+                if let Some(acked) = text.strip_prefix("CLIENT_FRAME_ACK ") {
+                    return acked.split(' ').next().map(str::to_owned);
+                }
+            }
+        });
+        let config = ClientConfig::new(format!("http://{address}"));
+        let client = WsTransport::connect(config).await.expect("connected");
+        let watches = async {
+            while let Some(event) = client.recv_event().await {
+                if let TransportEvent::VideoFrame(frame) = event {
+                    client
+                        .send_frame_ack(frame.frame_id, 1.0)
+                        .await
+                        .expect("it goes on");
+                }
+            }
+        };
+        let first = tokio::select! {
+            first = server => first.expect("the server"),
+            () = watches => None,
+        };
+        assert_eq!(first.as_deref(), Some("2"));
     }
 
     #[tokio::test]
