@@ -7129,8 +7129,10 @@ function notifyClipboardImageWriteFailed(error: Error): void {
  * as the WebRTC core), gated on the clipboard-in setting and the change-only
  * sync. A bufferedAmount backpressure gate keeps a burst from starving the
  * microphone and input on the same socket; only a completed transfer marks
- * the content synced, so an aborted one stays re-sendable. A newer send ends
- * one still under way (`startSend`).
+ * the content synced, so an aborted one stays re-sendable. The session takes a
+ * transfer from the connection that announced it alone, so one begun ends as
+ * the page goes over to another. A newer send ends one still under way
+ * (`startSend`).
  * @param data Text, or image bytes.
  * @param [mimeType] Forced to `text/plain` for text.
  * @param [onSkip] Called with reason and code when nothing was sent.
@@ -7177,27 +7179,34 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         skip('already the current clipboard', 'clipboardSkipUnchanged');
         return;
     }
-    let transferAborted = false;
+    let socket: SessionSocket | null = null;
+    /** Whether the page is still on the open connection the first message went out on, or on any where none has. */
+    const connected = (): boolean => websocket !== null && websocket.readyState === WebSocket.OPEN && (socket ?? websocket) === websocket;
+    if (!connected()) {
+        skip('not connected', 'clipboardSkipNotConnected');
+        return;
+    }
     clipboardSends++;
     await sendClipboardChunked(dataBytes, mimeType, {
         worker: clipboardWorker,
-        send: (m: string): void => websocket!.send(m),
+        send: (m: string): void => {
+            if (!connected()) return;
+            socket = websocket;
+            socket!.send(m);
+        },
         waitDrain: async (): Promise<boolean> => {
-            while (websocket!.bufferedAmount > CLIPBOARD_BACKLOG_BYTES) {
+            while (connected()) {
+                if (websocket!.bufferedAmount <= CLIPBOARD_BACKLOG_BYTES) return isNewest();
                 await new Promise((resolve: (value: unknown) => void): number => setTimeout(resolve, CLIPBOARD_BACKLOG_POLL_MS));
-                if (websocket!.readyState !== WebSocket.OPEN) {
-                    transferAborted = true;
-                    return false;
-                }
             }
-            return isNewest();
+            return false;
         },
         chunkRawBytes: CLIPBOARD_CHUNK_SIZE,
         nextTid: (): number => ++clipboardTransferCounter,
     }).finally((): void => { clipboardSends--; });
     if (!isNewest()) {
         skip('replaced by a newer copy', 'clipboardSkipSendFailed');
-    } else if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
+    } else if (connected()) {
         clipboardSync.markSynced(subject, mimeType);
     } else {
         skip('connection lost during send', 'clipboardSkipSendFailed');

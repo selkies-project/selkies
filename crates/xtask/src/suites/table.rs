@@ -66,6 +66,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/clipboard_paste_chord_audit.ts", "unit", 120),
     suite("tools/clipboard_local_read_audit.ts", "unit", 120),
     suite("tools/clipboard_directions_audit.ts", "unit", 120),
+    suite("tools/clipboard_connection_change_audit.ts", "unit", 120),
     suite("tools/hardware_keyboard_audit.ts", "unit", 120),
     suite("tools/clipboard_stream_audit.ts", "unit", 120),
     suite("tools/clipboard_digest_audit.ts", "unit", 120),
