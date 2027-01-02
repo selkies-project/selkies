@@ -23,7 +23,7 @@ log = "0.4"
 nix = { version = "0.32", features = ["fs", "user"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",

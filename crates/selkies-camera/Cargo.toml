@@ -24,8 +24,8 @@ dll = []
 log = "0.4"
 selkies-winsec = { path = "../selkies-winsec" }
 # The names the `windows` crate's interface macros write
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows-core = "0.101"
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
