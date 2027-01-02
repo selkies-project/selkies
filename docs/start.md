@@ -46,7 +46,7 @@ docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
 
 `-it -d` runs it in the background under the `--name` `selkies`: `docker logs selkies` shows what it says, and `docker stop selkies` ends it. `--rm` then removes the container, **and with it every file and setting in it**, unless you [keep them](#keep-your-files).
 
-`--shm-size=2g` matters because the browsers inside the desktop crash on Docker®'s 64 MB default, and `-p 8080:8080` is the one port the whole session is served on. The image tag names the distribution inside the image — `ubuntu26.04` or `debiantrixie`, a free choice unrelated to your host — and `main` is the newest commit, `latest` the newest release.
+`--shm-size=2g` matters because the browsers inside the desktop crash on Docker®'s 64 MB default, and `-p 8080:8080` is the one port the whole session is served on. The image tag names the distribution inside the image — `ubuntu26.04` or `debiantrixie`, a free choice unrelated to your host — and `main` is the newest commit, `latest` the newest release. Without a distribution, as in `desktop:latest`, it is the Ubuntu image.
 
 The container serves HTTPS by default, on a certificate it makes for itself, so the browser warns once until you trust it or name a real certificate with `-e SELKIES_HTTPS_CERT=` and `-e SELKIES_HTTPS_KEY=`; `-e SELKIES_ENABLE_HTTPS=false` serves plain HTTP where something in front already terminates TLS.
 

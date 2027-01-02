@@ -213,7 +213,7 @@ Also note that the browser Gamepad API only reports controllers in a [secure con
 <details>
   <summary>Open Answer</summary>
 
-First check that the uplink is on at all: `--webcam-enabled` (`SELKIES_WEBCAM_ENABLED`) is off by default, and the browser only hands over a camera in a [secure context](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia), so open Selkies over HTTPS or `localhost`.
+First check that the webcam is on at all: it is off until the page's webcam button turns it on, which is not there where the server holds `--webcam-enabled="false|locked"`, and the browser only hands over a camera in a [secure context](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia), so open Selkies over HTTPS or `localhost`.
 
 With the uplink running, how an application finds the camera depends on which sink serves it, exactly as it does for gamepads. The [V4L2 Interposer](components/v4l2-interposer.md) socket is always served, but only to applications started with the library preloaded — which is why an application launched from outside the session's environment does not see the device. Where the `v4l2loopback` module is loaded and an output device is writable, `--webcam-device` mirrors the same frames into a real `/dev/video*` node that every application enumerates normally, and where a PipeWire daemon is reachable, the camera is also published as a `Video/Source` node for PipeWire-native applications and the `pipewire-v4l2` wrapper.
 

@@ -9,9 +9,9 @@ description: Install Selkies as a wheel, a package, an AppImage, a single file, 
 curl -fsSL https://docs.selkies.io/install.sh | sh
 ```
 
-It takes the newest release's package for the machine's package manager (apt, dnf, yum, rpm on openSUSE, apk, or pacman), checks it against the release's `SHA256SUMS`, installs it with `sudo` or `doas`, writes a password of its own to `~/.config/selkies/password` where there is none, and prints the command that starts [your own desktop in a browser](#your-own-desktop-in-a-browser). Where `/usr` is read-only, as on an ostree system or SteamOS, or there is no such package manager, it puts [the AppImage](#the-appimage) at `~/.local/bin/selkies`, which needs no root. It adds no repository and opens no port. Run it again to upgrade. To read it first, open [the script](https://docs.selkies.io/install.sh).
+It takes the newest release's package for the machine's package manager (apt, dnf, yum, rpm on openSUSE, apk, or pacman), checks it against the release's `SHA256SUMS`, installs it with `sudo` or `doas`, writes a password of its own to `~/.config/selkies/password` where there is none (not when run as root), and prints the command that starts [your own desktop in a browser](#your-own-desktop-in-a-browser). Where `/usr` is read-only, as on an ostree system or SteamOS, or there is no such package manager, it puts [the AppImage](#the-appimage) at `~/.local/bin/selkies`, which needs no root. NixOS runs neither; take the [container](start.md) there. It adds no repository and opens no port. Run it again to upgrade. To read it first, open [the script](https://docs.selkies.io/install.sh).
 
-`SELKIES_VERSION` names another release than the newest by its tag, an older one or a [pre-release](#install-an-unreleased-build), which then replaces what is installed, and `SELKIES_FORMAT` another format (`deb`, `rpm`, `apk`, `arch`, or `appimage`):
+`SELKIES_VERSION` names another release than the newest by its tag, an older one from 2.3.0 on or a [pre-release](#install-an-unreleased-build), which then replaces what is installed, and `SELKIES_FORMAT` another format (`deb`, `rpm`, `apk`, `arch`, or `appimage`):
 
 ```bash
 curl -fsSL https://docs.selkies.io/install.sh | SELKIES_FORMAT=appimage sh
@@ -122,7 +122,7 @@ chmod +x "./${EXE}"
 SELKIES_BASIC_AUTH_PASSWORD_FILE=~/.config/selkies/password "./${EXE}"
 ```
 
-The first command it runs other than `--version` and `--help` unpacks the bundle, about 120 MB, to `~/.local/state/selkies/bundle` (under `XDG_STATE_HOME` where that is set), in a directory only you can write to that every later start of the same release uses, and it goes on as the `selkies` unpacked there. Anything that records which `selkies` it runs, such as Jupyter's configuration, therefore names the unpacked one. Where programs cannot run from there, because it is mounted `noexec` for example, it goes to `selkies-bundle-<uid>` in `TMPDIR` (or `/tmp`). Where neither can hold it, `selkies` says so and goes on with the host's programs and libraries alone. Each release has a directory of its own, and none is removed on its own, since a session may still run from it: delete those of releases you no longer run.
+The first command it runs other than `--version` and `--help` unpacks the bundle, about 135 MB, to `~/.local/state/selkies/bundle` (under `XDG_STATE_HOME` where that is set), in a directory only you can write to that every later start of the same release uses, and it goes on as the `selkies` unpacked there. Anything that records which `selkies` it runs, such as Jupyter's configuration, therefore names the unpacked one. Where programs cannot run from there, because it is mounted `noexec` for example, it goes to `selkies-bundle-<uid>` in `TMPDIR` (or `/tmp`). Where neither can hold it, `selkies` says so and goes on with the host's programs and libraries alone. Each release has a directory of its own, and none is removed on its own, since a session may still run from it: delete those of releases you no longer run.
 
 ## The bundle
 
@@ -226,6 +226,8 @@ qemu-system-x86_64 -enable-kvm -machine q35 -m 4G -device virtio-vga-gl \
 selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --basic-auth-password=mypasswd
 ```
 
+On a host without a GPU, write `-device virtio-vga` and leave out `gl=on`. The clipboard and uploads also need the device of the guest's agent, which the README has.
+
 [Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests, and [Proxmox and TrueNAS](proxmox-truenas.md) has the steps for a machine of either. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).
 
 ## Advanced Install
@@ -277,7 +279,7 @@ make -C addons/fake-udev && install -Dm755 addons/fake-udev/libudev.so.1.0.0-fak
 
 Keep the fake `libudev` out of the system's library directories: under the name `libudev.so.1` there it would take the place of the system's own for every program of the machine.
 
-On `x86_64`, add `apt-get install -y gcc-multilib && make -C addons/input-interposer install32` (and `make all32` in `addons/fake-udev`) for 32-bit applications such as most of the Steam and Wine catalog, since `/usr/$LIB` resolves per process bitness. Container images built on the `.deb`, `.rpm`, `.apk` or `.pkg.tar.zst` package need neither step: each of them already carries the interposer, and the `.deb` and `.rpm` carry the 32-bit variant too.
+On `x86_64`, add `apt-get install -y gcc-multilib && make -C addons/input-interposer install32` (and `make all32` in `addons/fake-udev`) for 32-bit applications such as most of the Steam and Wine catalog, since `/usr/$LIB` resolves per process bitness. Container images built on the `.deb`, `.rpm`, `.apk` or `.pkg.tar.zst` package need neither step: each of them already carries the interposer, and on `x86_64` the `.deb`, `.rpm`, and `.pkg.tar.zst` carry the 32-bit variant too.
 
 More information can be found in [Input Interposer](components/input-interposer.md).
 
@@ -367,6 +369,6 @@ Every commit to `main` that passes its suites is published as a pre-release name
 curl -fsSL https://docs.selkies.io/install.sh | SELKIES_VERSION=<hash> sh
 ```
 
-By hand, take the wheel, the `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, the AppImage, or the single file from that pre-release and check it against its `SHA256SUMS`. Its files carry the version `0.0.0.dev0` and not the hash (`selkies-0.0.0.dev0-amd64.deb`), so the blocks above do not find them; [`gh release download`](https://cli.github.com/manual/gh_release_download) fetches them from a shell instead (`gh release download <hash> -R selkies-project/selkies -p '*.AppImage'`). A pre-release is never marked as the latest release, so the steps above keep installing the newest tagged one.
+By hand, take the wheel, the `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, the AppImage, or the single file from that pre-release and check it against its `SHA256SUMS`. Its files carry the version `0.0.0.dev0` and not the hash (`selkies-0.0.0.dev0-amd64.deb`), so the blocks above do not find them; [`gh release download`](https://cli.github.com/manual/gh_release_download) fetches them from a shell instead (`gh release download <hash> -R selkies-project/selkies -p "selkies-0*-$(uname -m).AppImage"`). A pre-release is never marked as the latest release, so the steps above keep installing the newest tagged one.
 
 The container images are published to `ghcr.io` rather than attached to the pre-release, as `ghcr.io/selkies-project/selkies/base:main-ubuntu26.04` and `desktop:main-ubuntu26.04` (and the `debiantrixie` flavor of each), which every push moves onto the new build. Run one as the [Desktop Container](components/desktop-image.md) shows, or name it in a `FROM` line to build your own desktop on it — [Container Customization](development.md#container-customization) covers that. Replace `main` with `latest` in any of these tags for the newest release instead of the newest commit.

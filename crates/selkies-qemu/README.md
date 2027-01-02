@@ -247,7 +247,7 @@ this pruned profile as server defaults (any explicit CLI flag or `SELKIES_*`
 environment variable still wins). You can also print the exact profile without
 starting the server via `selkies qemu --print-selkies-env`:
 
-- **Live capability probe** (when `--qmp`, `--dbus-addr`, or `--p2p` is given):
+- **Live capability probe** (when `--qmp` or `--dbus-addr` is given):
   probes QEMU's `org.qemu.Display1` tree (and `query-chardev` over QMP) plus
   `pactl info`:
   - Enables `SELKIES_SECOND_SCREEN` only when at least 2 graphic consoles are
@@ -455,7 +455,7 @@ QEMU without libvirt connects to a bus with `-display dbus,addr=unix:path=...`
 in place of `p2p=yes`, and `--dbus-addr` names the same address.
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
-for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
+beside `--dbus-addr` where that address is a direct listener's and not a bus's, or `--dbus-fd N` when a launcher (such as
 `virDomainOpenGraphicsFD`) passes an already-connected socket descriptor. Such a
 descriptor serves one connection, so QEMU is not probed over it, and uploads,
 pictures in the clipboard, and the webcam stay off.
