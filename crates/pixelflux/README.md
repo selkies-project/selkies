@@ -6,7 +6,7 @@
 
 **A performant pixel delivery pipeline for diverse sources, blending flexible and high-performance modern encoding formats.**
 
-pixelflux is a high-performance capture library for both **X11** and **Wayland** environments, a Rust crate with a Python extension module built on it (the `python` feature, which the wheel turns on). It captures pixel data, detects changes, and encodes whole video frames or parallel JPEG stripes.
+pixelflux is a high-performance capture library for **X11**, **Wayland**, and **Windows** (from Rust), and for the screen of a VNC server, a Rust crate with a Python extension module built on it (the `python` feature, which the wheel turns on). It captures pixel data, detects changes, and encodes whole video frames or parallel JPEG stripes.
 
 It encodes JPEG, H.264, H.265, VP8, VP9, and AV1. Every video codec runs on NVIDIA's NVENC (H.264, H.265, AV1) or on VA-API for Intel/AMD GPUs (all five) where the GPU carries it, H.264, H.265, and AV1 additionally on a Jetson's Tegra encoder through the vendor V4L2 interface, and otherwise on the software encoder the build resolves for it: x264 or, in a GPL-free build, the BSD-licensed OpenH264 for H.264; x265 or kvazaar for H.265; libvpx for VP8 and VP9; SVT-AV1 for AV1. JPEG can be cut into stripes encoded in parallel; every video codec streams whole frames. **About "zero copy":** the Wayland GPU path is truly zero-copy (dmabuf frames flow GBM → encoder without touching system RAM), and so are the X11 paths that encode on the GPU: DRI3 has the X server blit the screen into GPU buffers the hardware encoder reads in place, on any server drawing on the encode GPU (NVIDIA's included), and on an NVIDIA server DRI3 cannot serve, NvFBC has the driver composite the screen straight into video memory registered with NVENC in place, so a frame is never read, written, or copied by the CPU. Every other X11 session copies **exactly once**: the X server renders each frame into a shared-memory surface (`XShmGetImage`); the encoder threads then read that mapped surface **in place** and pass the encoded bytes to Python through the buffer protocol without any further copies.
 
@@ -382,7 +382,7 @@ settings.omit_stripe_headers = True
 Points to code against:
 
 - The frame kind is not in the bytes. A key frame is told by its IDR NAL unit (type 5). `reference_frame_id` is -1 on a key frame only where the session tracks references; a session that does not (a hardware encoder that cannot invalidate a reference) reports -2 on every frame. The sequence and picture parameter sets are repeated on every key frame, so a decoder configured from any key frame can start there.
-- The GOP is infinite unless `keyframe_interval_s` is positive, so a key frame comes only when asked: at the start, from `capture.request_idr_frame()`, or from the cleanup and recovery policies. Tegra's encoder and a stateful V4L2 device are the exception: they code a key frame every ten seconds where `keyframe_interval_s` is 0, and no further apart than 600 frames at any interval. A resize also starts the stream again on a key frame, and so do these changes: on NVENC a rate or frame rate that raises the level the stream declares; on VA-API a changed `target_fps`, a changed `video_vbv_multiplier` at a constant rate, or a `video_bitrate_kbps` past the declared level, while one within it goes out with the next picture; on libx264 a changed `video_reference_frames`, or a changed `target_fps` at a constant quality or, at a constant rate, where the declared level does not admit it with the bitrate it comes with, each of which reopens the encoder; on x265 a changed `target_fps`, a finer `video_crf`, a rate that moves the level or tier the stream declares, and on an x265 without the patches under `patches/x265` any rate or quality change; and on OpenH264 at a constant quality any move of its quantizer, a cleanup's included, since it takes a new one only by rebuilding. A client that joins late, reconnects, or resets its decoder must call `request_idr_frame()`, and a decoder must not be fed delta frames before the key frame that follows.
+- The GOP is infinite unless `keyframe_interval_s` is positive, so a key frame comes only when asked: at the start, from `capture.request_idr_frame()`, or from the cleanup and recovery policies. Tegra's encoder and a stateful V4L2 device are the exception: they code a key frame every ten seconds where `keyframe_interval_s` is 0, and no further apart than 600 frames at any interval. A resize also starts the stream again on a key frame, and so do these changes: on NVENC a rate or frame rate that raises the level the stream declares; on VA-API a changed `target_fps`, a changed `video_vbv_multiplier` at a constant rate, a larger `video_reference_frames` (H.264 and H.265), or a `video_bitrate_kbps` past the declared level, while one within it goes out with the next picture; on libx264 a changed `video_reference_frames`, or a changed `target_fps` at a constant quality or, at a constant rate, where the declared level does not admit it with the bitrate it comes with, each of which reopens the encoder; on x265 a changed `target_fps`, a finer `video_crf`, a rate that moves the level or tier the stream declares, and on an x265 without the patches under `patches/x265` any rate or quality change; and on OpenH264 at a constant quality any move of its quantizer, a cleanup's included, since it takes a new one only by rebuilding. A client that joins late, reconnects, or resets its decoder must call `request_idr_frame()`, and a decoder must not be fed delta frames before the key frame that follows.
 - A software encoder that does not honor the request still labels the frame by what it produced, so decide on the frame that arrives rather than on the request.
 - NVENC is configured without access unit delimiters, so a unit begins at its first parameter-set or slice NAL unit.
 
@@ -469,13 +469,13 @@ than by a setting, so the capture says what it settled on instead of leaving it 
 
 | Key | Meaning |
 | --- | --- |
-| `backend` | `x11` or `wayland` |
-| `capture`, `zero_copy` | the capture path (`NvFBC`, `DRI3`, `XShm`, `dmabuf`, `readback`) and whether frames reach the encoder without a copy |
+| `backend` | `x11`, `wayland`, or `vnc` |
+| `capture`, `zero_copy` | the capture path (`NvFBC`, `DRI3`, `XShm`, `dmabuf`, `readback`, `RFB`) and whether frames reach the encoder without a copy |
 | `capture_reason` | why a zero-copy path was declined, each declined path named (`NvFBC: ...; DRI3: ...`); empty where there is nothing to explain |
 | `zero_copy_available` | whether the display server offered the encoder a zero-copy path at all: NvFBC on an X server the NVIDIA driver drives, DRI3 on one drawing on the encode node's GPU, a Wayland compositor rendering on that GPU; a readback where it did falls short of one, and one where it did not is how the host is built |
 | `encoder`, `hardware` | `NVENC`, `VAAPI`, or the software library, and whether it runs on a GPU |
 | `encoder_reason` | why the session does not encode in hardware: the refusal the hardware session answered with, software encoding being selected, or a session given up after repeated errors |
-| `codec`, `fullcolor`, `striped` | what the stream is, after any demotion |
+| `codec`, `fullcolor`, `bit_depth`, `full_range`, `striped` | what the stream is, after any demotion |
 | `gpu`, `driver`, `encode_node` | the device a hardware session encodes on |
 | `width`, `height` | Wayland only: the size the capture runs at, a host compositor's own where it keeps it |
 | `renderer`, `render_node`, `render_gpu`, `renderer_reason` | Wayland only: `gl` or `pixman`, the node and GPU the compositor renders on, and why it renders in software |
@@ -911,7 +911,7 @@ Two receiver-side caveats, measured rather than inferred. Chromium and Firefox b
 through libyuv, whose default build clamps the BT.709 Cb→B coefficient to 2.0 because the true
 2.112 does not fit its fixed-point constant, so saturated blue arrives up to 12 levels short of
 the source wherever that conversion runs on the CPU; BT.601's coefficient is clamped the same way
-and loses 2. And Firefox drops the color description of an **AV1** stream it receives over
+and loses 2. And Firefox before 157 drops the color description of an **AV1** stream it receives over
 WebRTC, painting it as BT.601 — its WebCodecs path and every other codec on both transports
 honor what the stream declares.
 
@@ -967,7 +967,8 @@ asked for.
         comes to more than 200 ms of it: NVENC codes one that does again, smaller. libvpx's VP8, whose rate control leaves a still screen as it is,
         refreshes it the same way from the start of the cleanup where the rate leaves a band room
         in a frame (a bit a macroblock: 0.5 Mbit/s at 1080p60, 0.22 at 720p60), else in one held
-        frame. Other encoders that hold a quantizer hold the cleanup frames at it; one that does
+        frame. SVT-AV1 built with the patches under `patches/svtav1` refreshes it in bands too, in
+        two passes, the first a coarse one that makes all of it readable early. Other encoders that hold a quantizer hold the cleanup frames at it; one that does
         not sends the refresh at the rate control's own quality, never a key frame. A screen that
         keeps changing only a little (a blinking caret) is cleaned up all the same.
     *   **Damage Throttling:** Limits processing during high-motion scenes.

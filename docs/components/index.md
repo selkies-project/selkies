@@ -12,15 +12,13 @@ At runtime Selkies is a **single executable**, `selkies`, whichever package, ima
 | Component | What it does | Documented at |
 | --- | --- | --- |
 | Server (`selkies`) | Serves the web client and every endpoint on one port, drives the display's input, clipboard, files, and printing, and streams over WebSockets, WebTransport, or WebRTC | [Usage](../usage.md), [Settings Reference](../settings.md), the [Developer Reference](../development.md#developer-reference) |
-| Web client and dashboards | The bundled `selkies-web-core` client and the reference dashboards built on it | [Web Client and Dashboards](web-client.md) |
+| Web client and dashboard | The bundled `selkies-web-core` client and the dashboard built on it | [Web Client and Dashboards](web-client.md) |
 | `pixelflux` | Screen capture on X11, Wayland, and Windows and video encoding, on the GPU where it carries the codec and in software where it does not | [pixelflux](pixelflux.md), the [Rust reference](/rustdoc/pixelflux/index.html) |
 | `pcmflux` | Audio capture from PulseAudio or PipeWire-Pulse, or WASAPI on Windows, Opus encoding, and the microphone and recording paths | [pcmflux](pcmflux.md), the [Rust reference](/rustdoc/pcmflux/index.html) |
 
 ## The pixelflux and pcmflux Repositories
 
-pixelflux and pcmflux are developed here, under `crates/`, and released with Selkies at the same version: their wheels go to PyPI from this repository's release. Their own repositories, [selkies-project/pixelflux](https://github.com/selkies-project/pixelflux) and [selkies-project/pcmflux](https://github.com/selkies-project/pcmflux), mirror `crates/pixelflux` and `crates/pcmflux` for one release cycle, so a build or an install from them keeps working: each repository's root is its crate as of a Selkies commit, its README opening with a note that names this repository as the place to send issues and pull requests.
-
-A scheduled workflow in each of them (`.github/workflows/sync.yml`) takes the newest Selkies pre-release that carries the library's wheels, copies the crate at that pre-release's commit into the repository's `main` without carrying history, and publishes those wheels, checked against the pre-release's `SHA256SUMS`, as a GitHub pre-release of its own. The first stable Selkies release after the move is published there as a stable GitHub release, not to PyPI, with notes on the transition; the mirror stops syncing at the stable release after it, and the repository is then archived.
+pixelflux and pcmflux are developed here, under `crates/`, and released with Selkies at the same version: their wheels go to PyPI from this repository's release. Their own repositories, [selkies-project/pixelflux](https://github.com/selkies-project/pixelflux) and [selkies-project/pcmflux](https://github.com/selkies-project/pcmflux), end with 2.3.0 and take no more changes. A build or an install from one of them moves to `crates/pixelflux` or `crates/pcmflux` here; issues and pull requests belong here too.
 
 ## Optional Components
 
@@ -29,6 +27,7 @@ A scheduled workflow in each of them (`.github/workflows/sync.yml`) takes the ne
 | Base Container | The whole session with no desktop in it: display servers, audio, GPU wiring, s6, coTURN, and Selkies, to build a desktop on | [Base Container](base-image.md) |
 | Desktop Container | The reference desktop, selkies-desktop, on the base, the quickest way to try Selkies | [Desktop Container](desktop-image.md) |
 | KDE Plasma desktops | `docker-selkies-egl-desktop` and `docker-selkies-glx-desktop`, full desktops with hardware acceleration in separate repositories | [KDE Plasma Desktops](kde-images.md) |
+| Native client (`selkies-client`) | Opens a session in a window of its own in place of a browser tab (experimental) | [Native client](../client.md) |
 | Input Interposer and fake-udev | Gamepads for a container's applications without kernel devices, and kernel gamepads where `/dev/uinput` is writable | [Gamepads](input-interposer.md) |
 | V4L2 Interposer | The browser's camera as a V4L2 device for the session's applications | [Webcam](v4l2-interposer.md) |
 | coTURN and TURN-REST | A TURN server and a credential service for the WebRTC transport behind restrictive networks | [TURN](turn.md) |
@@ -83,15 +82,15 @@ This section lists the encoders and interfaces that are actually implemented in 
 
 Video is encoded by [`pixelflux`](pixelflux.md). `SELKIES_ENCODER` or `--encoder=` names the allowed encoders as a comma-separated list whose first item is the default, and a single value locks the choice; the dashboard chooses among them.
 
-The dashboards list every encoder the server allows. One this browser cannot play on the transport (no WebCodecs decoder for its codec over WebSockets and WebTransport, no RTP receiver for it over WebRTC) stays in the menu disabled and marked as unsupported by the browser, so a missing H.265 or AV1 reads as the browser's limit rather than a server option left out; Chrome and Firefox on Linux, for one, decode no HEVC. A stream the browser cannot play at all, from an encoder the server holds, is reported on the page on every transport.
+The dashboard lists every encoder the server allows. One this browser cannot play on the transport (no WebCodecs decoder for its codec over WebSockets and WebTransport, no RTP receiver for it over WebRTC) stays in the menu disabled and marked as unsupported by the browser, so a missing H.265 or AV1 reads as the browser's limit rather than a server option left out; a browser on Linux, for one, often decodes no HEVC. A stream the browser cannot play at all, from an encoder the server holds, is reported on the page on every transport.
 
 | Encoder (`--encoder=`) | Codec | Acceleration | Notes |
 |---|---|---|---|
-| `h264enc` (default) | H.264 AVC | NVIDIA NVENC / Intel & AMD VA-API / Tegra and V4L2 M2M engines, software fallback (`x264`, or OpenH264 in a GPL-free `pixelflux`) | Uses hardware encoding when a supported GPU is available; add `--use-cpu=true` to force software |
-| `h265enc` | H.265 HEVC | NVIDIA NVENC / Intel & AMD VA-API / Tegra and V4L2 M2M engines, software fallback (`x265`, or kvazaar in a GPL-free `pixelflux`) | Carries 4:4:4 like H.264; a browser without an HEVC decoder falls back to `h264enc` |
+| `h264enc` (default) | H.264 AVC | NVIDIA NVENC / Intel & AMD VA-API / Tegra and V4L2 M2M engines / Media Foundation on Windows, software fallback (`x264`, or OpenH264 in a GPL-free `pixelflux`) | Uses hardware encoding when a supported GPU is available; add `--use-cpu=true` to force software |
+| `h265enc` | H.265 HEVC | NVIDIA NVENC / Intel & AMD VA-API / Tegra and V4L2 M2M engines / Media Foundation on Windows, software fallback (`x265`, or kvazaar in a GPL-free `pixelflux`) | Carries 4:4:4 like H.264; a browser without an HEVC decoder is given the next codec of the ladder below |
 | `vp8enc` | VP8 | Intel & AMD VA-API, software fallback (libvpx) | Decodes everywhere |
 | `vp9enc` | VP9 | Intel & AMD VA-API, software fallback (libvpx) | Carries 4:4:4 as profile 1 where the browser decodes it |
-| `av1enc` | AV1 | NVIDIA NVENC (Ada and newer) / Intel & AMD VA-API / Tegra Orin, software fallback (SVT-AV1) | Best quality per bit at low bitrates |
+| `av1enc` | AV1 | NVIDIA NVENC (Ada and newer) / Intel & AMD VA-API / Tegra Orin / Media Foundation on Windows, software fallback (SVT-AV1) | Best quality per bit at low bitrates |
 | `jpeg` | Motion JPEG | Software | Maximum-compatibility fallback |
 
 When a codec cannot be served as asked, whether the host has no encoder for it or the browser declines it, the session steps down one ladder on every transport: the codecs the host encodes in hardware, most efficient first (AV1, H.265, VP9, H.264, VP8), then the ones it encodes in software in order of encode time (H.264, AV1, VP8, H.265, VP9), and JPEG last of all. Only the encoders the deployment allows are stepped to, and a single allowed value is held: a stream the browser cannot play is reported on the page rather than replaced.
@@ -135,7 +134,7 @@ All are off by default and need a secure context in the browser; see [Usage](../
 
 | Uplink | Selected with | Codec | Delivered to the session as |
 |---|---|---|---|
-| Microphone | `--microphone-enabled` | Opus (WebRTC) or Opus over the WebSocket | a PulseAudio source, through the same sound server the capture reads; on Windows, sound played into a [virtual cable](../windows-drivers.md#sound) |
+| Microphone | `--microphone-enabled` | Opus | a PulseAudio source, through the same sound server the capture reads; on Windows, sound played into a [virtual cable](../windows-drivers.md#sound) |
 | Webcam | `--webcam-enabled` | H.264, VP8, VP9, AV1, H.265, or MJPEG, chosen by `--webcam-encoder` (`auto` measures the client) | a V4L2 device: the [V4L2 Interposer](v4l2-interposer.md) socket, a v4l2loopback device, or a PipeWire `Video/Source` node; on Windows 11, [a camera of the computer](../windows.md#webcam) |
 | [MIDI devices](../usage.md#midi-devices) | `--midi-enabled` | MIDI 1.0 messages, stamped by the browser | a PipeWire `Midi/Source` node each, and an ALSA sequencer port where `/dev/snd/seq` opens |
 
