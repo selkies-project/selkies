@@ -1,6 +1,6 @@
 ---
 title: Embedding
-description: Stream an application's own frames and sound through Selkies' transports, from a program that links the server as a library.
+description: Stream an application's own frames and sound through Selkies' WebSocket, from a program that links the server as a library.
 ---
 
 An application that draws its own picture and makes its own sound (an emulator, a game, a renderer) can stream through Selkies without a desktop: it links the `selkies` crate as a library, pushes each frame and each run of samples, and serves the same WebSocket a desktop session serves, so the same web client plays it with the same codecs, congestion control, loss recovery, and stats. Nothing is captured from X11 or Wayland and no Selkies server process runs; the application owns its HTTP listener and mounts the socket on its own router.
@@ -9,7 +9,7 @@ An application that draws its own picture and makes its own sound (an emulator, 
 
 The building blocks live in [`selkies::ws::app`](/rustdoc/selkies/ws/app/index.html), and stand in for what a desktop session's server wires up itself:
 
-- `AppCaptureHost` takes frames and hands the encoded stream to every page. A frame comes either as host memory, RGBA or BGRA rows at whatever size the application draws (`push_host`, `push_host_scaled`), or as a dmabuf the application rendered into on the GPU (`push_dmabuf`, `push_dmabuf_scaled`). It runs on pixelflux's [`AppPipeline`](/rustdoc/pixelflux/app_pipeline/index.html).
+- `AppCaptureHost` takes frames and hands the encoded stream to every page. A frame comes either as host memory, RGBA or BGRA rows at whatever size the application draws (`push_host`, `push_host_scaled`), or as a dmabuf the application rendered into on the GPU (`push_dmabuf`, `push_dmabuf_scaled`). It runs on pixelflux's [`AppPipeline`](/rustdoc/pixelflux/app_pipeline/index.html). `set_knobs` sets what the application wants of the encoder, such as its codec or its rate control, over what the server works out.
 - `PushAudioHost` takes interleaved PCM (`push_i16`, `push_f32`) and sends Opus with the same framing, silence gate, RED, and continuous RTP clock as a desktop's capture, through pcmflux's [`PushAudioEncoder`](/rustdoc/pcmflux/struct.PushAudioEncoder.html); RED is held to plain Opus while a page that decodes none is connected. The packets keep the duration the encoder was opened with, so pages are offered no other and no PCM.
 - `AppDisplay`, `AppSupervisor`, `AppStats`, `DynamicTokens`, and the no-op clipboard, webcam, and input stand in for the desktop's subsystems; an application that carries input over a protocol of its own keeps it there.
 - `app_websocket_handler` is the WebSocket handler to mount on the application's router.

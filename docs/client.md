@@ -33,7 +33,7 @@ Nothing is signed by a developer your system knows yet, so it asks before it run
 To see that a file is the one the project's workflow built, compare it with the release's `SHA256SUMS`, or ask GitHub:
 
 ```bash
-gh attestation verify selkies-client-* --repo selkies-project/selkies
+gh attestation verify <file> --repo selkies-project/selkies
 ```
 
 On Windows one line in PowerShell finds the newest installer, checks it, and opens it. It needs no administrator:
@@ -181,7 +181,7 @@ On Windows, with the client installed:
 "%LOCALAPPDATA%\Programs\Selkies Client\selkies-client.exe" --connect https://192.168.0.10:8080 --username ubuntu
 ```
 
-It asks for a password you leave out. `--password` gives it one, which your shell keeps in its history and other accounts of the computer may see. `--fingerprint` trusts a certificate, and `--help` lists the rest. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one.
+It asks for a password you leave out. `--password` gives it one, which your shell keeps in its history and other accounts of the computer may see. `--fingerprint` trusts a certificate, and `--help` lists the rest. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one. Where WebRTC finds no path, it offers WebSockets.
 
 ### Its window
 
@@ -196,27 +196,29 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 | | Linux | Windows | macOS | Android | iOS |
 | --- | --- | --- | --- | --- | --- |
 | Starts and shows its hub | tested | tested | tested | tested ⁷ | tested ⁷ |
-| Connects | tested | tested | built | tested ⁷ | built |
-| Picture | tested | tested | built | tested ⁷ | built |
+| Connects | tested | tested | tested ⁹ | tested ⁷ | tested ⁷ ⁹ |
+| Picture | tested | tested | tested ⁹ | tested ⁷ | tested ⁷ ⁹ |
 | Sound | tested | tested | built | built | built |
 | Keyboard and mouse | tested | tested ¹ | built | tested ² | built ² |
 | Touch | tested ³ | built | built | tested ⁷ | built |
 | Pen, with its pressure | tested ³ | built | built | missing | missing |
-| Files | tested | tested | built | missing | missing |
-| Camera | tested | built | built | built | built |
+| Copied text | tested | tested | built | tested ⁷ | built |
+| Files | tested | tested | built | tested ⁷ | built |
+| Camera | tested | built | built | tested ⁷ | built |
 | MIDI devices | tested ⁸ | built | built | missing | missing |
-| Printing ⁴ | tested | built | built | missing | missing |
+| Printing ⁴ | tested | built | built | tested ⁷ | built |
 | Several displays | tested ⁵ | built | built | missing | missing |
 | Windows of the session as your own | tested ⁶ | built | built | missing | missing |
 
 1. On Windows 11 an earlier build typed some characters wrong, let held keys go, and took no input method. That was changed since, and not tried there again.
-2. On Android typed text was tried, and no mouse. The keyboard on the screen, which the session's panel shows, was not tried on either.
+2. On Android text was typed, on the keyboard on the screen too, and no mouse was tried. On iOS neither was.
 3. With the touchscreen and the pen an X server can be given, and not with real ones.
 4. When a document is printed in the session, a notice names it. Once you open it, it is put among your downloads and opened in your system's PDF viewer, and you print it from there.
 5. Two displays. No more were tried.
 6. On an X11 desktop under KWin. Wayland desktops and other window managers were not tried.
 7. On an Android emulator and in the iPhone simulator. Neither was tried on a device.
 8. With devices that a program made, not with a real one.
+9. With a recording in a server's place, which shows the picture and nothing else.
 
 ## What it can do
 
@@ -233,12 +235,13 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 - **Soft keys**: chords your own system would keep, such as Alt+Tab, Alt+F4, Ctrl+Alt+Del, and Ctrl+Shift+Esc, at one press under *Input*, and up to 24 of your own beside them. On a phone also the keys its keyboard lacks, of which *CTRL*, *ALT*, and *WIN* stay held until you press them again.
 - **Clipboard**, for text, formatted text, and pictures; on Android pictures do not cross. Copies cross while you are at one of the session's windows; the last one made meanwhile crosses as you come back, and what you copied elsewhere wins over what the session copied in that time. Plain text that its program marks as secret, as password managers do, stays where it is: yours is not sent, and the session's is put on your clipboard only when you ask for it, and taken off again as soon as the session lets it go. A picture or formatted text marked so, as Firefox marks every copy of a private window, crosses like any other, on a phone only out of the session, and is not shown. A phone tells you when the client reads what another program copied: Android shows a line, and iOS asks. A paste waits for its copy, for ten seconds at most, and is left out where the copy does not arrive. Files you copied are not pasted into the session, and a notice says so: drop them on its window. Files copied in a Windows session are offered with their number and size, up to 4 GiB of them, and once you take them they are on your clipboard, for as long as the program runs.
 - **Printing**: what you print in the session is offered to you, and nothing of it is fetched before you say so. It is then kept in your downloads folder, or in the program's own where that is full, and opened in your system's PDF viewer, to print from there. If you close the notice you are not asked again for ten minutes; what waits is among the session's files meanwhile. Over HTTPS you can let one server's documents open without asking, in the menu of the session. On an address of your own computer, where a forwarded port may lead to another server tomorrow, that takes a certificate you trusted yourself.
-- **Files**, on the desktop systems: what you drop on the window goes into the session, the Files panel downloads and uploads, a notice says how far a long download or upload is, and an application there that asks for a file, or saves one, gets your system's own dialog, or the session's files where you pick those. After two of these questions in a row that you said no to, *No more from this session* answers the rest until the session ends; the Files panel says so and takes it back. On a phone you pick files in its own picker, for the Files panel, for an application that asks, and to open in SealSkin. What you download there is in the phone's *Download* folder on Android, which up to Android 10 asks you to allow it, and under *Selkies* in the Files app on iOS; the notice of it has a button that opens it. An application there saves where you say on Android, and into the same folder on iOS. No phone was tried with it yet.
+- **Files**, on the desktop systems: what you drop on the window goes into the session, the Files panel downloads and uploads, a notice says how far a long download or upload is, and an application there that asks for a file, or saves one, gets your system's own dialog, or the session's files where you pick those. After two of these questions in a row that you said no to, *No more from this session* answers the rest until the session ends; the Files panel says so and takes it back. On a phone you pick files in its own picker, for the Files panel, for an application that asks, and to open in SealSkin. What you download there is in the phone's *Download* folder on Android, which up to Android 10 asks you to allow it, and under *Selkies* in the Files app on iOS; the notice of it has a button that opens it. An application there saves where you say on Android, and into the same folder on iOS. On the Android emulator picking a file, saving one, and keeping a printed document were tried. No real phone was, and nothing of it on iOS.
 - **Touch**, as in a browser: a tap clicks, a drag holds the button, a long press is a right click, two fingers scroll, and a pinch zooms. On a phone the Input tab makes the glass a trackpad instead, at the speed you pick, or has one finger scroll.
 - **A pen**, as in a browser: it draws in the session with its pressure, its tilt, its eraser, and its buttons where the server has a tablet for it, as the images do, and is a mouse or a finger elsewhere.
 - **More displays**, each in a window, as many as the server allows, on the desktop systems. A new one opens on a monitor of its own where there is one, and what you drag goes from one window into the next. Where the server runs on Windows, *Displays* lists its monitors: a press opens one in a window, or brings its window to the front.
-- **Seamless mode**, on the desktop systems: the session's windows as windows of your own desktop, with nothing of the session's own desktop around them. A switch in the interface turns it on, or `selkies-client --seamless` from the start. Who controls the session has it, where the server runs Selkies' window manager (`--wm` or `--desktop`, as the desktop image does). It takes a graphics card, and on X11 a compositor; without one the client says so.
+- **Seamless mode**, on the desktop systems: the session's windows as windows of your own desktop, with nothing of the session's own desktop around them. A switch in the interface turns it on, or `selkies-client --seamless` from the start. Who controls the session has it, over WebSockets and WebTransport, where the server runs Selkies' window manager (`--wm` or `--desktop`, as the desktop image does). There is none over WebRTC. It takes a graphics card, and on X11 a compositor; without one the client says so.
 - **What plays** in the session, with its controls and the track's picture. *Control media with this device's media keys* puts it among your system's media controls, on the desktop systems, and the picture with it. *Fetch artwork* turns the picture off.
+- **Five looks**: Pulse, which it starts with, Tactile, VECTOR-01, Aura, and Classic, which is laid out like the dashboard's sidebar. `--shell` names one at the start.
 - **Your language, and what your system is set to**: the interface is in the system's language, one of 19, reads out to a screen reader, and follows less motion, more contrast, and less transparency, and on Linux and Windows the system's size of text. Its translations beyond the web dashboard's were not read by native speakers yet; [corrections](https://github.com/selkies-project/selkies/issues) are welcome.
 
 ## What is missing
