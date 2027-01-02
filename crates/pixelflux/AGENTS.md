@@ -417,7 +417,8 @@ a caret on a clean screen costs its own frames. A session that reports no bytes 
 V4L2 device) gets a refresh and its burst at the rate control's own quality. A constant-rate x264
 session is floored at the paint-over quantizer while it moves, where a generous rate would otherwise be spent
 coding motion finer than the still picture it leaves (a 1440p scroll at 30 Mbit/s, 22.3 Mbit/s against 13.5),
-the floor lifted for its cleanup, and is given a buffer of `CLEANUP_VBV_FRAMES` frames while it is cleaned up, since in a frame and a half
+the floor lifted for its cleanup, and is given a buffer of `CLEANUP_VBV_FRAMES` frames while it is cleaned up (half of it in eight slices, each of which
+may run over its plan by as much as one of four, `cleanup_vbv_kbit`), since in a frame and a half
 its row-level control coarsens the rows it names a fine quantizer for, and its cleanup ends once its
 frames have been slice headers alone for `EMPTY_S`: x264 keeps its quantizer on a screen that does
 not change. On Intel's iHD the VA-API rate control itself is bounded per codec
