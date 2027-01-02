@@ -524,7 +524,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "video_max_qp",
         kind: Kind::Int,
         default: "0",
-        help: "CBR-mode maximum quantizer on the H.264 QP scale, mapped onto each codec's own quantizer range (0 = encoder default). Lowering it keeps screen text legible under motion at the cost of overshooting the bitrate target on hard content (measured at 720p60 scrolling text: 35 lifts x264 by ~19 dB at ~2.5x the target). No effect with the V4L2 M2M and Tegra encoders.",
+        help: "CBR-mode maximum quantizer on the H.264 QP scale, mapped onto each codec's own quantizer range (0 = encoder default). Lowering it keeps screen text legible under motion at the cost of overshooting the bitrate target on hard content (measured at 2 Mbit/s on 720p60 scrolling text: 35 lifts x264 by some 15 dB at 2.8 times the target). No effect with the V4L2 M2M and Tegra encoders.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
